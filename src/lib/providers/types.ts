@@ -1,0 +1,69 @@
+import type { LindaTask } from "../schemas";
+
+export interface RepoDescriptor {
+  owner: string;
+  name: string;
+  fullName: string;
+  projectId?: string | number;
+  defaultBranch: string;
+  private: boolean;
+  webUrl: string;
+}
+
+export interface FileChange {
+  path: string;
+  content: string | null; // null = delete
+}
+
+export interface ActiveRunStatus {
+  taskId: string;
+  externalRunId: string;
+  status: "queued" | "in_progress" | "completed";
+  startedAt: string;
+  webUrl: string;
+}
+
+export interface SchedulerProvider {
+  readonly kind: "github" | "gitlab" | "demo";
+
+  // Workspace & Repo
+  getCurrentUser(): Promise<{ id: string; username: string; avatarUrl?: string }>;
+  listRepositories(): Promise<RepoDescriptor[]>;
+  findOrCreateWorkspaceRepo(repoName?: string): Promise<RepoDescriptor>;
+  ensureInitialized(repo: RepoDescriptor, timezone: string): Promise<void>;
+
+  // Git File Operations (Atomic)
+  readFile(
+    repo: RepoDescriptor,
+    path: string
+  ): Promise<{ content: string; sha?: string } | null>;
+  listFiles(repo: RepoDescriptor, dirPath: string): Promise<string[]>;
+  commitChanges(
+    repo: RepoDescriptor,
+    message: string,
+    changes: FileChange[]
+  ): Promise<{ commitSha: string }>;
+
+  // Task Schedule Sync (Create / Update / Delete)
+  upsertTask(
+    repo: RepoDescriptor,
+    task: LindaTask,
+    prevTask?: LindaTask
+  ): Promise<LindaTask>;
+  deleteTask(repo: RepoDescriptor, task: LindaTask): Promise<void>;
+
+  // Execution & Live Status
+  triggerTaskNow(
+    repo: RepoDescriptor,
+    task: LindaTask
+  ): Promise<{ externalRunId?: string; webUrl?: string }>;
+  triggerBatchCollect(
+    repo: RepoDescriptor
+  ): Promise<{ externalRunId?: string; webUrl?: string; collectedCount?: number }>;
+  listActiveRuns(repo: RepoDescriptor): Promise<ActiveRunStatus[]>;
+
+  // Secrets / CI Variables
+  listSecretNames(repo: RepoDescriptor): Promise<string[]>;
+  upsertSecret(repo: RepoDescriptor, name: string, value: string): Promise<void>;
+  deleteSecret(repo: RepoDescriptor, name: string): Promise<void>;
+}

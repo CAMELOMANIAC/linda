@@ -1,0 +1,642 @@
+import {
+  DEFAULT_CONFIG,
+  DEFAULT_WORKSPACE_REPO_NAME,
+  LATEST_RUNNER_VERSION,
+} from "../constants";
+import { oneTimeToCron } from "../cron-utils";
+import { generateGitLabCiYaml, generateRunnerScript } from "../runner-template";
+import { LindaConfigSchema, type LindaConfig, type LindaTask } from "../schemas";
+import type {
+  ActiveRunStatus,
+  FileChange,
+  RepoDescriptor,
+  SchedulerProvider,
+} from "./types";
+
+interface GitLabProjectRaw {
+  id: number;
+  name: string;
+  path: string;
+  path_with_namespace: string;
+  namespace: { path: string; full_path: string };
+  default_branch?: string;
+  visibility?: string;
+  web_url: string;
+}
+
+export class GitLabCIProvider implements SchedulerProvider {
+  readonly kind = "gitlab" as const;
+  private accessToken: string;
+  private authType: "oauth" | "pat";
+  private baseUrl: string;
+
+  constructor(options: {
+    accessToken: string;
+    authType: "oauth" | "pat";
+    baseUrl?: string;
+  }) {
+    this.accessToken = options.accessToken;
+    this.authType = options.authType;
+    this.baseUrl = (options.baseUrl || "https://gitlab.com").replace(/\/+$/, "");
+  }
+
+  private getAuthHeaders(): Record<string, string> {
+    if (this.authType === "pat") {
+      return { "PRIVATE-TOKEN": this.accessToken };
+    }
+    return { Authorization: `Bearer ${this.accessToken}` };
+  }
+
+  private async request<T>(
+    path: string,
+    init: RequestInit = {}
+  ): Promise<{ status: number; data: T }> {
+    const res = await fetch(`${this.baseUrl}/api/v4${path}`, {
+      ...init,
+      headers: {
+        ...this.getAuthHeaders(),
+        "Content-Type": "application/json",
+        ...(init.headers || {}),
+      },
+      cache: "no-store",
+    });
+
+    if (res.status === 204) {
+      return { status: 204, data: undefined as T };
+    }
+    const text = await res.text();
+    let json: unknown = undefined;
+    try {
+      json = text ? JSON.parse(text) : undefined;
+    } catch {
+      json = text;
+    }
+    if (!res.ok) {
+      const msg =
+        (json as { message?: string | Record<string, unknown> } | undefined)
+          ?.message || text;
+      const err = new Error(
+        `GitLab API ${res.status}: ${
+          typeof msg === "string" ? msg : JSON.stringify(msg)
+        }`
+      ) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
+    }
+    return { status: res.status, data: json as T };
+  }
+
+  private projectId(repo: RepoDescriptor): string {
+    return encodeURIComponent(String(repo.projectId ?? repo.fullName));
+  }
+
+  private toRepoDescriptor(raw: GitLabProjectRaw): RepoDescriptor {
+    return {
+      owner: raw.namespace?.full_path || raw.namespace?.path || "",
+      name: raw.path || raw.name,
+      fullName: raw.path_with_namespace,
+      projectId: raw.id,
+      defaultBranch: raw.default_branch || "main",
+      private: raw.visibility === "private",
+      webUrl: raw.web_url,
+    };
+  }
+
+  async verifyPatScopes(): Promise<{
+    scopes: string[] | null;
+    missing: string[];
+  }> {
+    try {
+      const { data } = await this.request<{ scopes?: string[] }>(
+        "/personal_access_tokens/self"
+      );
+      if (!Array.isArray(data?.scopes)) {
+        return { scopes: null, missing: [] };
+      }
+      const scopes = data.scopes.map((s) => String(s).trim()).filter(Boolean);
+      const missing = scopes.includes("api") ? [] : ["api"];
+      if (missing.length > 0) {
+        const err = new Error(
+          "GitLab PAT에 'api' 권한이 필요합니다. (CI 변수 및 스케줄 관리에 사용)"
+        ) as Error & { status?: number };
+        err.status = 403;
+        throw err;
+      }
+      return { scopes, missing: [] };
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      // Older self-hosted GitLab versions may not expose /personal_access_tokens/self.
+      if (status === 404) {
+        return { scopes: null, missing: [] };
+      }
+      if (status === 401) {
+        const authErr = new Error(
+          "GitLab PAT 인증에 실패했습니다. 토큰과 인스턴스 URL을 확인하세요."
+        ) as Error & { status?: number };
+        authErr.status = 401;
+        throw authErr;
+      }
+      throw err;
+    }
+  }
+
+  async getCurrentUser() {
+    const { data } = await this.request<{
+      id: number;
+      username: string;
+      avatar_url?: string;
+    }>("/user");
+    return {
+      id: String(data.id),
+      username: data.username,
+      avatarUrl: data.avatar_url,
+    };
+  }
+
+  async listRepositories(): Promise<RepoDescriptor[]> {
+    const { data } = await this.request<GitLabProjectRaw[]>(
+      "/projects?membership=true&simple=true&per_page=100&order_by=last_activity_at"
+    );
+    return data.map((p) => this.toRepoDescriptor(p));
+  }
+
+  async getProjectById(projectId: string | number): Promise<RepoDescriptor> {
+    const { data } = await this.request<GitLabProjectRaw>(
+      `/projects/${encodeURIComponent(String(projectId))}`
+    );
+    return this.toRepoDescriptor(data);
+  }
+
+  async findOrCreateWorkspaceRepo(
+    repoName: string = DEFAULT_WORKSPACE_REPO_NAME
+  ): Promise<RepoDescriptor> {
+    const user = await this.getCurrentUser();
+    const targetPath = `${user.username}/${repoName}`;
+    try {
+      const { data } = await this.request<GitLabProjectRaw>(
+        `/projects/${encodeURIComponent(targetPath)}`
+      );
+      return this.toRepoDescriptor(data);
+    } catch (err) {
+      if ((err as { status?: number }).status !== 404) throw err;
+    }
+
+    const { data: created } = await this.request<GitLabProjectRaw>("/projects", {
+      method: "POST",
+      body: JSON.stringify({
+        name: repoName,
+        path: repoName,
+        description: "Linda (린다) — GitOps AI automation workspace",
+        visibility: "private",
+        initialize_with_readme: true,
+      }),
+    });
+    return this.toRepoDescriptor(created);
+  }
+
+  async ensureInitialized(repo: RepoDescriptor, timezone: string): Promise<void> {
+    const existing = await this.readFile(repo, ".linda/config.json");
+    if (existing) return;
+
+    const config: LindaConfig = {
+      ...DEFAULT_CONFIG,
+      runnerVersion: LATEST_RUNNER_VERSION,
+      timezone: timezone || "Asia/Seoul",
+    };
+
+    await this.commitChanges(repo, "chore(linda): initialize workspace", [
+      { path: ".linda/config.json", content: JSON.stringify(config, null, 2) + "\n" },
+      { path: ".linda/runner.mjs", content: generateRunnerScript() },
+      { path: ".gitlab-ci.yml", content: generateGitLabCiYaml(config) },
+      { path: ".linda/tasks/.gitkeep", content: "" },
+    ]);
+
+    // Store PAT as LINDA_GIT_TOKEN so CI jobs can push outputs back to the repo
+    if (this.authType === "pat" && this.accessToken) {
+      await this.upsertSecret(repo, "LINDA_GIT_TOKEN", this.accessToken).catch(
+        () => {}
+      );
+    }
+  }
+
+  async readFile(
+    repo: RepoDescriptor,
+    filePath: string
+  ): Promise<{ content: string; sha?: string } | null> {
+    try {
+      const { data } = await this.request<{ content: string; blob_id?: string }>(
+        `/projects/${this.projectId(repo)}/repository/files/${encodeURIComponent(
+          filePath
+        )}?ref=${encodeURIComponent(repo.defaultBranch || "main")}`
+      );
+      return {
+        content: Buffer.from(data.content, "base64").toString("utf8"),
+        sha: data.blob_id,
+      };
+    } catch (err) {
+      if ((err as { status?: number }).status === 404) return null;
+      throw err;
+    }
+  }
+
+  async listFiles(repo: RepoDescriptor, dirPath: string): Promise<string[]> {
+    try {
+      const { data } = await this.request<
+        Array<{ name: string; path: string; type: string }>
+      >(
+        `/projects/${this.projectId(
+          repo
+        )}/repository/tree?path=${encodeURIComponent(
+          dirPath
+        )}&ref=${encodeURIComponent(repo.defaultBranch || "main")}&per_page=100`
+      );
+      if (!Array.isArray(data)) return [];
+      return data.filter((item) => item.type === "blob").map((item) => item.path);
+    } catch (err) {
+      if ((err as { status?: number }).status === 404) return [];
+      throw err;
+    }
+  }
+
+  async commitChanges(
+    repo: RepoDescriptor,
+    message: string,
+    changes: FileChange[]
+  ): Promise<{ commitSha: string }> {
+    // Check which files already exist so we pick create vs update accurately
+    const existence = await Promise.all(
+      changes.map(async (c) => ({
+        change: c,
+        exists: (await this.readFile(repo, c.path)) !== null,
+      }))
+    );
+
+    const actions: Array<{
+      action: "create" | "update" | "delete";
+      file_path: string;
+      content?: string;
+    }> = [];
+
+    for (const { change, exists } of existence) {
+      if (change.content === null) {
+        if (exists) {
+          actions.push({ action: "delete", file_path: change.path });
+        }
+      } else {
+        actions.push({
+          action: exists ? "update" : "create",
+          file_path: change.path,
+          content: change.content,
+        });
+      }
+    }
+
+    if (actions.length === 0) {
+      return { commitSha: "noop" };
+    }
+
+    const { data } = await this.request<{ id: string }>(
+      `/projects/${this.projectId(repo)}/repository/commits`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          branch: repo.defaultBranch || "main",
+          commit_message: message,
+          actions,
+        }),
+      }
+    );
+
+    return { commitSha: data.id };
+  }
+
+  private async readConfig(repo: RepoDescriptor): Promise<LindaConfig> {
+    const file = await this.readFile(repo, ".linda/config.json");
+    if (!file) return DEFAULT_CONFIG;
+    try {
+      return LindaConfigSchema.parse(JSON.parse(file.content));
+    } catch {
+      return DEFAULT_CONFIG;
+    }
+  }
+
+  private async deleteSchedule(
+    repo: RepoDescriptor,
+    scheduleId: number
+  ): Promise<void> {
+    try {
+      await this.request(
+        `/projects/${this.projectId(repo)}/pipeline_schedules/${scheduleId}`,
+        { method: "DELETE" }
+      );
+    } catch (err) {
+      if ((err as { status?: number }).status !== 404) throw err;
+    }
+  }
+
+  async upsertTask(
+    repo: RepoDescriptor,
+    task: LindaTask,
+    prevTask?: LindaTask
+  ): Promise<LindaTask> {
+    const config = await this.readConfig(repo);
+    const nextTask: LindaTask = {
+      ...task,
+      providerMeta: { ...(task.providerMeta || {}) },
+    };
+
+    const existingScheduleId =
+      prevTask?.providerMeta?.gitlabScheduleId ??
+      nextTask.providerMeta.gitlabScheduleId ??
+      null;
+
+    if (nextTask.trigger.type === "schedule") {
+      const tz = nextTask.trigger.timezone || config.timezone || "Asia/Seoul";
+      let cron = nextTask.trigger.cron || "0 9 * * 1-5";
+      if (nextTask.trigger.mode === "once" && nextTask.trigger.oneTimeAt) {
+        cron = oneTimeToCron(nextTask.trigger.oneTimeAt, tz, false);
+      }
+      const active = nextTask.enabled && nextTask.status === "active";
+
+      const scheduleBody = {
+        description: `Linda: ${nextTask.title} (${nextTask.id})`,
+        ref: repo.defaultBranch || "main",
+        cron,
+        cron_timezone: tz,
+        active,
+      };
+
+      if (existingScheduleId) {
+        try {
+          await this.request(
+            `/projects/${this.projectId(
+              repo
+            )}/pipeline_schedules/${existingScheduleId}`,
+            {
+              method: "PUT",
+              body: JSON.stringify(scheduleBody),
+            }
+          );
+          nextTask.providerMeta.gitlabScheduleId = existingScheduleId;
+        } catch {
+          // If schedule was deleted externally in GitLab, recreate it
+          const { data: created } = await this.request<{ id: number }>(
+            `/projects/${this.projectId(repo)}/pipeline_schedules`,
+            {
+              method: "POST",
+              body: JSON.stringify(scheduleBody),
+            }
+          );
+          nextTask.providerMeta.gitlabScheduleId = created.id;
+          await this.request(
+            `/projects/${this.projectId(repo)}/pipeline_schedules/${
+              created.id
+            }/variables`,
+            {
+              method: "POST",
+              body: JSON.stringify({ key: "LINDA_TASK_ID", value: nextTask.id }),
+            }
+          );
+        }
+      } else {
+        const { data: created } = await this.request<{ id: number }>(
+          `/projects/${this.projectId(repo)}/pipeline_schedules`,
+          {
+            method: "POST",
+            body: JSON.stringify(scheduleBody),
+          }
+        );
+        nextTask.providerMeta.gitlabScheduleId = created.id;
+        await this.request(
+          `/projects/${this.projectId(repo)}/pipeline_schedules/${
+            created.id
+          }/variables`,
+          {
+            method: "POST",
+            body: JSON.stringify({ key: "LINDA_TASK_ID", value: nextTask.id }),
+          }
+        );
+      }
+    } else if (existingScheduleId) {
+      await this.deleteSchedule(repo, existingScheduleId);
+      nextTask.providerMeta.gitlabScheduleId = null;
+    }
+
+    if (nextTask.model.executionMode === "batch") {
+      await this.ensureBatchCollectorSchedule(repo, config).catch(() => {});
+    }
+
+    await this.commitChanges(
+      repo,
+      prevTask
+        ? `chore(linda): update task ${nextTask.id}`
+        : `feat(linda): create task ${nextTask.id}`,
+      [
+        {
+          path: `.linda/tasks/${nextTask.id}.json`,
+          content: JSON.stringify(nextTask, null, 2) + "\n",
+        },
+      ]
+    );
+
+    return nextTask;
+  }
+
+  async ensureBatchCollectorSchedule(
+    repo: RepoDescriptor,
+    config: LindaConfig
+  ): Promise<void> {
+    const interval = config.batchCollector?.intervalMinutes || 30;
+    const cron = interval === 60 ? "0 * * * *" : `*/${interval} * * * *`;
+    const description = "[Linda] Batch Collector";
+    const { data: schedules } = await this.request<
+      Array<{ id: number; description?: string }>
+    >(`/projects/${this.projectId(repo)}/pipeline_schedules?per_page=100`);
+    const existing = (schedules || []).find((s) => s.description === description);
+
+    if (existing) {
+      await this.request(
+        `/projects/${this.projectId(repo)}/pipeline_schedules/${existing.id}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            description,
+            ref: repo.defaultBranch || "main",
+            cron,
+            cron_timezone: config.timezone || "Asia/Seoul",
+            active: true,
+          }),
+        }
+      );
+      return;
+    }
+
+    const { data: created } = await this.request<{ id: number }>(
+      `/projects/${this.projectId(repo)}/pipeline_schedules`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          description,
+          ref: repo.defaultBranch || "main",
+          cron,
+          cron_timezone: config.timezone || "Asia/Seoul",
+          active: true,
+        }),
+      }
+    );
+    await this.request(
+      `/projects/${this.projectId(repo)}/pipeline_schedules/${created.id}/variables`,
+      {
+        method: "POST",
+        body: JSON.stringify({ key: "LINDA_ACTION", value: "collect_batches" }),
+      }
+    );
+  }
+
+  async deleteTask(repo: RepoDescriptor, task: LindaTask): Promise<void> {
+    const scheduleId = task.providerMeta?.gitlabScheduleId;
+    if (scheduleId) {
+      await this.deleteSchedule(repo, scheduleId);
+    }
+    await this.commitChanges(repo, `chore(linda): delete task ${task.id}`, [
+      { path: `.linda/tasks/${task.id}.json`, content: null },
+    ]);
+  }
+
+  async triggerTaskNow(
+    repo: RepoDescriptor,
+    task: LindaTask
+  ): Promise<{ externalRunId?: string; webUrl?: string }> {
+    const { data } = await this.request<{ id: number; web_url: string }>(
+      `/projects/${this.projectId(repo)}/pipeline`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ref: repo.defaultBranch || "main",
+          variables: [
+            { key: "LINDA_TASK_ID", value: task.id },
+            { key: "LINDA_TRIGGER_SOURCE", value: "manual" },
+          ],
+        }),
+      }
+    );
+    return {
+      externalRunId: String(data.id),
+      webUrl: data.web_url,
+    };
+  }
+
+  async triggerBatchCollect(
+    repo: RepoDescriptor
+  ): Promise<{ externalRunId?: string; webUrl?: string; collectedCount?: number }> {
+    const { data } = await this.request<{ id: number; web_url: string }>(
+      `/projects/${this.projectId(repo)}/pipeline`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ref: repo.defaultBranch || "main",
+          variables: [{ key: "LINDA_ACTION", value: "collect_batches" }],
+        }),
+      }
+    );
+    return {
+      externalRunId: String(data.id),
+      webUrl: data.web_url,
+    };
+  }
+
+  async listActiveRuns(repo: RepoDescriptor): Promise<ActiveRunStatus[]> {
+    const [running, pending] = await Promise.all([
+      this.request<
+        Array<{ id: number; status: string; created_at: string; web_url: string }>
+      >(`/projects/${this.projectId(repo)}/pipelines?status=running&per_page=15`).catch(
+        () => ({ status: 200, data: [] })
+      ),
+      this.request<
+        Array<{ id: number; status: string; created_at: string; web_url: string }>
+      >(`/projects/${this.projectId(repo)}/pipelines?status=pending&per_page=15`).catch(
+        () => ({ status: 200, data: [] })
+      ),
+    ]);
+
+    const combined = [...(running.data || []), ...(pending.data || [])];
+    const results: ActiveRunStatus[] = [];
+
+    // Fetch pipeline variables in parallel to map back to taskId
+    await Promise.all(
+      combined.slice(0, 10).map(async (p) => {
+        try {
+          const { data: vars } = await this.request<
+            Array<{ key: string; value: string }>
+          >(`/projects/${this.projectId(repo)}/pipelines/${p.id}/variables`);
+          const taskVar = vars.find((v) => v.key === "LINDA_TASK_ID");
+          if (taskVar?.value) {
+            results.push({
+              taskId: taskVar.value,
+              externalRunId: String(p.id),
+              status: p.status === "running" ? "in_progress" : "queued",
+              startedAt: p.created_at,
+              webUrl: p.web_url,
+            });
+          }
+        } catch {
+          // Ignore individual lookup failures
+        }
+      })
+    );
+
+    return results;
+  }
+
+  async listSecretNames(repo: RepoDescriptor): Promise<string[]> {
+    const { data } = await this.request<Array<{ key: string }>>(
+      `/projects/${this.projectId(repo)}/variables?per_page=100`
+    );
+    return (data || []).map((v) => v.key);
+  }
+
+  async upsertSecret(
+    repo: RepoDescriptor,
+    name: string,
+    value: string
+  ): Promise<void> {
+    const existing = await this.listSecretNames(repo);
+    const exists = existing.includes(name);
+
+    const sendVar = async (masked: boolean) => {
+      const payload = {
+        key: name,
+        value,
+        protected: false,
+        masked,
+      };
+      if (exists) {
+        await this.request(
+          `/projects/${this.projectId(repo)}/variables/${encodeURIComponent(
+            name
+          )}`,
+          { method: "PUT", body: JSON.stringify(payload) }
+        );
+      } else {
+        await this.request(`/projects/${this.projectId(repo)}/variables`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      }
+    };
+
+    try {
+      await sendVar(true);
+    } catch {
+      // GitLab rejects masked=true for values < 8 chars or containing certain chars
+      await sendVar(false);
+    }
+  }
+
+  async deleteSecret(repo: RepoDescriptor, name: string): Promise<void> {
+    await this.request(
+      `/projects/${this.projectId(repo)}/variables/${encodeURIComponent(name)}`,
+      { method: "DELETE" }
+    );
+  }
+}

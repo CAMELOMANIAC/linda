@@ -1,0 +1,86 @@
+import { NextResponse } from "next/server";
+import { createProviderFromSession } from "@/lib/providers/factory";
+import { LindaTaskSchema, TASK_ID_REGEX } from "@/lib/schemas";
+import { getSession } from "@/lib/session";
+
+export async function PUT(
+  request: Request,
+  context: { params: Promise<{ id: string }> }
+) {
+  const session = await getSession();
+  if (!session || !session.repo) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  const { id } = await context.params;
+  if (!TASK_ID_REGEX.test(id)) {
+    return NextResponse.json({ error: "유효하지 않은 작업 ID" }, { status: 400 });
+  }
+
+  try {
+    const raw = (await request.json()) as Record<string, unknown>;
+    const provider = createProviderFromSession(session);
+    const existingFile = await provider.readFile(
+      session.repo,
+      `.linda/tasks/${id}.json`
+    );
+    const prevTask = existingFile
+      ? LindaTaskSchema.safeParse(JSON.parse(existingFile.content)).data
+      : undefined;
+
+    const candidate = {
+      ...raw,
+      id,
+      createdAt: prevTask?.createdAt || raw.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const parsed = LindaTaskSchema.safeParse(candidate);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || "작업 형식이 올바르지 않습니다." },
+        { status: 400 }
+      );
+    }
+
+    const saved = await provider.upsertTask(session.repo, parsed.data, prevTask);
+    return NextResponse.json({ task: saved });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "작업 수정 실패" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(
+  _request: Request,
+  context: { params: Promise<{ id: string }> }
+) {
+  const session = await getSession();
+  if (!session || !session.repo) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  const { id } = await context.params;
+  if (!TASK_ID_REGEX.test(id)) {
+    return NextResponse.json({ error: "유효하지 않은 작업 ID" }, { status: 400 });
+  }
+
+  try {
+    const provider = createProviderFromSession(session);
+    const existingFile = await provider.readFile(
+      session.repo,
+      `.linda/tasks/${id}.json`
+    );
+    if (!existingFile) {
+      return NextResponse.json({ error: "작업을 찾을 수 없습니다." }, { status: 404 });
+    }
+    const task = LindaTaskSchema.parse(JSON.parse(existingFile.content));
+    await provider.deleteTask(session.repo, task);
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "작업 삭제 실패" },
+      { status: 500 }
+    );
+  }
+}

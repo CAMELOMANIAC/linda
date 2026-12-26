@@ -1,0 +1,1397 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { format } from "date-fns";
+import {
+  AlertTriangle,
+  Bell,
+  ChevronDown,
+  GitBranch,
+  Globe,
+  Link2,
+  Loader2,
+  Play,
+  Plus,
+  Rss,
+  Save,
+  Trash2,
+  X,
+} from "lucide-react";
+import { MODEL_CATALOG, TASK_COLORS } from "@/lib/constants";
+import { tzCronToUtcCron } from "@/lib/cron-utils";
+import { getRequiredSecretForTaskModel } from "@/lib/onboarding";
+import type { RepoDescriptor } from "@/lib/providers/types";
+import type {
+  AiProvider,
+  ContextSource,
+  ExecutionMode,
+  GitCommitsContextSource,
+  LindaConfig,
+  LindaTask,
+} from "@/lib/schemas";
+
+interface TaskEditorDrawerProps {
+  open: boolean;
+  editingTask: LindaTask | null;
+  initialSlotDate: Date | null;
+  allTasks: LindaTask[];
+  config: LindaConfig;
+  providerKind: "github" | "gitlab" | "demo";
+  sessionBaseUrl?: string;
+  secretNames: string[];
+  onSecretSaved?: (name: string) => void;
+  onOpenSecretsSettings: () => void;
+  onClose: () => void;
+  onSave: (task: Partial<LindaTask>, isEdit: boolean) => Promise<void>;
+  onDelete: (task: LindaTask) => Promise<void>;
+  onRunNow: (task: LindaTask) => Promise<void>;
+}
+
+const WEEKDAY_ITEMS = [
+  { val: "1", label: "월" },
+  { val: "2", label: "화" },
+  { val: "3", label: "수" },
+  { val: "4", label: "목" },
+  { val: "5", label: "금" },
+  { val: "6", label: "토" },
+  { val: "0", label: "일" },
+];
+
+export function TaskEditorDrawer({
+  open,
+  editingTask,
+  initialSlotDate,
+  allTasks,
+  config,
+  providerKind,
+  sessionBaseUrl,
+  secretNames,
+  onSecretSaved,
+  onOpenSecretsSettings,
+  onClose,
+  onSave,
+  onDelete,
+  onRunNow,
+}: TaskEditorDrawerProps) {
+  const [title, setTitle] = useState("");
+  const [color, setColor] = useState(TASK_COLORS[0].value);
+  const [enabled, setEnabled] = useState(true);
+
+  const [triggerTab, setTriggerTab] = useState<"recurring" | "once" | "after_task">("recurring");
+  const [schedulePreset, setSchedulePreset] = useState<"daily" | "weekdays" | "weekly" | "monthly" | "custom">("weekdays");
+  const [timeStr, setTimeStr] = useState("09:00");
+  const [selectedDays, setSelectedDays] = useState<string[]>(["1", "2", "3", "4", "5"]);
+  const [monthlyDay, setMonthlyDay] = useState(1);
+  const [customCron, setCustomCron] = useState("0 9 * * 1-5");
+  const [oneTimeStr, setOneTimeStr] = useState("");
+  const [durationMinutes, setDurationMinutes] = useState(30);
+  const [parentTaskId, setParentTaskId] = useState("");
+  const [runOnParentStatus, setRunOnParentStatus] = useState<"success" | "failure" | "always">("success");
+
+  const [provider, setProvider] = useState<AiProvider>("gemini");
+  const [modelId, setModelId] = useState("gemini-2.5-flash");
+  const [customEndpointId, setCustomEndpointId] = useState<string | null>(null);
+  const [manualModelId, setManualModelId] = useState(false);
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>("realtime");
+  const [webSearch, setWebSearch] = useState(false);
+  const [temperature, setTemperature] = useState(0.4);
+  const [maxTokens, setMaxTokens] = useState(8192);
+  const [showAdvancedModel, setShowAdvancedModel] = useState(false);
+
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [promptBody, setPromptBody] = useState("");
+  const [showSystem, setShowSystem] = useState(false);
+
+  const [sources, setSources] = useState<ContextSource[]>([]);
+  const [repos, setRepos] = useState<RepoDescriptor[]>([]);
+  const [loadingRepos, setLoadingRepos] = useState(false);
+  const [syncingGitToken, setSyncingGitToken] = useState(false);
+  const [manualRepoIndexes, setManualRepoIndexes] = useState<Record<number, boolean>>({});
+  const [notifyEnabled, setNotifyEnabled] = useState(true);
+
+  // @mention autocomplete state
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionRange, setMentionRange] = useState<{ start: number; end: number } | null>(null);
+
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Sync form state when opened
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setConfirmDelete(false);
+    setMentionQuery(null);
+
+    if (editingTask) {
+      setTitle(editingTask.title);
+      setColor(editingTask.color);
+      setEnabled(editingTask.enabled);
+      setDurationMinutes(editingTask.trigger.durationMinutes || 30);
+      setProvider(editingTask.model.provider);
+      setModelId(editingTask.model.modelId);
+      setCustomEndpointId(editingTask.model.customEndpointId);
+      setManualModelId(
+        editingTask.model.provider !== "custom" &&
+          !MODEL_CATALOG.some(
+            (m) =>
+              m.provider === editingTask.model.provider &&
+              m.modelId === editingTask.model.modelId
+          )
+      );
+      setWebSearch(editingTask.model.webSearch);
+      setExecutionMode(
+        editingTask.model.provider === "custom"
+          ? "realtime"
+          : editingTask.model.executionMode || "realtime"
+      );
+      setTemperature(editingTask.model.temperature);
+      setMaxTokens(editingTask.model.maxTokens);
+      setSystemPrompt(editingTask.prompt.system || "");
+      setShowSystem(Boolean(editingTask.prompt.system));
+      setPromptBody(editingTask.prompt.body);
+      setSources(editingTask.contextSources || []);
+      setManualRepoIndexes({});
+      setNotifyEnabled(editingTask.notifications?.enabled ?? true);
+
+      if (editingTask.trigger.type === "after_task") {
+        setTriggerTab("after_task");
+        setParentTaskId(editingTask.trigger.parentTaskId || "");
+        setRunOnParentStatus(editingTask.trigger.runOnParentStatus || "success");
+      } else if (editingTask.trigger.mode === "once") {
+        setTriggerTab("once");
+        if (editingTask.trigger.oneTimeAt) {
+          const dt = new Date(editingTask.trigger.oneTimeAt);
+          setOneTimeStr(
+            Number.isNaN(dt.getTime()) ? "" : format(dt, "yyyy-MM-dd'T'HH:mm")
+          );
+        }
+      } else {
+        setTriggerTab("recurring");
+        const cron = (editingTask.trigger.cron || "0 9 * * 1-5").trim();
+        setCustomCron(cron);
+        const parts = cron.split(/\s+/);
+        if (parts.length === 5 && /^\d{1,2}$/.test(parts[0]) && /^\d{1,2}$/.test(parts[1])) {
+          setTimeStr(`${parts[1].padStart(2, "0")}:${parts[0].padStart(2, "0")}`);
+          const [, , dom, month, dow] = parts;
+          if (dom === "*" && month === "*" && dow === "*") {
+            setSchedulePreset("daily");
+          } else if (dom === "*" && month === "*" && dow === "1-5") {
+            setSchedulePreset("weekdays");
+            setSelectedDays(["1", "2", "3", "4", "5"]);
+          } else if (dom === "*" && month === "*" && /^[0-7](,[0-7])*$/.test(dow)) {
+            setSchedulePreset("weekly");
+            setSelectedDays(dow.split(",").map((d) => (d === "7" ? "0" : d)));
+          } else if (/^\d{1,2}$/.test(dom) && month === "*" && dow === "*") {
+            setSchedulePreset("monthly");
+            setMonthlyDay(parseInt(dom, 10));
+          } else {
+            setSchedulePreset("custom");
+          }
+        } else {
+          setSchedulePreset("custom");
+        }
+      }
+    } else {
+      const slot = initialSlotDate || new Date();
+      setTitle("");
+      setColor(TASK_COLORS[Math.floor(Math.random() * TASK_COLORS.length)].value);
+      setEnabled(true);
+      setTriggerTab("recurring");
+      setSchedulePreset("weekdays");
+      setTimeStr(format(slot, "HH:mm"));
+      setSelectedDays(["1", "2", "3", "4", "5"]);
+      setMonthlyDay(slot.getDate());
+      setCustomCron(`${slot.getMinutes()} ${slot.getHours()} * * 1-5`);
+      setOneTimeStr(format(slot, "yyyy-MM-dd'T'HH:mm"));
+      setDurationMinutes(30);
+      setParentTaskId(allTasks[0]?.id || "");
+      setRunOnParentStatus("success");
+      setProvider(config.defaultModel.provider);
+      setModelId(config.defaultModel.modelId);
+      setCustomEndpointId(
+        config.defaultModel.provider === "custom"
+          ? config.customEndpoints?.[config.customEndpoints.length - 1]?.id ||
+              null
+          : null
+      );
+      setManualModelId(
+        config.defaultModel.provider !== "custom" &&
+          !MODEL_CATALOG.some(
+            (m) =>
+              m.provider === config.defaultModel.provider &&
+              m.modelId === config.defaultModel.modelId
+          )
+      );
+      setWebSearch(false);
+      setExecutionMode("realtime");
+      setTemperature(0.4);
+      setMaxTokens(8192);
+      setSystemPrompt("");
+      setShowSystem(false);
+      setPromptBody("");
+      setSources([]);
+      setManualRepoIndexes({});
+      setNotifyEnabled(true);
+    }
+  }, [open, editingTask, initialSlotDate, allTasks, config.defaultModel]);
+
+  useEffect(() => {
+    if (!open || repos.length > 0) return;
+    const hasGitSource = sources.some((s) => s.type === "git_commits");
+    if (!hasGitSource) return;
+    setLoadingRepos(true);
+    fetch("/api/workspace/repos")
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d.repos)) setRepos(d.repos);
+      })
+      .catch(() => {})
+      .finally(() => setLoadingRepos(false));
+  }, [open, sources, repos.length]);
+
+  // Escape key closes drawer
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  const computedCron = useMemo(() => {
+    if (schedulePreset === "custom") return customCron.trim();
+    const [hhRaw, mmRaw] = (timeStr || "09:00").split(":");
+    const hh = parseInt(hhRaw, 10) || 0;
+    const mm = parseInt(mmRaw, 10) || 0;
+    if (schedulePreset === "daily") return `${mm} ${hh} * * *`;
+    if (schedulePreset === "weekdays") return `${mm} ${hh} * * 1-5`;
+    if (schedulePreset === "monthly") return `${mm} ${hh} ${monthlyDay} * *`;
+    const dow = selectedDays.length > 0 ? selectedDays.join(",") : "1";
+    return `${mm} ${hh} * * ${dow}`;
+  }, [schedulePreset, timeStr, selectedDays, monthlyDay, customCron]);
+
+  const utcPreview = useMemo(() => {
+    if (triggerTab !== "recurring") return null;
+    return tzCronToUtcCron(computedCron, config.timezone || "Asia/Seoul");
+  }, [triggerTab, computedCron, config.timezone]);
+
+  const availableParentTasks = useMemo(
+    () => allTasks.filter((t) => t.id !== editingTask?.id),
+    [allTasks, editingTask]
+  );
+
+  const mentionCandidates = useMemo(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    return availableParentTasks.filter(
+      (t) =>
+        t.id.toLowerCase().includes(q) || t.title.toLowerCase().includes(q)
+    );
+  }, [mentionQuery, availableParentTasks]);
+
+  const requiredSecretName = useMemo(
+    () =>
+      getRequiredSecretForTaskModel(
+        provider,
+        customEndpointId,
+        config.customEndpoints
+      ),
+    [provider, customEndpointId, config.customEndpoints]
+  );
+
+  const isSelectedSecretMissing =
+    providerKind !== "demo" &&
+    Boolean(requiredSecretName) &&
+    !secretNames.includes(requiredSecretName!);
+
+  if (!open) return null;
+
+  const handlePromptChange = (val: string, cursorPos: number) => {
+    setPromptBody(val);
+    const before = val.slice(0, cursorPos);
+    const match = before.match(/@([a-z0-9가-힣_-]*)$/i);
+    if (match) {
+      setMentionQuery(match[1]);
+      setMentionRange({ start: cursorPos - match[0].length, end: cursorPos });
+    } else {
+      setMentionQuery(null);
+      setMentionRange(null);
+    }
+  };
+
+  const insertMention = (taskId: string) => {
+    if (!mentionRange) return;
+    const next =
+      promptBody.slice(0, mentionRange.start) +
+      `@${taskId} ` +
+      promptBody.slice(mentionRange.end);
+    setPromptBody(next);
+    setMentionQuery(null);
+    setMentionRange(null);
+    requestAnimationFrame(() => promptRef.current?.focus());
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (!title.trim()) {
+      setError("작업 제목을 입력하세요.");
+      return;
+    }
+    if (!promptBody.trim()) {
+      setError("프롬프트 내용을 입력하세요.");
+      return;
+    }
+    if (triggerTab === "after_task" && !parentTaskId) {
+      setError("선행 작업을 선택하세요.");
+      return;
+    }
+    if (triggerTab === "once" && !oneTimeStr) {
+      setError("단발성 실행 일시를 선택하세요.");
+      return;
+    }
+
+    const payload: Partial<LindaTask> = {
+      ...(editingTask ? { id: editingTask.id, providerMeta: editingTask.providerMeta } : {}),
+      title: title.trim(),
+      color,
+      enabled,
+      status: enabled ? "active" : "paused",
+      trigger: {
+        type: triggerTab === "after_task" ? "after_task" : "schedule",
+        mode: triggerTab === "once" ? "once" : "recurring",
+        timezone: config.timezone || "Asia/Seoul",
+        cron: triggerTab === "recurring" ? computedCron : null,
+        oneTimeAt:
+          triggerTab === "once" ? new Date(oneTimeStr).toISOString() : null,
+        durationMinutes,
+        parentTaskId: triggerTab === "after_task" ? parentTaskId : null,
+        runOnParentStatus,
+      },
+      model: {
+        provider,
+        modelId,
+        customEndpointId: provider === "custom" ? customEndpointId : null,
+        executionMode: provider === "custom" ? "realtime" : executionMode,
+        temperature,
+        maxTokens,
+        webSearch:
+          provider === "custom" || executionMode === "batch" ? false : webSearch,
+      },
+      prompt: {
+        system: systemPrompt.trim(),
+        body: promptBody.trim(),
+      },
+      contextSources: sources
+        .filter((s) =>
+          s.type === "git_commits"
+            ? s.repo.trim().length > 0
+            : s.url.trim().length > 0
+        )
+        .map((s) =>
+          s.type === "git_commits"
+            ? {
+                ...s,
+                repo: s.repo.trim(),
+                branch: s.branch?.trim() || undefined,
+                label: s.label?.trim() || undefined,
+                baseUrl: s.baseUrl?.trim() || undefined,
+              }
+            : {
+                ...s,
+                url: s.url.trim(),
+                label: s.label?.trim() || undefined,
+              }
+        ),
+      mentionOptions: editingTask?.mentionOptions || {
+        maxCharsPerMention: 24000,
+        onMissingMention: "warn_and_continue",
+      },
+      notifications: {
+        enabled: notifyEnabled,
+        overrideWebhookSecretName:
+          editingTask?.notifications?.overrideWebhookSecretName || null,
+        onSuccess: true,
+        onFailure: true,
+      },
+    };
+
+    setSaving(true);
+    try {
+      await onSave(payload, Boolean(editingTask));
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "저장에 실패했습니다.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleModelSelect = (value: string) => {
+    if (value.startsWith("custom::")) {
+      const epId = value.slice("custom::".length);
+      setProvider("custom");
+      setCustomEndpointId(epId);
+      setManualModelId(false);
+      setExecutionMode("realtime");
+      setWebSearch(false);
+      return;
+    }
+    if (value.startsWith("custom_id::")) {
+      const prov = value.slice("custom_id::".length) as AiProvider;
+      setProvider(prov);
+      setCustomEndpointId(null);
+      setManualModelId(true);
+      return;
+    }
+    const [prov, mId] = value.split("::");
+    setProvider(prov as AiProvider);
+    setModelId(mId);
+    setCustomEndpointId(null);
+    setManualModelId(false);
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 flex justify-end">
+      <div
+        className="absolute inset-0 bg-black/35 backdrop-blur-[1px]"
+        onClick={onClose}
+      />
+      <aside className="relative z-10 flex h-full w-full max-w-xl flex-col border-l linda-border linda-panel shadow-2xl animate-drawer-in">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b linda-border px-5 py-4">
+          <div>
+            <h2 className="text-base font-semibold">
+              {editingTask ? "작업 편집" : "새 AI 작업 예약"}
+            </h2>
+            {editingTask ? (
+              <p className="text-[11px] font-mono linda-muted mt-0.5">
+                .linda/tasks/{editingTask.id}.json
+              </p>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="작업 편집기 닫기"
+            className="rounded-lg p-1.5 linda-muted hover:bg-[var(--surface-elevated)] cursor-pointer"
+          >
+            <X className="h-4.5 w-4.5" />
+          </button>
+        </div>
+
+        {/* Form Body */}
+        <form
+          onSubmit={handleSubmit}
+          className="flex flex-1 flex-col overflow-hidden"
+        >
+          <div className="flex-1 overflow-y-auto linda-scroll p-5 space-y-5">
+            {error ? (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-400">
+                {error}
+              </div>
+            ) : null}
+
+            {/* Title + Enabled */}
+            <div className="space-y-3">
+              <div className="flex items-center gap-3">
+                <input
+                  type="text"
+                  autoFocus
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="예: 아침 AI 뉴스 요약"
+                  className="flex-1 rounded-xl border linda-border bg-transparent px-3.5 py-2.5 text-sm font-medium outline-none focus:border-indigo-500"
+                />
+                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={enabled}
+                    onChange={(e) => setEnabled(e.target.checked)}
+                    className="h-4 w-4 rounded"
+                  />
+                  활성
+                </label>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {TASK_COLORS.map((c) => (
+                  <button
+                    key={c.value}
+                    type="button"
+                    onClick={() => setColor(c.value)}
+                    aria-label={c.name}
+                    className={`h-6 w-6 rounded-full transition cursor-pointer ${
+                      color === c.value
+                        ? "ring-2 ring-offset-2 ring-indigo-500 dark:ring-offset-[#121620] scale-110"
+                        : "opacity-75 hover:opacity-100"
+                    }`}
+                    style={{ backgroundColor: c.value }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            {/* Trigger Section */}
+            <section className="rounded-xl border linda-border linda-elevated p-4 space-y-3">
+              <div className="text-xs font-semibold">실행 트리거</div>
+              <div className="grid grid-cols-3 gap-1 rounded-lg linda-panel border linda-border p-1">
+                {(
+                  [
+                    ["recurring", "반복 스케줄"],
+                    ["once", "단발성 예약"],
+                    ["after_task", "연쇄 실행"],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setTriggerTab(val)}
+                    className={`rounded-md py-1.5 text-xs font-medium transition cursor-pointer ${
+                      triggerTab === val
+                        ? "bg-indigo-600 text-white"
+                        : "linda-muted hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {triggerTab === "recurring" ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        ["daily", "매일"],
+                        ["weekdays", "평일"],
+                        ["weekly", "매주"],
+                        ["monthly", "매월"],
+                        ["custom", "Cron 직접"],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => setSchedulePreset(val)}
+                        className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                          schedulePreset === val
+                            ? "border-indigo-500 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+                            : "linda-border linda-panel linda-secondary"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {schedulePreset !== "custom" ? (
+                    <div className="flex items-center gap-3">
+                      <label className="text-xs linda-muted">실행 시각</label>
+                      <input
+                        type="time"
+                        value={timeStr}
+                        onChange={(e) => setTimeStr(e.target.value)}
+                        className="rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                      />
+                      <span className="text-[11px] linda-muted">
+                        ({config.timezone})
+                      </span>
+                    </div>
+                  ) : (
+                    <input
+                      type="text"
+                      value={customCron}
+                      onChange={(e) => setCustomCron(e.target.value)}
+                      placeholder="30 8 * * 1-5"
+                      className="w-full rounded-lg border linda-border linda-panel px-3 py-2 text-xs font-mono outline-none focus:border-indigo-500"
+                    />
+                  )}
+
+                  {schedulePreset === "weekly" ? (
+                    <div className="flex items-center gap-1.5">
+                      {WEEKDAY_ITEMS.map((d) => {
+                        const active = selectedDays.includes(d.val);
+                        return (
+                          <button
+                            key={d.val}
+                            type="button"
+                            onClick={() =>
+                              setSelectedDays((prev) =>
+                                prev.includes(d.val)
+                                  ? prev.filter((x) => x !== d.val)
+                                  : [...prev, d.val]
+                              )
+                            }
+                            className={`h-8 w-8 rounded-full text-xs font-medium transition cursor-pointer ${
+                              active
+                                ? "bg-indigo-600 text-white"
+                                : "border linda-border linda-panel linda-secondary"
+                            }`}
+                          >
+                            {d.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {schedulePreset === "monthly" ? (
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="linda-muted">매월</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={28}
+                        value={monthlyDay}
+                        onChange={(e) =>
+                          setMonthlyDay(Math.max(1, Math.min(28, Number(e.target.value))))
+                        }
+                        className="w-16 rounded-lg border linda-border linda-panel px-2 py-1 font-mono"
+                      />
+                      <span className="linda-muted">일</span>
+                    </div>
+                  ) : null}
+
+                  {utcPreview ? (
+                    <div className="rounded-lg linda-panel border linda-border px-2.5 py-2 text-[11px] font-mono linda-muted space-y-0.5">
+                      <div>
+                        로컬 Cron ({config.timezone}):{" "}
+                        <span className="text-[var(--text-primary)]">{computedCron}</span>
+                      </div>
+                      <div>
+                        GitHub UTC 변환:{" "}
+                        <span className="text-indigo-500">{utcPreview.utcCron}</span>
+                        {providerKind === "gitlab" ? " (GitLab은 로컬 TZ 네이티브 지원)" : ""}
+                      </div>
+                      {utcPreview.warning ? (
+                        <div className="text-amber-500">{utcPreview.warning}</div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : triggerTab === "once" ? (
+                <div className="space-y-2">
+                  <label className="block text-xs linda-muted">실행 일시</label>
+                  <input
+                    type="datetime-local"
+                    value={oneTimeStr}
+                    onChange={(e) => setOneTimeStr(e.target.value)}
+                    className="w-full rounded-lg border linda-border linda-panel px-3 py-2 text-xs font-mono outline-none focus:border-indigo-500"
+                  />
+                  <p className="text-[11px] linda-muted">
+                    실행이 성공하면 러너가 자동으로 작업을 완료 처리하고 스케줄을
+                    비활성화합니다.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs linda-muted mb-1">
+                      선행 작업
+                    </label>
+                    <select
+                      value={parentTaskId}
+                      onChange={(e) => setParentTaskId(e.target.value)}
+                      className="w-full rounded-lg border linda-border linda-panel px-3 py-2 text-xs outline-none focus:border-indigo-500"
+                    >
+                      <option value="">선행 작업 선택...</option>
+                      {availableParentTasks.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title} (@{t.id})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs linda-muted mb-1">
+                      실행 조건
+                    </label>
+                    <select
+                      value={runOnParentStatus}
+                      onChange={(e) =>
+                        setRunOnParentStatus(
+                          e.target.value as "success" | "failure" | "always"
+                        )
+                      }
+                      className="w-full rounded-lg border linda-border linda-panel px-3 py-2 text-xs outline-none focus:border-indigo-500"
+                    >
+                      <option value="success">선행 작업 성공 직후</option>
+                      <option value="failure">선행 작업 실패 시</option>
+                      <option value="always">성공/실패 관계없이 항상</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* AI Model Section */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold">AI 모델</span>
+                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={executionMode === "batch" ? false : webSearch}
+                    onChange={(e) => setWebSearch(e.target.checked)}
+                    disabled={provider === "custom" || executionMode === "batch"}
+                    className="h-3.5 w-3.5"
+                  />
+                  <Globe className="h-3.5 w-3.5 text-indigo-500" />
+                  네이티브 웹 검색
+                </label>
+              </div>
+
+              <select
+                value={
+                  provider === "custom" && customEndpointId
+                    ? `custom::${customEndpointId}`
+                    : manualModelId ||
+                        !MODEL_CATALOG.some(
+                          (m) => m.provider === provider && m.modelId === modelId
+                        )
+                      ? `custom_id::${provider}`
+                      : `${provider}::${modelId}`
+                }
+                onChange={(e) => handleModelSelect(e.target.value)}
+                className="w-full rounded-xl border linda-border linda-panel px-3 py-2.5 text-xs font-medium outline-none focus:border-indigo-500"
+              >
+                {MODEL_CATALOG.map((m) => (
+                  <option
+                    key={`${m.provider}::${m.modelId}`}
+                    value={`${m.provider}::${m.modelId}`}
+                  >
+                    {m.label} ({m.provider}){m.badge ? ` — ${m.badge}` : ""}
+                  </option>
+                ))}
+                {(config.customEndpoints || []).map((ep) => (
+                  <option key={`custom::${ep.id}`} value={`custom::${ep.id}`}>
+                    [커스텀] {ep.name} ({ep.baseUrl})
+                  </option>
+                ))}
+                <option value="custom_id::gemini">
+                  [직접 입력] Gemini 모델 ID...
+                </option>
+                <option value="custom_id::openai">
+                  [직접 입력] OpenAI 모델 ID...
+                </option>
+                <option value="custom_id::anthropic">
+                  [직접 입력] Anthropic 모델 ID...
+                </option>
+              </select>
+
+              {provider === "custom" || manualModelId ? (
+                <div>
+                  <label className="block text-[11px] linda-muted mb-1">
+                    {provider === "custom"
+                      ? "커스텀 모델 ID (예: anthropic/claude-sonnet-4, qwen2.5-72b)"
+                      : `${provider} 모델 ID 직접 입력`}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={modelId}
+                    onChange={(e) => setModelId(e.target.value)}
+                    placeholder={
+                      provider === "gemini"
+                        ? "예: gemini-2.5-pro"
+                        : provider === "openai"
+                          ? "예: gpt-4.1"
+                          : "예: claude-sonnet-4-5"
+                    }
+                    className="w-full rounded-lg border linda-border bg-transparent px-3 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                  />
+                </div>
+              ) : null}
+
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-2 gap-1 rounded-lg border linda-border linda-elevated p-1">
+                  <button
+                    type="button"
+                    onClick={() => setExecutionMode("realtime")}
+                    className={`rounded-md py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                      executionMode === "realtime"
+                        ? "linda-panel shadow-sm text-[var(--text-primary)]"
+                        : "linda-muted hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    즉시 실행 (실시간)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={provider === "custom"}
+                    onClick={() => {
+                      setExecutionMode("batch");
+                      setWebSearch(false);
+                    }}
+                    className={`rounded-md py-1.5 text-[11px] font-medium transition ${
+                      provider === "custom"
+                        ? "opacity-45 cursor-not-allowed linda-muted"
+                        : executionMode === "batch"
+                          ? "bg-emerald-600 text-white shadow-sm cursor-pointer"
+                          : "linda-muted hover:text-[var(--text-primary)] cursor-pointer"
+                    }`}
+                  >
+                    배치 API (50% 절감)
+                  </button>
+                </div>
+                {provider === "custom" ? (
+                  <p className="text-[11px] linda-muted">
+                    커스텀 LLM 엔드포인트는 즉시 실행만 지원합니다.
+                  </p>
+                ) : executionMode === "batch" ? (
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 leading-relaxed">
+                    예약 시각에 요청을 제출하고 즉시 종료한 뒤, 주기적으로(또는
+                    수동 확인 버튼으로) 완료 결과를 수집합니다. 최대 24시간
+                    비동기 처리 · 웹 검색 비활성 · 결제 수단 연결된 API 키(Tier
+                    1+) 권장.
+                  </p>
+                ) : null}
+              </div>
+
+              {isSelectedSecretMissing ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+                  <span className="flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>
+                      이 모델 실행에 필요한{" "}
+                      <code className="font-mono font-semibold">
+                        {requiredSecretName}
+                      </code>
+                      가 아직 등록되지 않았습니다.
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onOpenSecretsSettings}
+                    className="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-500 cursor-pointer shrink-0"
+                  >
+                    지금 API 키 등록하기
+                  </button>
+                </div>
+              ) : null}
+
+              <button
+                type="button"
+                onClick={() => setShowAdvancedModel((v) => !v)}
+                className="flex items-center gap-1 text-[11px] linda-muted hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition ${showAdvancedModel ? "rotate-180" : ""}`}
+                />
+                고급 파라미터 (Temperature, Max Tokens, 캘린더 길이)
+              </button>
+
+              {showAdvancedModel ? (
+                <div className="grid grid-cols-3 gap-2 rounded-xl border linda-border linda-elevated p-3 text-xs">
+                  <div>
+                    <label className="block text-[11px] linda-muted mb-1">
+                      Temperature
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      max="2"
+                      value={temperature}
+                      onChange={(e) => setTemperature(Number(e.target.value))}
+                      className="w-full rounded border linda-border linda-panel px-2 py-1 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] linda-muted mb-1">
+                      Max Tokens
+                    </label>
+                    <input
+                      type="number"
+                      min="128"
+                      max="65536"
+                      value={maxTokens}
+                      onChange={(e) => setMaxTokens(Number(e.target.value))}
+                      className="w-full rounded border linda-border linda-panel px-2 py-1 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] linda-muted mb-1">
+                      표시 시간(분)
+                    </label>
+                    <input
+                      type="number"
+                      min="15"
+                      max="240"
+                      step="15"
+                      value={durationMinutes}
+                      onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                      className="w-full rounded border linda-border linda-panel px-2 py-1 font-mono"
+                    />
+                  </div>
+                </div>
+              ) : null}
+            </section>
+
+            {/* Prompt Editor with @mention autocomplete */}
+            <section className="space-y-2 relative">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold">프롬프트</span>
+                <button
+                  type="button"
+                  onClick={() => setShowSystem((v) => !v)}
+                  className="text-[11px] text-indigo-500 hover:underline cursor-pointer"
+                >
+                  {showSystem ? "시스템 프롬프트 접기" : "+ 시스템 프롬프트"}
+                </button>
+              </div>
+
+              {showSystem ? (
+                <textarea
+                  rows={2}
+                  value={systemPrompt}
+                  onChange={(e) => setSystemPrompt(e.target.value)}
+                  placeholder="역할과 출력 형식을 지시하세요..."
+                  className="w-full rounded-xl border linda-border bg-transparent px-3 py-2 text-xs outline-none focus:border-indigo-500"
+                />
+              ) : null}
+
+              <div className="relative">
+                <textarea
+                  ref={promptRef}
+                  rows={5}
+                  value={promptBody}
+                  onChange={(e) =>
+                    handlePromptChange(e.target.value, e.target.selectionStart)
+                  }
+                  placeholder="AI에게 맡길 업무를 작성하세요. '@'를 입력해 이전 작업 결과를 주입할 수 있습니다."
+                  className="w-full rounded-xl border linda-border bg-transparent px-3 py-2.5 text-sm leading-relaxed outline-none focus:border-indigo-500"
+                />
+
+                {mentionQuery !== null && mentionCandidates.length > 0 ? (
+                  <div className="absolute left-0 right-0 bottom-full mb-1 z-30 rounded-xl border linda-border linda-panel shadow-xl overflow-hidden max-h-44 overflow-y-auto">
+                    <div className="px-3 py-1.5 text-[10px] font-medium linda-muted border-b linda-border linda-elevated">
+                      이전 작업 결과 주입 (@멘션)
+                    </div>
+                    {mentionCandidates.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => insertMention(t.id)}
+                        className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-[var(--surface-elevated)] cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 font-medium">
+                          <span
+                            className="h-2.5 w-2.5 rounded-full"
+                            style={{ backgroundColor: t.color }}
+                          />
+                          {t.title}
+                        </span>
+                        <span className="font-mono text-[11px] linda-muted">
+                          @{t.id}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+              <p className="text-[11px] linda-muted">
+                팁: 본문에 <code className="font-mono">@작업-id</code>를 넣으면
+                해당 작업의 가장 최근 성공 마크다운이 실행 시점에 자동 주입됩니다.
+              </p>
+            </section>
+
+            {/* Context Sources (URL / RSS / Git commits) */}
+            <section className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold">
+                  외부 컨텍스트 소스 (Git 커밋 · URL · RSS)
+                </span>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const gitProv: "github" | "gitlab" =
+                        providerKind === "gitlab" ? "gitlab" : "github";
+                      const newSrc: GitCommitsContextSource = {
+                        type: "git_commits",
+                        provider: gitProv,
+                        repo: repos[0]?.fullName || "",
+                        sinceHours: 24,
+                        maxCommits: 10,
+                        includeDiff: true,
+                        maxDiffChars: 30000,
+                        ...(gitProv === "gitlab" && sessionBaseUrl
+                          ? { baseUrl: sessionBaseUrl }
+                          : {}),
+                      };
+                      setSources((prev) => [...prev, newSrc]);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                  >
+                    <GitBranch className="h-3.5 w-3.5" />
+                    Git 커밋(diff) 추가
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSources((prev) => [
+                        ...prev,
+                        { type: "rss", url: "", maxItems: 10 },
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-500 hover:underline cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    URL / RSS
+                  </button>
+                </div>
+              </div>
+
+              {sources.map((src, idx) =>
+                src.type === "git_commits" ? (
+                  <div
+                    key={idx}
+                    className="rounded-xl border linda-border linda-elevated p-3 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                        <GitBranch className="h-3.5 w-3.5" />
+                        Git 커밋 &amp; Diff ({src.provider})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSources((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label="소스 제거"
+                        className="p-1 linda-muted hover:text-rose-500 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div className="sm:col-span-2">
+                        <label className="block text-[10px] linda-muted mb-1">
+                          대상 저장소
+                        </label>
+                        {repos.length > 0 && !manualRepoIndexes[idx] ? (
+                          <select
+                            value={
+                              repos.some((r) => r.fullName === src.repo)
+                                ? src.repo
+                                : "__manual__"
+                            }
+                            onChange={(e) => {
+                              const next = [...sources];
+                              if (e.target.value === "__manual__") {
+                                setManualRepoIndexes((prev) => ({
+                                  ...prev,
+                                  [idx]: true,
+                                }));
+                              } else {
+                                next[idx] = { ...src, repo: e.target.value };
+                                setSources(next);
+                              }
+                            }}
+                            className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                          >
+                            <option value="">저장소 선택...</option>
+                            {repos.map((r) => (
+                              <option key={r.fullName} value={r.fullName}>
+                                {r.fullName}
+                                {r.private ? " (private)" : ""}
+                              </option>
+                            ))}
+                            <option value="__manual__">
+                              직접 입력 (owner/repo)...
+                            </option>
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            value={src.repo}
+                            onChange={(e) => {
+                              const next = [...sources];
+                              next[idx] = { ...src, repo: e.target.value };
+                              setSources(next);
+                            }}
+                            placeholder={
+                              loadingRepos
+                                ? "저장소 목록 불러오는 중..."
+                                : "owner/repo 또는 group/project"
+                            }
+                            className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                          />
+                        )}
+                      </div>
+                      <div>
+                        <label className="block text-[10px] linda-muted mb-1">
+                          브랜치 (선택)
+                        </label>
+                        <input
+                          type="text"
+                          value={src.branch || ""}
+                          onChange={(e) => {
+                            const next = [...sources];
+                            next[idx] = { ...src, branch: e.target.value };
+                            setSources(next);
+                          }}
+                          placeholder="기본 브랜치"
+                          className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
+                      <label className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] linda-muted">범위</span>
+                        <select
+                          value={src.sinceHours}
+                          onChange={(e) => {
+                            const next = [...sources];
+                            next[idx] = {
+                              ...src,
+                              sinceHours: Number(e.target.value),
+                            };
+                            setSources(next);
+                          }}
+                          className="rounded-md border linda-border linda-panel px-2 py-1 text-[11px]"
+                        >
+                          <option value={24}>최근 24시간</option>
+                          <option value={48}>최근 48시간</option>
+                          <option value={72}>최근 72시간</option>
+                          <option value={168}>최근 7일</option>
+                        </select>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] linda-muted">최대</span>
+                        <select
+                          value={src.maxCommits}
+                          onChange={(e) => {
+                            const next = [...sources];
+                            next[idx] = {
+                              ...src,
+                              maxCommits: Number(e.target.value),
+                            };
+                            setSources(next);
+                          }}
+                          className="rounded-md border linda-border linda-panel px-2 py-1 text-[11px]"
+                        >
+                          <option value={5}>5개</option>
+                          <option value={10}>10개</option>
+                          <option value={20}>20개</option>
+                        </select>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={src.includeDiff}
+                          onChange={(e) => {
+                            const next = [...sources];
+                            next[idx] = {
+                              ...src,
+                              includeDiff: e.target.checked,
+                            };
+                            setSources(next);
+                          }}
+                          className="h-3.5 w-3.5"
+                        />
+                        <span className="text-[11px]">코드 diff 포함</span>
+                      </label>
+                    </div>
+
+                    {providerKind !== "demo" &&
+                    !secretNames.includes("LINDA_GIT_TOKEN") ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                        <span>
+                          Private 저장소 커밋을 읽으려면{" "}
+                          <code className="font-mono font-semibold">
+                            LINDA_GIT_TOKEN
+                          </code>{" "}
+                          시크릿이 필요합니다.
+                        </span>
+                        <button
+                          type="button"
+                          disabled={syncingGitToken}
+                          onClick={async () => {
+                            setSyncingGitToken(true);
+                            try {
+                              const res = await fetch(
+                                "/api/secrets/sync-git-token",
+                                { method: "POST" }
+                              );
+                              if (!res.ok) {
+                                const data = await res.json().catch(() => ({}));
+                                throw new Error(
+                                  data.error || "토큰 동기화에 실패했습니다."
+                                );
+                              }
+                              onSecretSaved?.("LINDA_GIT_TOKEN");
+                            } catch (err) {
+                              setError(
+                                err instanceof Error
+                                  ? err.message
+                                  : "LINDA_GIT_TOKEN 등록 실패"
+                              );
+                            } finally {
+                              setSyncingGitToken(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-amber-500 disabled:opacity-60 cursor-pointer shrink-0"
+                        >
+                          {syncingGitToken ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : null}
+                          현재 Git 토큰으로 원클릭 등록
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : (
+                  <div
+                    key={idx}
+                    className="flex items-center gap-2 rounded-xl border linda-border linda-elevated p-2"
+                  >
+                    <select
+                      value={src.type}
+                      onChange={(e) => {
+                        const next = [...sources];
+                        next[idx] = {
+                          ...src,
+                          type: e.target.value as "url" | "rss",
+                        };
+                        setSources(next);
+                      }}
+                      className="rounded-lg border linda-border linda-panel px-2 py-1.5 text-xs"
+                    >
+                      <option value="rss">RSS</option>
+                      <option value="url">URL</option>
+                    </select>
+                    {src.type === "rss" ? (
+                      <Rss className="h-3.5 w-3.5 linda-muted shrink-0" />
+                    ) : (
+                      <Link2 className="h-3.5 w-3.5 linda-muted shrink-0" />
+                    )}
+                    <input
+                      type="url"
+                      value={src.url}
+                      onChange={(e) => {
+                        const next = [...sources];
+                        next[idx] = { ...src, url: e.target.value };
+                        setSources(next);
+                      }}
+                      placeholder="https://..."
+                      className="flex-1 min-w-0 rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSources((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      aria-label="소스 제거"
+                      className="p-1 linda-muted hover:text-rose-500 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )
+              )}
+            </section>
+
+            {/* Notifications */}
+            <label className="flex items-center justify-between rounded-xl border linda-border linda-elevated px-3.5 py-2.5 cursor-pointer">
+              <div className="flex items-center gap-2 text-xs">
+                <Bell className="h-3.5 w-3.5 text-indigo-500" />
+                <span>완료/실패 시 Webhook 알림 전송</span>
+              </div>
+              <input
+                type="checkbox"
+                checked={notifyEnabled}
+                onChange={(e) => setNotifyEnabled(e.target.checked)}
+                className="h-4 w-4"
+              />
+            </label>
+          </div>
+
+          {/* Footer */}
+          <div className="flex items-center justify-between gap-2 border-t linda-border px-5 py-3.5 linda-panel">
+            <div className="flex items-center gap-2">
+              {editingTask ? (
+                confirmDelete ? (
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={async () => {
+                      setDeleting(true);
+                      try {
+                        await onDelete(editingTask);
+                        onClose();
+                      } finally {
+                        setDeleting(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-2 text-xs font-medium text-white hover:bg-rose-500 cursor-pointer"
+                  >
+                    {deleting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : null}
+                    삭제 확인
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border linda-border px-3 py-2 text-xs font-medium text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    삭제
+                  </button>
+                )
+              ) : null}
+
+              {editingTask ? (
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={async () => {
+                    setRunning(true);
+                    try {
+                      await onRunNow(editingTask);
+                    } finally {
+                      setRunning(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border linda-border px-3 py-2 text-xs font-medium hover:bg-[var(--surface-elevated)] cursor-pointer"
+                >
+                  {running ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5 text-emerald-500" />
+                  )}
+                  지금 실행
+                </button>
+              ) : null}
+            </div>
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-60 cursor-pointer"
+            >
+              {saving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              {editingTask ? "커밋 저장" : "작업 예약"}
+            </button>
+          </div>
+        </form>
+      </aside>
+    </div>
+  );
+}
