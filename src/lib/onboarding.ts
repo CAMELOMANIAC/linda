@@ -264,6 +264,17 @@ export function getRequiredSecretForTaskModel(
   return null;
 }
 
+export function getRequiredSecretForCodingAgent(
+  cli: "claude" | "codex" | "gemini",
+  allowRunnerAuth: boolean = false
+): string | null {
+  if (allowRunnerAuth) return null;
+  if (cli === "claude") return "ANTHROPIC_API_KEY";
+  if (cli === "codex") return "OPENAI_API_KEY";
+  if (cli === "gemini") return "GEMINI_API_KEY";
+  return null;
+}
+
 export interface OnboardingProgress {
   hasAiKey: boolean;
   hasTask: boolean;

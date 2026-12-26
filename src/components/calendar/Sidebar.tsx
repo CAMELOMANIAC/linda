@@ -19,6 +19,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Code2,
   CornerDownRight,
   Inbox,
   ListTodo,
@@ -262,6 +263,9 @@ export function Sidebar({
                       {isChained ? (
                         <CornerDownRight className="h-3 w-3 shrink-0 linda-muted" />
                       ) : null}
+                      {task.kind === "coding_agent" ? (
+                        <Code2 className="h-3 w-3 shrink-0 text-emerald-500" />
+                      ) : null}
                       <span
                         className={`text-xs font-medium truncate ${
                           task.enabled ? "" : "line-through linda-muted"
@@ -271,7 +275,10 @@ export function Sidebar({
                       </span>
                     </div>
                     <p className="text-[11px] linda-muted truncate mt-0.5">
-                      {describeSchedule(task)} · {task.model.modelId}
+                      {describeSchedule(task)} ·{" "}
+                      {task.kind === "coding_agent"
+                        ? task.codingAgent?.cli || "agent"
+                        : task.model.modelId}
                     </p>
                     {task.status === "completed" ? (
                       <span className="inline-block mt-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">

@@ -36,7 +36,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
   private async request<T>(
     path: string,
     init: RequestInit = {}
-  ): Promise<{ status: number; data: T }> {
+  ): Promise<{ status: number; data: T; headers: Headers }> {
     const res = await fetch(`${GITHUB_API}${path}`, {
       ...init,
       headers: {
@@ -50,7 +50,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
     });
 
     if (res.status === 204) {
-      return { status: 204, data: undefined as T };
+      return { status: 204, data: undefined as T, headers: res.headers };
     }
     const text = await res.text();
     const json = text ? JSON.parse(text) : undefined;
@@ -62,7 +62,24 @@ export class GitHubActionsProvider implements SchedulerProvider {
       err.status = res.status;
       throw err;
     }
-    return { status: res.status, data: json as T };
+    return { status: res.status, data: json as T, headers: res.headers };
+  }
+
+  private parseNextLinkPath(linkHeader: string | null): string | null {
+    if (!linkHeader) return null;
+    for (const part of linkHeader.split(",")) {
+      const match = part.match(/<([^>]+)>\s*;\s*rel="next"/i);
+      if (!match) continue;
+      const rawUrl = match[1].trim();
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.origin !== GITHUB_API) return null;
+        return `${parsed.pathname}${parsed.search}`;
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 
   private toRepoDescriptor(raw: {
@@ -144,17 +161,31 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async listRepositories(): Promise<RepoDescriptor[]> {
-    const { data } = await this.request<
-      Array<{
-        owner: { login: string };
-        name: string;
-        full_name: string;
-        default_branch?: string;
-        private: boolean;
-        html_url: string;
-      }>
-    >("/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member");
-    return data.map((r) => this.toRepoDescriptor(r));
+    const MAX_PAGES = 10;
+    const seen = new Set<string>();
+    const results: RepoDescriptor[] = [];
+    let nextPath: string | null =
+      "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member";
+
+    for (let page = 0; page < MAX_PAGES && nextPath; page++) {
+      const { data, headers } = await this.request<
+        Array<{
+          owner: { login: string };
+          name: string;
+          full_name: string;
+          default_branch?: string;
+          private: boolean;
+          html_url: string;
+        }>
+      >(nextPath);
+      for (const r of data || []) {
+        if (seen.has(r.full_name)) continue;
+        seen.add(r.full_name);
+        results.push(this.toRepoDescriptor(r));
+      }
+      nextPath = this.parseNextLinkPath(headers.get("link"));
+    }
+    return results;
   }
 
   async getRepoByFullName(fullName: string): Promise<RepoDescriptor> {
@@ -491,9 +522,23 @@ export class GitHubActionsProvider implements SchedulerProvider {
     const hasOverrideWebhook = Boolean(
       task.notifications?.overrideWebhookSecretName
     );
+    const capabilitiesChanged =
+      prevTask?.kind !== task.kind ||
+      JSON.stringify(prevTask?.postActions || []) !==
+        JSON.stringify(task.postActions || []) ||
+      JSON.stringify(prevTask?.codingAgent || null) !==
+        JSON.stringify(task.codingAgent || null);
+    const hasCapabilities =
+      task.kind === "coding_agent" ||
+      (task.postActions || []).some(
+        (a) => a.type === "create_issue" && a.enabled !== false
+      );
     const shouldSyncAncestors =
       (task.trigger.type === "after_task" &&
-        (hasOverrideWebhook || webhookChanged)) ||
+        (hasOverrideWebhook ||
+          webhookChanged ||
+          hasCapabilities ||
+          capabilitiesChanged)) ||
       (prevTask?.trigger.type === "after_task" &&
         prevTask.trigger.parentTaskId !== task.trigger.parentTaskId);
 
@@ -771,10 +816,20 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {
-    const { data } = await this.request<{
-      secrets: Array<{ name: string }>;
-    }>(`/repos/${repo.fullName}/actions/secrets?per_page=100`);
-    return (data.secrets || []).map((s) => s.name);
+    const MAX_PAGES = 10;
+    const names = new Set<string>();
+    let nextPath: string | null = `/repos/${repo.fullName}/actions/secrets?per_page=100`;
+
+    for (let page = 0; page < MAX_PAGES && nextPath; page++) {
+      const { data, headers } = await this.request<{
+        secrets: Array<{ name: string }>;
+      }>(nextPath);
+      for (const s of data.secrets || []) {
+        names.add(s.name);
+      }
+      nextPath = this.parseNextLinkPath(headers.get("link"));
+    }
+    return Array.from(names);
   }
 
   async upsertSecret(

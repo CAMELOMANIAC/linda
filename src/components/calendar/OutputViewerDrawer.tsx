@@ -20,6 +20,7 @@ import {
   Play,
   Send,
   Sparkles,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -38,6 +39,7 @@ interface OutputViewerDrawerProps {
   onClose: () => void;
   onRerunTask: (taskId: string) => void;
   onEditTask?: (task: LindaTask) => void;
+  onDeleteLog?: (log: LogEntry) => Promise<void>;
   onRunFollowUp?: (input: {
     sourceLog: LogEntry;
     sourceContent: string;
@@ -63,6 +65,7 @@ export function OutputViewerDrawer({
   onClose,
   onRerunTask,
   onEditTask,
+  onDeleteLog,
   onRunFollowUp,
   onToast,
 }: OutputViewerDrawerProps) {
@@ -70,6 +73,8 @@ export function OutputViewerDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   // Action panel state
   const [actionMode, setActionMode] = useState<ActionPanelMode>(null);
@@ -108,6 +113,8 @@ export function OutputViewerDrawer({
     setCreatedIssueResult(null);
     setCreatedCommentUrl(null);
     setFollowUpText("");
+    setConfirmDelete(false);
+    setDeleting(false);
   }, [log?.runId]);
 
   useEffect(() => {
@@ -417,6 +424,42 @@ export function OutputViewerDrawer({
                 ? "수동 실행"
                 : "정기 스케줄"}
           </span>
+          {(log.createdIssues || doc?.frontmatter?.createdIssues || []).map(
+            (iss) => (
+              <a
+                key={`iss-${iss.repo}-${iss.number}-${iss.action}`}
+                href={iss.webUrl || "#"}
+                target={iss.webUrl ? "_blank" : undefined}
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-300 hover:underline"
+                title={`${iss.repo}#${iss.number} (${iss.action})`}
+              >
+                <MessageSquarePlus className="h-3 w-3" />
+                #{iss.number}{" "}
+                {iss.action === "created"
+                  ? "생성"
+                  : iss.action === "commented"
+                    ? "코멘트"
+                    : "중복 스킵"}
+              </a>
+            )
+          )}
+          {(() => {
+            const pr = log.createdPr || doc?.frontmatter?.createdPr;
+            if (!pr) return null;
+            return (
+              <a
+                href={pr.webUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300 hover:underline"
+                title={`${pr.repo} (${pr.branch})`}
+              >
+                <GitPullRequest className="h-3 w-3" />
+                {pr.draft ? "Draft " : ""}PR #{pr.number}
+              </a>
+            );
+          })()}
         </div>
 
         {/* Body */}
@@ -755,6 +798,41 @@ export function OutputViewerDrawer({
           </div>
 
           <div className="flex items-center gap-2">
+            {onDeleteLog ? (
+              confirmDelete ? (
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={async () => {
+                    setDeleting(true);
+                    try {
+                      await onDeleteLog(log);
+                      onClose();
+                    } catch {
+                      setConfirmDelete(false);
+                    } finally {
+                      setDeleting(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
+                >
+                  {deleting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : null}
+                  삭제 확인
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border linda-border px-2.5 py-1.5 text-xs font-medium text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                  title="이 실행 로그 삭제"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  삭제
+                </button>
+              )
+            ) : null}
             {linkedTask && onEditTask ? (
               <button
                 type="button"

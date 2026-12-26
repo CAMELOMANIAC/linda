@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   Bell,
   ChevronDown,
+  Code2,
   GitBranch,
   GitPullRequest,
   Globe,
@@ -15,22 +16,45 @@ import {
   Plus,
   Rss,
   Save,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
-import { MODEL_CATALOG, TASK_COLORS } from "@/lib/constants";
+import {
+  CODING_AGENT_CLI_PRESETS,
+  MODEL_CATALOG,
+  TASK_COLORS,
+} from "@/lib/constants";
 import { tzCronToUtcCron } from "@/lib/cron-utils";
-import { getRequiredSecretForTaskModel } from "@/lib/onboarding";
+import {
+  getRequiredSecretForCodingAgent,
+  getRequiredSecretForTaskModel,
+} from "@/lib/onboarding";
 import type { RepoDescriptor } from "@/lib/providers/types";
 import type {
   AiProvider,
+  CodingAgentCli,
   ContextSource,
+  CreateIssuePostAction,
   ExecutionMode,
   GitCommitsContextSource,
   GitItemsContextSource,
   LindaConfig,
   LindaTask,
+  TaskKind,
 } from "@/lib/schemas";
+
+function isHighFrequencyCron(cron: string): boolean {
+  const parts = cron.trim().split(/\s+/);
+  if (parts.length !== 5) return false;
+  const hourField = parts[1];
+  return (
+    hourField === "*" ||
+    hourField.includes("/") ||
+    hourField.includes(",") ||
+    hourField.includes("-")
+  );
+}
 
 interface TaskEditorDrawerProps {
   open: boolean;
@@ -76,6 +100,7 @@ export function TaskEditorDrawer({
   onRunNow,
 }: TaskEditorDrawerProps) {
   const [title, setTitle] = useState("");
+  const [taskKind, setTaskKind] = useState<TaskKind>("ai");
   const [color, setColor] = useState(TASK_COLORS[0].value);
   const [enabled, setEnabled] = useState(true);
 
@@ -111,6 +136,41 @@ export function TaskEditorDrawer({
   const [manualRepoIndexes, setManualRepoIndexes] = useState<Record<number, boolean>>({});
   const [notifyEnabled, setNotifyEnabled] = useState(true);
 
+  // Automatic issue creation post-action state (for AI report tasks)
+  const [createIssueEnabled, setCreateIssueEnabled] = useState(false);
+  const [showPostAction, setShowPostAction] = useState(false);
+  const [issueProvider, setIssueProvider] = useState<"github" | "gitlab">(
+    providerKind === "gitlab" ? "gitlab" : "github"
+  );
+  const [issueRepo, setIssueRepo] = useState("");
+  const [issueManualRepo, setIssueManualRepo] = useState(false);
+  const [issueLabelsText, setIssueLabelsText] = useState("");
+  const [issueTitlePrefix, setIssueTitlePrefix] = useState("");
+  const [issueDupStrategy, setIssueDupStrategy] = useState<
+    "skip" | "comment" | "allow"
+  >("skip");
+  const [issueSkipMarker, setIssueSkipMarker] = useState("<!-- linda:no-issue -->");
+  const [issueRunOnStatus, setIssueRunOnStatus] = useState<
+    "success" | "failure" | "always"
+  >("success");
+
+  // Coding agent state (for coding_agent tasks)
+  const [agentCli, setAgentCli] = useState<CodingAgentCli>("claude");
+  const [agentProvider, setAgentProvider] = useState<"github" | "gitlab">(
+    providerKind === "gitlab" ? "gitlab" : "github"
+  );
+  const [agentRepo, setAgentRepo] = useState("");
+  const [agentManualRepo, setAgentManualRepo] = useState(false);
+  const [agentBaseBranch, setAgentBaseBranch] = useState("");
+  const [agentBranchPrefix, setAgentBranchPrefix] = useState("linda/");
+  const [agentDraftPr, setAgentDraftPr] = useState(true);
+  const [agentTestCommand, setAgentTestCommand] = useState("");
+  const [agentMaxTurns, setAgentMaxTurns] = useState(15);
+  const [agentTimeoutMinutes, setAgentTimeoutMinutes] = useState(15);
+  const [agentModelId, setAgentModelId] = useState("");
+  const [agentCommentOnLinkedIssue, setAgentCommentOnLinkedIssue] = useState(true);
+  const [agentAllowRunnerAuth, setAgentAllowRunnerAuth] = useState(false);
+
   // @mention autocomplete state
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -131,9 +191,68 @@ export function TaskEditorDrawer({
 
     if (editingTask) {
       setTitle(editingTask.title);
+      setTaskKind(editingTask.kind === "coding_agent" ? "coding_agent" : "ai");
       setColor(editingTask.color);
       setEnabled(editingTask.enabled);
       setDurationMinutes(editingTask.trigger.durationMinutes || 30);
+
+      const issueAct = editingTask.postActions?.find(
+        (a): a is CreateIssuePostAction => a.type === "create_issue"
+      );
+      if (issueAct) {
+        setCreateIssueEnabled(issueAct.enabled !== false);
+        setShowPostAction(true);
+        setIssueProvider(issueAct.provider);
+        setIssueRepo(issueAct.repo);
+        setIssueManualRepo(false);
+        setIssueLabelsText((issueAct.labels || []).join(", "));
+        setIssueTitlePrefix(issueAct.titlePrefix || "");
+        setIssueDupStrategy(issueAct.duplicateStrategy || "skip");
+        setIssueSkipMarker(issueAct.skipMarker ?? "<!-- linda:no-issue -->");
+        setIssueRunOnStatus(issueAct.runOnStatus || "success");
+      } else {
+        setCreateIssueEnabled(false);
+        setShowPostAction(false);
+        setIssueProvider(providerKind === "gitlab" ? "gitlab" : "github");
+        setIssueRepo("");
+        setIssueManualRepo(false);
+        setIssueLabelsText("");
+        setIssueTitlePrefix("");
+        setIssueDupStrategy("skip");
+        setIssueSkipMarker("<!-- linda:no-issue -->");
+        setIssueRunOnStatus("success");
+      }
+
+      if (editingTask.codingAgent) {
+        const ca = editingTask.codingAgent;
+        setAgentCli(ca.cli);
+        setAgentProvider(ca.provider);
+        setAgentRepo(ca.targetRepo);
+        setAgentManualRepo(false);
+        setAgentBaseBranch(ca.baseBranch || "");
+        setAgentBranchPrefix(ca.branchPrefix || "linda/");
+        setAgentDraftPr(ca.draftPr !== false);
+        setAgentTestCommand(ca.testCommand || "");
+        setAgentMaxTurns(ca.maxTurns || 15);
+        setAgentTimeoutMinutes(ca.timeoutMinutes || 15);
+        setAgentModelId(ca.modelId || "");
+        setAgentCommentOnLinkedIssue(ca.commentOnLinkedIssue !== false);
+        setAgentAllowRunnerAuth(Boolean(ca.allowRunnerAuth));
+      } else {
+        setAgentCli("claude");
+        setAgentProvider(providerKind === "gitlab" ? "gitlab" : "github");
+        setAgentRepo("");
+        setAgentManualRepo(false);
+        setAgentBaseBranch("");
+        setAgentBranchPrefix("linda/");
+        setAgentDraftPr(true);
+        setAgentTestCommand("");
+        setAgentMaxTurns(15);
+        setAgentTimeoutMinutes(15);
+        setAgentModelId("");
+        setAgentCommentOnLinkedIssue(true);
+        setAgentAllowRunnerAuth(false);
+      }
       setProvider(editingTask.model.provider);
       setModelId(editingTask.model.modelId);
       setCustomEndpointId(editingTask.model.customEndpointId);
@@ -201,7 +320,31 @@ export function TaskEditorDrawer({
     } else {
       const slot = initialSlotDate || new Date();
       setTitle("");
+      setTaskKind("ai");
       setColor(TASK_COLORS[Math.floor(Math.random() * TASK_COLORS.length)].value);
+      setCreateIssueEnabled(false);
+      setShowPostAction(false);
+      setIssueProvider(providerKind === "gitlab" ? "gitlab" : "github");
+      setIssueRepo("");
+      setIssueManualRepo(false);
+      setIssueLabelsText("");
+      setIssueTitlePrefix("");
+      setIssueDupStrategy("skip");
+      setIssueSkipMarker("<!-- linda:no-issue -->");
+      setIssueRunOnStatus("success");
+      setAgentCli("claude");
+      setAgentProvider(providerKind === "gitlab" ? "gitlab" : "github");
+      setAgentRepo("");
+      setAgentManualRepo(false);
+      setAgentBaseBranch("");
+      setAgentBranchPrefix("linda/");
+      setAgentDraftPr(true);
+      setAgentTestCommand("");
+      setAgentMaxTurns(15);
+      setAgentTimeoutMinutes(15);
+      setAgentModelId("");
+      setAgentCommentOnLinkedIssue(true);
+      setAgentAllowRunnerAuth(false);
       setEnabled(true);
       setTriggerTab("recurring");
       setSchedulePreset("weekdays");
@@ -247,7 +390,7 @@ export function TaskEditorDrawer({
     const hasGitSource = sources.some(
       (s) => s.type === "git_commits" || s.type === "git_items"
     );
-    if (!hasGitSource) return;
+    if (!hasGitSource && taskKind !== "coding_agent" && !createIssueEnabled) return;
     setLoadingRepos(true);
     fetch("/api/workspace/repos")
       .then((r) => r.json())
@@ -256,7 +399,7 @@ export function TaskEditorDrawer({
       })
       .catch(() => {})
       .finally(() => setLoadingRepos(false));
-  }, [open, sources, repos.length]);
+  }, [open, sources, repos.length, taskKind, createIssueEnabled]);
 
   // Escape key closes drawer
   useEffect(() => {
@@ -301,18 +444,32 @@ export function TaskEditorDrawer({
 
   const requiredSecretName = useMemo(
     () =>
-      getRequiredSecretForTaskModel(
-        provider,
-        customEndpointId,
-        config.customEndpoints
-      ),
-    [provider, customEndpointId, config.customEndpoints]
+      taskKind === "coding_agent"
+        ? getRequiredSecretForCodingAgent(agentCli, agentAllowRunnerAuth)
+        : getRequiredSecretForTaskModel(
+            provider,
+            customEndpointId,
+            config.customEndpoints
+          ),
+    [
+      taskKind,
+      agentCli,
+      agentAllowRunnerAuth,
+      provider,
+      customEndpointId,
+      config.customEndpoints,
+    ]
   );
 
   const isSelectedSecretMissing =
     providerKind !== "demo" &&
     Boolean(requiredSecretName) &&
     !secretNames.includes(requiredSecretName!);
+
+  const showHighFreqCodingAgentWarning =
+    taskKind === "coding_agent" &&
+    triggerTab === "recurring" &&
+    isHighFrequencyCron(computedCron);
 
   if (!open) return null;
 
@@ -360,10 +517,50 @@ export function TaskEditorDrawer({
       setError("단발성 실행 일시를 선택하세요.");
       return;
     }
+    if (taskKind === "coding_agent" && !agentRepo.trim()) {
+      setError("코딩 에이전트 대상 저장소(owner/repo)를 선택하거나 입력하세요.");
+      return;
+    }
+    if (taskKind === "ai" && createIssueEnabled && !issueRepo.trim()) {
+      setError("자동 이슈를 생성할 대상 저장소(owner/repo)를 선택하거나 입력하세요.");
+      return;
+    }
+
+    const cliPreset =
+      CODING_AGENT_CLI_PRESETS.find((p) => p.cli === agentCli) ||
+      CODING_AGENT_CLI_PRESETS[0];
+
+    const parsedLabels = issueLabelsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 10);
+
+    const postActions: CreateIssuePostAction[] =
+      taskKind === "ai" && createIssueEnabled && issueRepo.trim()
+        ? [
+            {
+              type: "create_issue",
+              enabled: true,
+              provider: issueProvider,
+              repo: issueRepo.trim(),
+              baseUrl:
+                issueProvider === "gitlab" && sessionBaseUrl
+                  ? sessionBaseUrl
+                  : undefined,
+              labels: parsedLabels,
+              titlePrefix: issueTitlePrefix.trim() || undefined,
+              duplicateStrategy: issueDupStrategy,
+              skipMarker: issueSkipMarker,
+              runOnStatus: issueRunOnStatus,
+            },
+          ]
+        : [];
 
     const payload: Partial<LindaTask> = {
       ...(editingTask ? { id: editingTask.id, providerMeta: editingTask.providerMeta } : {}),
       title: title.trim(),
+      kind: taskKind,
       color,
       enabled,
       status: enabled ? "active" : "paused",
@@ -378,16 +575,51 @@ export function TaskEditorDrawer({
         parentTaskId: triggerTab === "after_task" ? parentTaskId : null,
         runOnParentStatus,
       },
-      model: {
-        provider,
-        modelId,
-        customEndpointId: provider === "custom" ? customEndpointId : null,
-        executionMode: provider === "custom" ? "realtime" : executionMode,
-        temperature,
-        maxTokens,
-        webSearch:
-          provider === "custom" || executionMode === "batch" ? false : webSearch,
-      },
+      model:
+        taskKind === "coding_agent"
+          ? {
+              provider: cliPreset.provider,
+              modelId: agentModelId.trim() || cliPreset.fallbackModelId,
+              customEndpointId: null,
+              executionMode: "realtime",
+              temperature: 0.2,
+              maxTokens: 8192,
+              webSearch: false,
+            }
+          : {
+              provider,
+              modelId,
+              customEndpointId: provider === "custom" ? customEndpointId : null,
+              executionMode: provider === "custom" ? "realtime" : executionMode,
+              temperature,
+              maxTokens,
+              webSearch:
+                provider === "custom" || executionMode === "batch"
+                  ? false
+                  : webSearch,
+            },
+      postActions,
+      codingAgent:
+        taskKind === "coding_agent"
+          ? {
+              cli: agentCli,
+              provider: agentProvider,
+              targetRepo: agentRepo.trim(),
+              baseBranch: agentBaseBranch.trim() || undefined,
+              baseUrl:
+                agentProvider === "gitlab" && sessionBaseUrl
+                  ? sessionBaseUrl
+                  : undefined,
+              branchPrefix: agentBranchPrefix.trim() || "linda/",
+              draftPr: agentDraftPr,
+              testCommand: agentTestCommand.trim() || undefined,
+              maxTurns: agentMaxTurns,
+              timeoutMinutes: agentTimeoutMinutes,
+              modelId: agentModelId.trim() || undefined,
+              commentOnLinkedIssue: agentCommentOnLinkedIssue,
+              allowRunnerAuth: agentAllowRunnerAuth,
+            }
+          : null,
       prompt: {
         system: systemPrompt.trim(),
         body: promptBody.trim(),
@@ -547,6 +779,37 @@ export function TaskEditorDrawer({
                     style={{ backgroundColor: c.value }}
                   />
                 ))}
+              </div>
+
+              {/* Task Kind switcher */}
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl border linda-border linda-elevated p-1">
+                <button
+                  type="button"
+                  onClick={() => setTaskKind("ai")}
+                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition cursor-pointer ${
+                    taskKind === "ai"
+                      ? "linda-panel shadow-sm text-[var(--text-primary)]"
+                      : "linda-muted hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                  AI 리포트
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTaskKind("coding_agent");
+                    setExecutionMode("realtime");
+                  }}
+                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition cursor-pointer ${
+                    taskKind === "coding_agent"
+                      ? "linda-panel shadow-sm text-[var(--text-primary)]"
+                      : "linda-muted hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Code2 className="h-3.5 w-3.5 text-emerald-500" />
+                  코딩 에이전트 (PR/MR)
+                </button>
               </div>
             </div>
 
@@ -741,9 +1004,23 @@ export function TaskEditorDrawer({
                   </div>
                 </div>
               )}
+
+              {showHighFreqCodingAgentWarning ? (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                  <span>
+                    하루 여러 번 실행되는 스케줄은 코딩 에이전트의{" "}
+                    <strong>CI 실행 분(쿼터)</strong>과{" "}
+                    <strong>API 종량제 비용</strong>을 빠르게 소모할 수 있습니다.{" "}
+                    <strong>연쇄 실행(after_task)</strong>, 수동 실행, 또는 일간·주간
+                    스케줄을 권장합니다.
+                  </span>
+                </div>
+              ) : null}
             </section>
 
-            {/* AI Model Section */}
+            {/* AI Model OR Coding Agent Section */}
+            {taskKind === "ai" ? (
             <section className="space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold">AI 모델</span>
@@ -946,6 +1223,242 @@ export function TaskEditorDrawer({
                 </div>
               ) : null}
             </section>
+            ) : (
+            <section className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.04] p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-xs font-semibold">
+                  <Code2 className="h-4 w-4 text-emerald-500" />
+                  헤드리스 코딩 에이전트 설정
+                </div>
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                  Draft PR 기본
+                </span>
+              </div>
+
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                <span>
+                  코딩 에이전트는 보통 <strong>2~15분</strong> 소요되며 CI 실행
+                  쿼터(GitLab Free 월 400분 / GitHub Private 월 2,000분)와{" "}
+                  <strong>API 종량제 토큰</strong>을 사용합니다. 기본 브랜치 직접
+                  푸시는 차단되며 전용 브랜치 + Draft PR/MR로만 반영됩니다.
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {CODING_AGENT_CLI_PRESETS.map((preset) => (
+                  <button
+                    key={preset.cli}
+                    type="button"
+                    onClick={() => setAgentCli(preset.cli)}
+                    className={`rounded-lg border px-2 py-2 text-left transition cursor-pointer ${
+                      agentCli === preset.cli
+                        ? "border-emerald-500 bg-emerald-500/15"
+                        : "linda-border linda-panel hover:opacity-85"
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold truncate">
+                      {preset.label}
+                    </div>
+                    <div className="text-[10px] linda-muted truncate mt-0.5">
+                      {preset.secretName}
+                    </div>
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={agentAllowRunnerAuth}
+                    onChange={(e) => setAgentAllowRunnerAuth(e.target.checked)}
+                    className="h-3.5 w-3.5"
+                  />
+                  <span>
+                    러너 자체 인증 사용 (셀프호스팅 사전 로그인/IAM 환경)
+                  </span>
+                </label>
+                {isSelectedSecretMissing ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSecretsSettings}
+                    className="text-amber-600 dark:text-amber-400 font-medium underline cursor-pointer"
+                  >
+                    {requiredSecretName} 등록하기
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] linda-muted">
+                    대상 코드 저장소 ({agentProvider})
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setAgentManualRepo((v) => !v)}
+                    className="text-[10px] text-indigo-500 hover:underline cursor-pointer"
+                  >
+                    {agentManualRepo ? "목록에서 선택" : "직접 입력"}
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={agentProvider}
+                    onChange={(e) =>
+                      setAgentProvider(e.target.value as "github" | "gitlab")
+                    }
+                    className="rounded-lg border linda-border linda-panel px-2 py-1.5 text-xs"
+                  >
+                    <option value="github">GitHub</option>
+                    <option value="gitlab">GitLab</option>
+                  </select>
+                  {!agentManualRepo && repos.length > 0 ? (
+                    <select
+                      value={agentRepo}
+                      onChange={(e) => setAgentRepo(e.target.value)}
+                      className="flex-1 min-w-0 rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs outline-none focus:border-emerald-500"
+                    >
+                      <option value="">저장소 선택...</option>
+                      {repos.map((r) => (
+                        <option key={r.fullName} value={r.fullName}>
+                          {r.fullName}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={agentRepo}
+                      onChange={(e) => setAgentRepo(e.target.value)}
+                      placeholder="owner/repository"
+                      className="flex-1 min-w-0 rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-emerald-500"
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] linda-muted mb-1">
+                    기준 브랜치 (비우면 기본)
+                  </label>
+                  <input
+                    type="text"
+                    value={agentBaseBranch}
+                    onChange={(e) => setAgentBaseBranch(e.target.value)}
+                    placeholder="main"
+                    className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] linda-muted mb-1">
+                    작업 브랜치 접두어
+                  </label>
+                  <input
+                    type="text"
+                    value={agentBranchPrefix}
+                    onChange={(e) => setAgentBranchPrefix(e.target.value)}
+                    placeholder="linda/"
+                    className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] linda-muted mb-1">
+                  소프트 타임아웃 프리셋 (초과 시 안전 중단 + 결과 기록)
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      [5, "빠른 수정 · 5분"],
+                      [15, "일반 · 15분"],
+                      [30, "심층 · 30분"],
+                    ] as const
+                  ).map(([mins, label]) => (
+                    <button
+                      key={mins}
+                      type="button"
+                      onClick={() => setAgentTimeoutMinutes(mins)}
+                      className={`rounded-lg border py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                        agentTimeoutMinutes === mins
+                          ? "border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                          : "linda-border linda-panel linda-secondary"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] linda-muted mb-1">
+                    최대 턴 수 (maxTurns)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={agentMaxTurns}
+                    onChange={(e) => setAgentMaxTurns(Number(e.target.value) || 15)}
+                    className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] linda-muted mb-1">
+                    모델 ID (선택)
+                  </label>
+                  <input
+                    type="text"
+                    value={agentModelId}
+                    onChange={(e) => setAgentModelId(e.target.value)}
+                    placeholder="CLI 기본값"
+                    className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] linda-muted mb-1">
+                  검증 테스트 명령어 (선택, 실패 시 PR 생성 중단)
+                </label>
+                <input
+                  type="text"
+                  value={agentTestCommand}
+                  onChange={(e) => setAgentTestCommand(e.target.value)}
+                  placeholder="예: pnpm test"
+                  className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-4 pt-1">
+                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={agentDraftPr}
+                    onChange={(e) => setAgentDraftPr(e.target.checked)}
+                    className="h-3.5 w-3.5"
+                  />
+                  <span>Draft PR/MR로 생성 (권장)</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={agentCommentOnLinkedIssue}
+                    onChange={(e) =>
+                      setAgentCommentOnLinkedIssue(e.target.checked)
+                    }
+                    className="h-3.5 w-3.5"
+                  />
+                  <span>연결된 이슈에 결과 코멘트</span>
+                </label>
+              </div>
+            </section>
+            )}
 
             {/* Prompt Editor with @mention autocomplete */}
             <section className="space-y-2 relative">
@@ -1597,6 +2110,233 @@ export function TaskEditorDrawer({
                 )
               )}
             </section>
+
+            {/* Automatic Issue Creation Post-Action (AI report tasks) */}
+            {taskKind === "ai" ? (
+              <section className="rounded-xl border linda-border linda-elevated p-3.5 space-y-3">
+                <button
+                  type="button"
+                  onClick={() => setShowPostAction((v) => !v)}
+                  className="flex w-full items-center justify-between text-left cursor-pointer"
+                >
+                  <div className="flex items-center gap-2 text-xs font-semibold">
+                    <GitPullRequest className="h-3.5 w-3.5 text-indigo-500" />
+                    <span>완료 후 자동 액션 — 이슈 자동 생성</span>
+                    {createIssueEnabled ? (
+                      <span className="rounded-full bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                        활성
+                      </span>
+                    ) : null}
+                  </div>
+                  <ChevronDown
+                    className={`h-4 w-4 linda-muted transition-transform ${
+                      showPostAction ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+
+                {showPostAction ? (
+                  <div className="space-y-3 border-t linda-border pt-3">
+                    <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={createIssueEnabled}
+                        onChange={(e) => setCreateIssueEnabled(e.target.checked)}
+                        className="h-3.5 w-3.5"
+                      />
+                      <span>
+                        결과 마크다운의 첫 <code># 제목</code>으로 자동 이슈 생성
+                      </span>
+                    </label>
+
+                    {createIssueEnabled ? (
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[11px] linda-muted">
+                            대상 저장소 ({issueProvider})
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setIssueManualRepo((v) => !v)}
+                            className="text-[10px] text-indigo-500 hover:underline cursor-pointer"
+                          >
+                            {issueManualRepo ? "목록에서 선택" : "직접 입력"}
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={issueProvider}
+                            onChange={(e) =>
+                              setIssueProvider(
+                                e.target.value as "github" | "gitlab"
+                              )
+                            }
+                            className="rounded-lg border linda-border linda-panel px-2 py-1.5 text-xs"
+                          >
+                            <option value="github">GitHub</option>
+                            <option value="gitlab">GitLab</option>
+                          </select>
+                          {!issueManualRepo && repos.length > 0 ? (
+                            <select
+                              value={issueRepo}
+                              onChange={(e) => setIssueRepo(e.target.value)}
+                              className="flex-1 min-w-0 rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                            >
+                              <option value="">저장소 선택...</option>
+                              {repos.map((r) => (
+                                <option key={r.fullName} value={r.fullName}>
+                                  {r.fullName}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              value={issueRepo}
+                              onChange={(e) => setIssueRepo(e.target.value)}
+                              placeholder="owner/repository"
+                              className="flex-1 min-w-0 rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                            />
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] linda-muted mb-1">
+                              라벨 (쉼표 구분)
+                            </label>
+                            <input
+                              type="text"
+                              value={issueLabelsText}
+                              onChange={(e) => setIssueLabelsText(e.target.value)}
+                              placeholder="linda, auto-triage"
+                              className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] linda-muted mb-1">
+                              제목 접두어 (선택)
+                            </label>
+                            <input
+                              type="text"
+                              value={issueTitlePrefix}
+                              onChange={(e) =>
+                                setIssueTitlePrefix(e.target.value)
+                              }
+                              placeholder="[자동]"
+                              className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] linda-muted mb-1">
+                              동일 제목 열린 이슈 중복 정책
+                            </label>
+                            <select
+                              value={issueDupStrategy}
+                              onChange={(e) =>
+                                setIssueDupStrategy(
+                                  e.target.value as "skip" | "comment" | "allow"
+                                )
+                              }
+                              className="w-full rounded-lg border linda-border linda-panel px-2 py-1.5 text-xs"
+                            >
+                              <option value="skip">건너뛰기 (기본)</option>
+                              <option value="comment">기존 이슈에 코멘트</option>
+                              <option value="allow">항상 새로 생성</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] linda-muted mb-1">
+                              실행 조건
+                            </label>
+                            <select
+                              value={issueRunOnStatus}
+                              onChange={(e) =>
+                                setIssueRunOnStatus(
+                                  e.target.value as
+                                    | "success"
+                                    | "failure"
+                                    | "always"
+                                )
+                              }
+                              className="w-full rounded-lg border linda-border linda-panel px-2 py-1.5 text-xs"
+                            >
+                              <option value="success">성공 시</option>
+                              <option value="failure">실패 시</option>
+                              <option value="always">항상</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] linda-muted mb-1">
+                            스킵 마커 (결과 본문에 포함되면 이슈 생성 건너뜀)
+                          </label>
+                          <input
+                            type="text"
+                            value={issueSkipMarker}
+                            onChange={(e) => setIssueSkipMarker(e.target.value)}
+                            className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                          />
+                        </div>
+
+                        {providerKind !== "demo" &&
+                        !secretNames.includes("LINDA_GIT_TOKEN") ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                            <span>
+                              타 저장소 이슈 생성·GitLab 연동에는{" "}
+                              <code className="font-mono font-semibold">
+                                LINDA_GIT_TOKEN
+                              </code>{" "}
+                              시크릿이 필요합니다.
+                            </span>
+                            <button
+                              type="button"
+                              disabled={syncingGitToken}
+                              onClick={async () => {
+                                setSyncingGitToken(true);
+                                try {
+                                  const res = await fetch(
+                                    "/api/secrets/sync-git-token",
+                                    { method: "POST" }
+                                  );
+                                  if (!res.ok) {
+                                    const data = await res
+                                      .json()
+                                      .catch(() => ({}));
+                                    throw new Error(
+                                      data.error || "토큰 동기화에 실패했습니다."
+                                    );
+                                  }
+                                  onSecretSaved?.("LINDA_GIT_TOKEN");
+                                } catch (err) {
+                                  setError(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "LINDA_GIT_TOKEN 등록 실패"
+                                  );
+                                } finally {
+                                  setSyncingGitToken(false);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-amber-500 disabled:opacity-60 cursor-pointer shrink-0"
+                            >
+                              {syncingGitToken ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : null}
+                              현재 Git 토큰으로 원클릭 등록
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
 
             {/* Notifications */}
             <label className="flex items-center justify-between rounded-xl border linda-border linda-elevated px-3.5 py-2.5 cursor-pointer">

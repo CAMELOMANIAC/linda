@@ -52,11 +52,26 @@ export interface PublicSession {
   };
 }
 
-function getEncryptionKey(): Uint8Array {
-  const secret =
-    process.env.LINDA_SESSION_SECRET ||
-    "linda-local-dev-ephemeral-secret-please-set-in-env-0123456789";
-  return new Uint8Array(crypto.createHash("sha256").update(secret).digest());
+const DEV_FALLBACK_SESSION_SECRET =
+  "linda-local-dev-ephemeral-secret-please-set-in-env-0123456789";
+
+export function resolveSessionSecret(): string {
+  const secret = process.env.LINDA_SESSION_SECRET?.trim();
+  if (secret) {
+    return secret;
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "LINDA_SESSION_SECRET 환경 변수가 프로덕션 환경에 설정되어 있지 않습니다."
+    );
+  }
+  return DEV_FALLBACK_SESSION_SECRET;
+}
+
+export function getEncryptionKey(): Uint8Array {
+  return new Uint8Array(
+    crypto.createHash("sha256").update(resolveSessionSecret()).digest()
+  );
 }
 
 export function getOAuthConfigured() {

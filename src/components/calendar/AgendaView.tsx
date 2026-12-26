@@ -4,11 +4,16 @@ import { useMemo, useState } from "react";
 import { addDays, endOfDay, format, startOfDay, subDays } from "date-fns";
 import { ko } from "date-fns/locale";
 import { CheckCircle2, Clock, XCircle } from "lucide-react";
-import { projectTaskOccurrences } from "@/lib/cron-utils";
+import {
+  formatTimeInTimezone,
+  getZonedDateKey,
+  projectTaskOccurrences,
+} from "@/lib/cron-utils";
 import type { LindaTask, LogEntry } from "@/lib/schemas";
 
 interface AgendaViewProps {
   selectedDate: Date;
+  timezone?: string;
   tasks: LindaTask[];
   logs: LogEntry[];
   onEditTask: (task: LindaTask) => void;
@@ -21,11 +26,13 @@ type AgendaItem =
 
 export function AgendaView({
   selectedDate,
+  timezone = "Asia/Seoul",
   tasks,
   logs,
   onEditTask,
   onOpenOutput,
 }: AgendaViewProps) {
+  const tz = timezone || "Asia/Seoul";
   const [filter, setFilter] = useState<"all" | "success" | "failure" | "scheduled">(
     "all"
   );
@@ -63,16 +70,17 @@ export function AgendaView({
 
     const map = new Map<string, { label: string; items: AgendaItem[] }>();
     for (const item of items) {
-      const key = format(item.date, "yyyy-MM-dd");
+      const key = getZonedDateKey(item.date, tz);
+      const labelDate = new Date(`${key}T12:00:00Z`);
       const entry = map.get(key) || {
-        label: format(item.date, "M월 d일 (EEEE)", { locale: ko }),
+        label: format(labelDate, "M월 d일 (EEEE)", { locale: ko }),
         items: [],
       };
       entry.items.push(item);
       map.set(key, entry);
     }
     return Array.from(map.entries());
-  }, [selectedDate, tasks, logs, filter]);
+  }, [selectedDate, tasks, logs, filter, tz]);
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
@@ -143,7 +151,7 @@ export function AgendaView({
                           </div>
                         </div>
                         <span className="text-xs font-mono linda-muted shrink-0">
-                          {format(item.date, "HH:mm")}
+                          {formatTimeInTimezone(item.date, tz)}
                         </span>
                       </button>
                     );

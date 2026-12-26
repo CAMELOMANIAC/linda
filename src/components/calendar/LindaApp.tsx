@@ -4,10 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   addDays,
+  addMonths,
   addWeeks,
+  endOfMonth,
+  endOfWeek,
   format,
+  startOfMonth,
   startOfWeek,
-  subDays,
+  subMonths,
   subWeeks,
 } from "date-fns";
 import { ko } from "date-fns/locale";
@@ -43,6 +47,7 @@ import {
   type WizardStep,
 } from "../onboarding/SetupWizardModal";
 import { AgendaView } from "./AgendaView";
+import { MonthGrid } from "./MonthGrid";
 import { OutputViewerDrawer } from "./OutputViewerDrawer";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
@@ -54,15 +59,22 @@ interface LindaAppProps {
   initialSession: PublicSession;
 }
 
-function getMonthsForDate(date: Date): string[] {
-  const start = startOfWeek(date, { weekStartsOn: 0 });
-  const end = addDays(start, 6);
+function getMonthsForDate(date: Date, viewMode: CalendarViewMode): string[] {
+  const start =
+    viewMode === "month"
+      ? startOfWeek(startOfMonth(date), { weekStartsOn: 0 })
+      : startOfWeek(date, { weekStartsOn: 0 });
+  const end =
+    viewMode === "month"
+      ? endOfWeek(endOfMonth(date), { weekStartsOn: 0 })
+      : addDays(start, 6);
   const set = new Set([
     format(date, "yyyy-MM"),
-    format(start, "yyyy-MM"),
-    format(end, "yyyy-MM"),
     format(new Date(), "yyyy-MM"),
   ]);
+  for (let cur = new Date(start.getFullYear(), start.getMonth(), 1); cur <= end; cur = addMonths(cur, 1)) {
+    set.add(format(cur, "yyyy-MM"));
+  }
   return Array.from(set);
 }
 
@@ -135,8 +147,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   );
 
   const monthsParam = useMemo(
-    () => getMonthsForDate(selectedDate).join(","),
-    [selectedDate]
+    () => getMonthsForDate(selectedDate, viewMode).join(","),
+    [selectedDate, viewMode]
   );
 
   const fetchAll = useCallback(
@@ -228,10 +240,10 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       return;
     }
     setSelectedDate((d) =>
-      viewMode === "day"
+      viewMode === "month"
         ? dir === 1
-          ? addDays(d, 1)
-          : subDays(d, 1)
+          ? addMonths(d, 1)
+          : subMonths(d, 1)
         : dir === 1
           ? addWeeks(d, 1)
           : subWeeks(d, 1)
@@ -279,6 +291,34 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       return;
     }
     addToast("info", `'${task.title}' 작업을 삭제했습니다.`);
+  };
+
+  const handleDeleteLog = async (log: LogEntry) => {
+    const prev = logs;
+    setLogs((list) => list.filter((l) => l.runId !== log.runId));
+    try {
+      const res = await fetch("/api/logs", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          runId: log.runId,
+          startedAt: log.startedAt,
+          outputPath: log.outputPath,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "실행 로그 삭제에 실패했습니다.");
+      }
+      addToast("info", `'${log.taskTitle}' 실행 로그를 삭제했습니다.`);
+    } catch (err) {
+      setLogs(prev);
+      addToast(
+        "error",
+        err instanceof Error ? err.message : "실행 로그 삭제에 실패했습니다."
+      );
+      throw err;
+    }
   };
 
   const handleToggleTask = async (task: LindaTask) => {
@@ -428,8 +468,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   };
 
   const headerDateLabel = useMemo(() => {
-    if (viewMode === "day") {
-      return format(selectedDate, "yyyy년 M월 d일 (EEE)", { locale: ko });
+    if (viewMode === "month") {
+      return format(selectedDate, "yyyy년 M월", { locale: ko });
     }
     const start = startOfWeek(selectedDate, { weekStartsOn: 0 });
     const end = addDays(start, 6);
@@ -593,7 +633,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             {(
               [
                 ["week", "주"],
-                ["day", "일"],
+                ["month", "월"],
                 ["agenda", "목록"],
               ] as const
             ).map(([val, label]) => (
@@ -822,6 +862,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         ) : viewMode === "agenda" ? (
           <AgendaView
             selectedDate={selectedDate}
+            timezone={config.timezone}
             tasks={tasks}
             logs={logs}
             onEditTask={(task) => {
@@ -831,9 +872,31 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             }}
             onOpenOutput={setViewingLog}
           />
+        ) : viewMode === "month" ? (
+          <MonthGrid
+            selectedDate={selectedDate}
+            timezone={config.timezone}
+            tasks={tasks}
+            logs={logs}
+            activeRuns={activeRuns}
+            onSelectDayToWeek={(dt) => {
+              setSelectedDate(dt);
+              setViewMode("week");
+            }}
+            onAddTaskOnDate={(dt) => {
+              setEditingTask(null);
+              setInitialSlotDate(dt);
+              setEditorOpen(true);
+            }}
+            onEditTask={(task) => {
+              setEditingTask(task);
+              setInitialSlotDate(null);
+              setEditorOpen(true);
+            }}
+            onOpenOutput={setViewingLog}
+          />
         ) : (
           <WeekTimeGrid
-            mode={viewMode}
             selectedDate={selectedDate}
             timezone={config.timezone}
             tasks={tasks}
@@ -904,6 +967,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           setInitialSlotDate(null);
           setEditorOpen(true);
         }}
+        onDeleteLog={handleDeleteLog}
         onRunFollowUp={handleRunFollowUp}
         onToast={addToast}
       />

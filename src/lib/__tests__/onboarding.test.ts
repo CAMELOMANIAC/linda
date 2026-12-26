@@ -22,6 +22,7 @@ function makeTask(id = "t-1"): LindaTask {
   return {
     id,
     title: "테스트 작업",
+    kind: "ai",
     color: "#6366f1",
     enabled: true,
     status: "active",
@@ -46,6 +47,8 @@ function makeTask(id = "t-1"): LindaTask {
     },
     prompt: { system: "", body: "테스트" },
     contextSources: [],
+    postActions: [],
+    codingAgent: null,
     mentionOptions: {
       maxCharsPerMention: 24000,
       onMissingMention: "warn_and_continue",

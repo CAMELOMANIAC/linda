@@ -118,30 +118,117 @@ export const ProviderMetaSchema = z
   .default({});
 export type ProviderMeta = z.infer<typeof ProviderMetaSchema>;
 
-export const LindaTaskSchema = z.object({
-  id: z.string().regex(TASK_ID_REGEX, "작업 ID는 소문자, 숫자, 하이픈(3~50자)만 사용할 수 있습니다."),
-  title: z.string().min(1, "작업 제목을 입력하세요.").max(100),
-  color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#6366f1"),
+export const CreateIssuePostActionSchema = z.object({
+  type: z.literal("create_issue"),
   enabled: z.boolean().default(true),
-  status: z.enum(["active", "paused", "completed"]).default("active"),
-  trigger: TaskTriggerSchema,
-  model: TaskModelSchema,
-  prompt: TaskPromptSchema,
-  contextSources: z.array(ContextSourceSchema).max(10).default([]),
-  mentionOptions: MentionOptionsSchema.default({
-    maxCharsPerMention: 24000,
-    onMissingMention: "warn_and_continue",
-  }),
-  notifications: TaskNotificationsSchema.default({
-    enabled: true,
-    overrideWebhookSecretName: null,
-    onSuccess: true,
-    onFailure: true,
-  }),
-  providerMeta: ProviderMetaSchema,
-  createdAt: z.string(),
-  updatedAt: z.string(),
+  provider: z.enum(["github", "gitlab"]).default("github"),
+  repo: z.string().trim().min(1, "대상 저장소를 입력하세요.").max(200),
+  baseUrl: z.string().url().optional(),
+  labels: z.array(z.string().trim().min(1).max(50)).max(10).default([]),
+  titlePrefix: z.string().max(60).optional(),
+  duplicateStrategy: z.enum(["skip", "comment", "allow"]).default("skip"),
+  skipMarker: z.string().max(80).default("<!-- linda:no-issue -->"),
+  runOnStatus: z.enum(["success", "failure", "always"]).default("success"),
 });
+export type CreateIssuePostAction = z.infer<typeof CreateIssuePostActionSchema>;
+
+export const TaskPostActionSchema = z.discriminatedUnion("type", [
+  CreateIssuePostActionSchema,
+]);
+export type TaskPostAction = z.infer<typeof TaskPostActionSchema>;
+
+export const CodingAgentCliSchema = z.enum(["claude", "codex", "gemini"]);
+export type CodingAgentCli = z.infer<typeof CodingAgentCliSchema>;
+
+export const CodingAgentConfigSchema = z.object({
+  cli: CodingAgentCliSchema.default("claude"),
+  provider: z.enum(["github", "gitlab"]).default("github"),
+  targetRepo: z.string().trim().min(1, "대상 저장소를 입력하세요.").max(200),
+  baseBranch: z.string().trim().max(120).optional(),
+  baseUrl: z.string().url().optional(),
+  branchPrefix: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._/-]{1,40}$/, "브랜치 접두어 형식이 올바르지 않습니다.")
+    .default("linda/"),
+  draftPr: z.boolean().default(true),
+  testCommand: z.string().max(300).optional(),
+  maxTurns: z.number().int().min(1).max(50).default(15),
+  timeoutMinutes: z.number().int().min(5).max(45).default(15),
+  modelId: z.string().max(120).optional(),
+  commentOnLinkedIssue: z.boolean().default(true),
+  allowRunnerAuth: z.boolean().default(false),
+});
+export type CodingAgentConfig = z.infer<typeof CodingAgentConfigSchema>;
+
+export const TaskKindSchema = z.enum(["ai", "coding_agent"]);
+export type TaskKind = z.infer<typeof TaskKindSchema>;
+
+export const CreatedIssueRecordSchema = z.object({
+  provider: z.enum(["github", "gitlab"]),
+  repo: z.string(),
+  number: z.number().int(),
+  title: z.string(),
+  webUrl: z.string().optional(),
+  action: z.enum(["created", "commented", "skipped"]),
+});
+export type CreatedIssueRecord = z.infer<typeof CreatedIssueRecordSchema>;
+
+export const CreatedPrRecordSchema = z.object({
+  provider: z.enum(["github", "gitlab"]),
+  repo: z.string(),
+  number: z.number().int(),
+  branch: z.string(),
+  title: z.string(),
+  webUrl: z.string(),
+  draft: z.boolean(),
+});
+export type CreatedPrRecord = z.infer<typeof CreatedPrRecordSchema>;
+
+export const LindaTaskSchema = z
+  .object({
+    id: z.string().regex(TASK_ID_REGEX, "작업 ID는 소문자, 숫자, 하이픈(3~50자)만 사용할 수 있습니다."),
+    title: z.string().min(1, "작업 제목을 입력하세요.").max(100),
+    kind: TaskKindSchema.default("ai"),
+    color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#6366f1"),
+    enabled: z.boolean().default(true),
+    status: z.enum(["active", "paused", "completed"]).default("active"),
+    trigger: TaskTriggerSchema,
+    model: TaskModelSchema,
+    prompt: TaskPromptSchema,
+    contextSources: z.array(ContextSourceSchema).max(10).default([]),
+    postActions: z.array(TaskPostActionSchema).max(5).default([]),
+    codingAgent: CodingAgentConfigSchema.nullable().default(null),
+    mentionOptions: MentionOptionsSchema.default({
+      maxCharsPerMention: 24000,
+      onMissingMention: "warn_and_continue",
+    }),
+    notifications: TaskNotificationsSchema.default({
+      enabled: true,
+      overrideWebhookSecretName: null,
+      onSuccess: true,
+      onFailure: true,
+    }),
+    providerMeta: ProviderMetaSchema,
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.kind === "coding_agent" && !val.codingAgent) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["codingAgent"],
+        message: "코딩 에이전트 작업에는 에이전트 설정(codingAgent)이 필요합니다.",
+      });
+    }
+    if (val.kind === "coding_agent" && val.model.executionMode === "batch") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["model", "executionMode"],
+        message: "코딩 에이전트 작업은 실시간(realtime) 실행만 지원합니다.",
+      });
+    }
+  });
 export type LindaTask = z.infer<typeof LindaTaskSchema>;
 
 export const CustomEndpointSchema = z.object({
@@ -218,6 +305,9 @@ export const LogEntrySchema = z.object({
   outputPath: z.string().optional(),
   triggerSource: z.enum(["schedule", "manual", "after_task"]).default("schedule"),
   executionMode: ExecutionModeSchema.optional(),
+  taskKind: TaskKindSchema.optional(),
+  createdIssues: z.array(CreatedIssueRecordSchema).optional(),
+  createdPr: CreatedPrRecordSchema.nullable().optional(),
   error: z.string().nullable().optional(),
   webUrl: z.string().optional(),
 });
@@ -263,6 +353,9 @@ export interface OutputDocument {
     outputTokens?: number;
     resolvedMentions?: Array<{ taskId: string; outputPath: string }>;
     webSearchUsed?: boolean;
+    taskKind?: TaskKind;
+    createdIssues?: CreatedIssueRecord[];
+    createdPr?: CreatedPrRecord | null;
     error?: string | null;
   };
   content: string;

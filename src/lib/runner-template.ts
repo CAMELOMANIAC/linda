@@ -37,9 +37,10 @@ export function generateRunnerScript(): string {
  * Runtime: Node.js 20+ (native fetch, fs, path, child_process)
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 const MAX_CHAIN_DEPTH = 5;
 const FETCH_TIMEOUT_MS = 10_000;
@@ -205,16 +206,26 @@ function yamlEscape(val) {
 function buildFrontmatter(meta) {
   const lines = ["---"];
   for (const [k, v] of Object.entries(meta)) {
+    if (v === undefined) continue;
     if (Array.isArray(v)) {
       if (v.length === 0) {
         lines.push(\`\${k}: []\`);
       } else {
-        lines.push(\`\${k}:\`);
-        for (const item of v) {
-          lines.push(\`  - taskId: \${yamlEscape(item.taskId)}\`);
-          lines.push(\`    outputPath: \${yamlEscape(item.outputPath)}\`);
+        const allMentions = v.every(
+          (item) => item && typeof item === "object" && "taskId" in item && "outputPath" in item
+        );
+        if (allMentions) {
+          lines.push(\`\${k}:\`);
+          for (const item of v) {
+            lines.push(\`  - taskId: \${yamlEscape(item.taskId)}\`);
+            lines.push(\`    outputPath: \${yamlEscape(item.outputPath)}\`);
+          }
+        } else {
+          lines.push(\`\${k}: \${JSON.stringify(v)}\`);
         }
       }
+    } else if (v && typeof v === "object") {
+      lines.push(\`\${k}: \${JSON.stringify(v)}\`);
     } else {
       lines.push(\`\${k}: \${yamlEscape(v)}\`);
     }
@@ -1987,6 +1998,733 @@ async function pollOpenAIBatch(pending, apiKey) {
   };
 }
 
+function normalizeRepoSlug(rawRepo) {
+  const clean = String(rawRepo || "").trim().replace(/^\\/+|\\/+$/g, "");
+  if (!/^[A-Za-z0-9_.-]+(?:\\/[A-Za-z0-9_.-]+)+$/.test(clean) || clean.includes("..")) {
+    throw new Error(\`유효하지 않은 저장소 경로입니다: \${clean || "(비어 있음)"}\`);
+  }
+  return clean;
+}
+
+function normalizeIssueTitle(title) {
+  return String(title || "").trim().toLowerCase().replace(/\\s+/g, " ");
+}
+
+function extractIssueDraft(markdown, fallbackTitle, skipMarker, titlePrefix) {
+  const raw = String(markdown || "");
+  const marker = typeof skipMarker === "string" ? skipMarker.trim() : "";
+  if (marker && raw.includes(marker)) {
+    return { skip: true, reason: "skip_marker" };
+  }
+  const headingMatch = raw.match(/^\\s*#\\s+(.+)$/m);
+  let title = headingMatch ? headingMatch[1].trim() : String(fallbackTitle || "Linda Issue").trim();
+  let body = raw;
+  if (headingMatch && typeof headingMatch.index === "number") {
+    body = (
+      raw.slice(0, headingMatch.index) +
+      raw.slice(headingMatch.index + headingMatch[0].length)
+    ).trim();
+  }
+  if (!body) body = raw.trim() || "(내용 없음)";
+  const prefix = typeof titlePrefix === "string" ? titlePrefix.trim() : "";
+  if (prefix) {
+    title = \`\${prefix} \${title}\`.trim();
+  }
+  title = title.slice(0, 200);
+  return { skip: false, title, body };
+}
+
+function resolveGitBaseAndToken(provider, baseUrlOverride) {
+  const normalized = provider === "gitlab" ? "gitlab" : "github";
+  if (normalized === "github") {
+    return {
+      provider: "github",
+      apiBase: (process.env.LINDA_GITHUB_API_BASE || "https://api.github.com").replace(/\\/+$/, ""),
+      token: process.env.LINDA_GIT_TOKEN || process.env.GITHUB_TOKEN || "",
+    };
+  }
+  const glBase = (
+    baseUrlOverride ||
+    process.env.LINDA_GITLAB_BASE_URL ||
+    process.env.CI_SERVER_URL ||
+    "https://gitlab.com"
+  ).replace(/\\/+$/, "");
+  return {
+    provider: "gitlab",
+    apiBase: glBase,
+    token: process.env.LINDA_GIT_TOKEN || "",
+  };
+}
+
+function buildGitApiHeaders(provider, token) {
+  if (provider === "github") {
+    const headers = {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "Content-Type": "application/json",
+      "User-Agent": "Linda-Runner/0.7",
+    };
+    if (token) headers.Authorization = \`Bearer \${token}\`;
+    return headers;
+  }
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers["PRIVATE-TOKEN"] = token;
+  return headers;
+}
+
+async function runCreateIssueActions({ task, status, resultText, secretValues }) {
+  const actions = Array.isArray(task.postActions) ? task.postActions : [];
+  const createdIssues = [];
+  const warnings = [];
+
+  for (const action of actions) {
+    if (!action || action.type !== "create_issue" || action.enabled === false) continue;
+    const cond = action.runOnStatus || "success";
+    if (cond !== "always" && cond !== status) continue;
+
+    let repo;
+    try {
+      repo = normalizeRepoSlug(action.repo);
+    } catch (err) {
+      warnings.push(maskSecrets(err.message, secretValues));
+      continue;
+    }
+
+    const draft = extractIssueDraft(
+      resultText,
+      task.title || task.id,
+      action.skipMarker ?? "<!-- linda:no-issue -->",
+      action.titlePrefix
+    );
+    if (draft.skip) {
+      console.log(\`[Linda] 이슈 생성 스킵 마커 감지: \${repo}\`);
+      continue;
+    }
+
+    const dupStrategy = action.duplicateStrategy || "skip";
+    const labels = Array.isArray(action.labels)
+      ? action.labels.map((l) => String(l).trim()).filter(Boolean).slice(0, 10)
+      : [];
+    const { provider, apiBase, token } = resolveGitBaseAndToken(action.provider, action.baseUrl);
+    if (!token) {
+      warnings.push(
+        \`자동 이슈 생성 실패(\${repo}): \${provider === "gitlab" ? "LINDA_GIT_TOKEN" : "LINDA_GIT_TOKEN 또는 GITHUB_TOKEN"} 시크릿이 없습니다.\`
+      );
+      continue;
+    }
+    const headers = buildGitApiHeaders(provider, token);
+    const normTitle = normalizeIssueTitle(draft.title);
+
+    try {
+      if (provider === "github") {
+        let existing = null;
+        if (dupStrategy !== "allow") {
+          const listRes = await fetch(
+            \`\${apiBase}/repos/\${repo}/issues?state=open&per_page=100\`,
+            { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+          );
+          if (listRes.ok) {
+            const list = await listRes.json();
+            if (Array.isArray(list)) {
+              existing = list.find(
+                (item) =>
+                  item &&
+                  !item.pull_request &&
+                  normalizeIssueTitle(item.title) === normTitle
+              ) || null;
+            }
+          }
+        }
+
+        if (existing) {
+          if (dupStrategy === "skip") {
+            createdIssues.push({
+              provider: "github",
+              repo,
+              number: existing.number,
+              title: existing.title || draft.title,
+              webUrl: existing.html_url || "",
+              action: "skipped",
+            });
+            console.log(\`[Linda] 중복 열린 이슈 존재로 생성 건너뜀: \${repo}#\${existing.number}\`);
+            continue;
+          }
+          if (dupStrategy === "comment") {
+            const cRes = await fetch(
+              \`\${apiBase}/repos/\${repo}/issues/\${existing.number}/comments\`,
+              {
+                method: "POST",
+                headers,
+                body: JSON.stringify({ body: draft.body }),
+                signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+              }
+            );
+            if (!cRes.ok) {
+              throw new Error(\`이슈 코멘트 실패 (HTTP \${cRes.status})\`);
+            }
+            const cJson = await cRes.json().catch(() => ({}));
+            createdIssues.push({
+              provider: "github",
+              repo,
+              number: existing.number,
+              title: existing.title || draft.title,
+              webUrl: cJson.html_url || existing.html_url || "",
+              action: "commented",
+            });
+            continue;
+          }
+        }
+
+        const createRes = await fetch(\`\${apiBase}/repos/\${repo}/issues\`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            title: draft.title,
+            body: draft.body,
+            ...(labels.length > 0 ? { labels } : {}),
+          }),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+        if (!createRes.ok) {
+          const errText = await createRes.text().catch(() => "");
+          throw new Error(\`GitHub 이슈 생성 실패\${formatGitAuthHint("github", createRes.status)} \${errText.slice(0, 200)}\`);
+        }
+        const created = await createRes.json();
+        createdIssues.push({
+          provider: "github",
+          repo,
+          number: created.number,
+          title: created.title || draft.title,
+          webUrl: created.html_url || "",
+          action: "created",
+        });
+      } else {
+        const encRepo = encodeURIComponent(repo);
+        let existing = null;
+        if (dupStrategy !== "allow") {
+          const listRes = await fetch(
+            \`\${apiBase}/api/v4/projects/\${encRepo}/issues?state=opened&per_page=100\`,
+            { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+          );
+          if (listRes.ok) {
+            const list = await listRes.json();
+            if (Array.isArray(list)) {
+              existing = list.find(
+                (item) => item && normalizeIssueTitle(item.title) === normTitle
+              ) || null;
+            }
+          }
+        }
+
+        if (existing) {
+          if (dupStrategy === "skip") {
+            createdIssues.push({
+              provider: "gitlab",
+              repo,
+              number: existing.iid,
+              title: existing.title || draft.title,
+              webUrl: existing.web_url || "",
+              action: "skipped",
+            });
+            console.log(\`[Linda] 중복 열린 이슈 존재로 생성 건너뜀: \${repo}#\${existing.iid}\`);
+            continue;
+          }
+          if (dupStrategy === "comment") {
+            const nRes = await fetch(
+              \`\${apiBase}/api/v4/projects/\${encRepo}/issues/\${existing.iid}/notes\`,
+              {
+                method: "POST",
+                headers,
+                body: JSON.stringify({ body: draft.body }),
+                signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+              }
+            );
+            if (!nRes.ok) {
+              throw new Error(\`GitLab 이슈 노트 추가 실패 (HTTP \${nRes.status})\`);
+            }
+            const nJson = await nRes.json().catch(() => ({}));
+            createdIssues.push({
+              provider: "gitlab",
+              repo,
+              number: existing.iid,
+              title: existing.title || draft.title,
+              webUrl: nJson.id ? \`\${existing.web_url || ""}#note_\${nJson.id}\` : existing.web_url || "",
+              action: "commented",
+            });
+            continue;
+          }
+        }
+
+        const createRes = await fetch(\`\${apiBase}/api/v4/projects/\${encRepo}/issues\`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            title: draft.title,
+            description: draft.body,
+            ...(labels.length > 0 ? { labels: labels.join(",") } : {}),
+          }),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+        if (!createRes.ok) {
+          const errText = await createRes.text().catch(() => "");
+          throw new Error(\`GitLab 이슈 생성 실패\${formatGitAuthHint("gitlab", createRes.status)} \${errText.slice(0, 200)}\`);
+        }
+        const created = await createRes.json();
+        createdIssues.push({
+          provider: "gitlab",
+          repo,
+          number: created.iid,
+          title: created.title || draft.title,
+          webUrl: created.web_url || "",
+          action: "created",
+        });
+      }
+    } catch (err) {
+      warnings.push(maskSecrets(\`자동 이슈 생성 실패(\${repo}): \${err?.message || err}\`, secretValues));
+    }
+  }
+
+  return { createdIssues, warnings };
+}
+
+async function postLinkedIssueComment(linkedIssue, body, baseUrlOverride, secretValues) {
+  if (!linkedIssue || !linkedIssue.repo || !linkedIssue.number) return;
+  const { provider, apiBase, token } = resolveGitBaseAndToken(linkedIssue.provider, baseUrlOverride);
+  if (!token) return;
+  const headers = buildGitApiHeaders(provider, token);
+  try {
+    if (provider === "github") {
+      await fetch(
+        \`\${apiBase}/repos/\${linkedIssue.repo}/issues/\${linkedIssue.number}/comments\`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ body }),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        }
+      );
+    } else {
+      await fetch(
+        \`\${apiBase}/api/v4/projects/\${encodeURIComponent(linkedIssue.repo)}/issues/\${linkedIssue.number}/notes\`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ body }),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        }
+      );
+    }
+  } catch (err) {
+    console.warn("[Linda] 연결 이슈 코멘트 실패:", maskSecrets(err?.message || err, secretValues));
+  }
+}
+
+function findBinaryOnPath(binaryName) {
+  try {
+    const check = spawnSync("which", [binaryName], { encoding: "utf8", timeout: 3000 });
+    return check.status === 0 && check.stdout.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function resolveCodingAgentCommand(cli, cfg, prompt) {
+  const customCmd = process.env.LINDA_CODING_AGENT_CMD?.trim();
+  if (customCmd) {
+    return {
+      cmd: "sh",
+      args: ["-c", customCmd],
+      extraEnv: {
+        LINDA_AGENT_PROMPT: prompt,
+        LINDA_AGENT_CLI: cli,
+        LINDA_AGENT_MAX_TURNS: String(cfg.maxTurns || 15),
+      },
+    };
+  }
+  const maxTurns = String(Math.max(1, Math.min(50, Number(cfg.maxTurns) || 15)));
+  const modelId = cfg.modelId ? String(cfg.modelId).trim() : "";
+
+  if (cli === "codex") {
+    const args = ["exec", "--full-auto", ...(modelId ? ["--model", modelId] : []), prompt];
+    if (findBinaryOnPath("codex")) return { cmd: "codex", args, extraEnv: {} };
+    return { cmd: "npx", args: ["-y", "@openai/codex", ...args], extraEnv: {} };
+  }
+  if (cli === "gemini") {
+    const args = ["-p", prompt, "--yolo", ...(modelId ? ["-m", modelId] : [])];
+    if (findBinaryOnPath("gemini")) return { cmd: "gemini", args, extraEnv: {} };
+    return { cmd: "npx", args: ["-y", "@google/gemini-cli", ...args], extraEnv: {} };
+  }
+  // default: claude
+  const args = [
+    "-p",
+    prompt,
+    "--dangerously-skip-permissions",
+    "--max-turns",
+    maxTurns,
+    ...(modelId ? ["--model", modelId] : []),
+  ];
+  if (findBinaryOnPath("claude")) return { cmd: "claude", args, extraEnv: {} };
+  return { cmd: "npx", args: ["-y", "@anthropic-ai/claude-code", ...args], extraEnv: {} };
+}
+
+function buildCloneUrl(provider, targetRepo, apiBase, token) {
+  const overrideBase = process.env.LINDA_GIT_CLONE_BASE_URL?.trim();
+  if (overrideBase) {
+    if (overrideBase.startsWith("file://") || overrideBase.startsWith("/")) {
+      const normalizedBase = overrideBase.replace(/\\/+$/, "");
+      return normalizedBase.endsWith(".git") ? normalizedBase : \`\${normalizedBase}/\${targetRepo}.git\`;
+    }
+    return \`\${overrideBase.replace(/\\/+$/, "")}/\${targetRepo}.git\`;
+  }
+  if (provider === "github") {
+    return token
+      ? \`https://x-access-token:\${encodeURIComponent(token)}@github.com/\${targetRepo}.git\`
+      : \`https://github.com/\${targetRepo}.git\`;
+  }
+  let host = "gitlab.com";
+  let protocol = "https:";
+  try {
+    const parsed = new URL(apiBase);
+    host = parsed.host;
+    protocol = parsed.protocol;
+  } catch {
+    // Keep defaults
+  }
+  return token
+    ? \`\${protocol}//oauth2:\${encodeURIComponent(token)}@\${host}/\${targetRepo}.git\`
+    : \`\${protocol}//\${host}/\${targetRepo}.git\`;
+}
+
+function sanitizeBranchSegment(raw) {
+  return String(raw || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9._/-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-/]+|[-/]+$/g, "");
+}
+
+function assertSafeTargetBranch(currentBranch, baseBranch) {
+  const b = String(currentBranch || "").trim();
+  const base = String(baseBranch || "").trim();
+  if (!b || b === "HEAD" || b === "main" || b === "master" || (base && b === base)) {
+    throw new Error(
+      \`기본 브랜치 직접 푸시 차단 가드레일: '\${b || "(unknown)"}' 브랜치에는 푸시할 수 없습니다.\`
+    );
+  }
+}
+
+async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretValues }) {
+  const cfg = task.codingAgent;
+  if (!cfg) {
+    throw new Error("코딩 에이전트 설정(codingAgent)이 비어 있습니다.");
+  }
+  const targetRepo = normalizeRepoSlug(cfg.targetRepo);
+  const cli = cfg.cli === "codex" || cfg.cli === "gemini" ? cfg.cli : "claude";
+  const secretKeyName =
+    cli === "codex"
+      ? "OPENAI_API_KEY"
+      : cli === "gemini"
+        ? "GEMINI_API_KEY"
+        : "ANTHROPIC_API_KEY";
+  if (!cfg.allowRunnerAuth && !process.env.LINDA_CODING_AGENT_CMD?.trim() && !process.env[secretKeyName]) {
+    throw new Error(
+      \`\${cli.toUpperCase()} 실행에 필요한 \${secretKeyName} 시크릿이 설정되지 않았습니다. (셀프호스팅 자체 인증을 사용하려면 '러너 자체 인증 사용'을 켜세요.)\`
+    );
+  }
+
+  const { provider, apiBase, token } = resolveGitBaseAndToken(cfg.provider, cfg.baseUrl);
+  const cloneUrl = buildCloneUrl(provider, targetRepo, apiBase, token);
+  const timeoutMinutes = Math.max(5, Math.min(45, Number(cfg.timeoutMinutes) || 15));
+  const linkedIssue = chainContext?.linkedIssue || null;
+
+  const fullPrompt = linkedIssue
+    ? \`\${userPrompt}\\n\\n<linked_issue provider="\${linkedIssue.provider}" repo="\${linkedIssue.repo}" number="\${linkedIssue.number}" url="\${linkedIssue.webUrl || ""}">\\n\${linkedIssue.title}\\n\${linkedIssue.body || ""}\\n</linked_issue>\`
+    : userPrompt;
+
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-agent-"));
+  const repoDir = path.join(workDir, "repo");
+  try {
+    const cloneRes = spawnSync("git", ["clone", "--depth", "50", cloneUrl, repoDir], {
+      encoding: "utf8",
+      timeout: 120_000,
+    });
+    if (cloneRes.status !== 0) {
+      throw new Error(
+        maskSecrets(
+          \`저장소 clone 실패 (\${targetRepo}): \${cloneRes.stderr || cloneRes.stdout || "알 수 없는 오류"}\`,
+          secretValues
+        )
+      );
+    }
+
+    let baseBranch = cfg.baseBranch ? String(cfg.baseBranch).trim() : "";
+    if (!baseBranch) {
+      const headRes = spawnSync("git", ["symbolic-ref", "--short", "HEAD"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      });
+      baseBranch = headRes.status === 0 ? headRes.stdout.trim() : "main";
+    } else {
+      const coBase = spawnSync("git", ["checkout", baseBranch], {
+        cwd: repoDir,
+        encoding: "utf8",
+      });
+      if (coBase.status !== 0) {
+        throw new Error(
+          maskSecrets(\`기준 브랜치 체크아웃 실패 (\${baseBranch}): \${coBase.stderr || ""}\`, secretValues)
+        );
+      }
+    }
+
+    const prefixRaw = String(cfg.branchPrefix || "linda/").trim();
+    const prefix = prefixRaw.endsWith("/") ? prefixRaw : \`\${prefixRaw}/\`;
+    const issueSlug = linkedIssue ? \`-issue-\${linkedIssue.number}\` : "";
+    const stampSlug = ts.fileStamp.replace(/[^0-9]/g, "");
+    const branchName = \`\${prefix}\${sanitizeBranchSegment(task.id)}\${issueSlug}-\${stampSlug}\`;
+    assertSafeTargetBranch(branchName, baseBranch);
+
+    const coNew = spawnSync("git", ["checkout", "-b", branchName], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    if (coNew.status !== 0) {
+      throw new Error(maskSecrets(\`작업 브랜치 생성 실패: \${coNew.stderr || ""}\`, secretValues));
+    }
+
+    spawnSync("git", ["config", "user.name", "Linda Coding Agent"], { cwd: repoDir });
+    spawnSync("git", ["config", "user.email", "linda-bot@users.noreply.github.com"], { cwd: repoDir });
+
+    const { cmd, args, extraEnv } = resolveCodingAgentCommand(cli, cfg, fullPrompt);
+    console.log(\`[Linda] 코딩 에이전트 실행 시작: \${cli} (\${targetRepo}, 제한 \${timeoutMinutes}분)\`);
+    const agentRes = spawnSync(cmd, args, {
+      cwd: repoDir,
+      encoding: "utf8",
+      timeout: timeoutMinutes * 60 * 1000,
+      killSignal: "SIGTERM",
+      maxBuffer: 10 * 1024 * 1024,
+      env: { ...process.env, ...extraEnv },
+    });
+
+    const combinedOutput = maskSecrets(
+      \`\${agentRes.stdout || ""}\\n\${agentRes.stderr || ""}\`.trim(),
+      secretValues
+    );
+    const tailSnippet = combinedOutput.slice(-2500);
+
+    if (agentRes.error && agentRes.error.code === "ETIMEDOUT") {
+      const partialStatus = spawnSync("git", ["status", "--short"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      });
+      const partialFiles = (partialStatus.stdout || "").trim() || "(없음)";
+      const errMsg = \`소프트 타임아웃(\${timeoutMinutes}분) 초과로 코딩 에이전트가 안전 중단되었습니다.\`;
+      if (cfg.commentOnLinkedIssue !== false && linkedIssue) {
+        await postLinkedIssueComment(
+          linkedIssue,
+          \`[Linda Coding Agent] \${errMsg}\\n\\n변경 시도된 파일:\\n\\\`\\\`\\\`\\n\${partialFiles}\\n\\\`\\\`\\\`\`,
+          cfg.baseUrl,
+          secretValues
+        );
+      }
+      throw new Error(\`\${errMsg}\\n변경 시도된 파일: \${partialFiles}\\n마지막 출력:\\n\${tailSnippet}\`);
+    }
+
+    if (agentRes.status !== 0) {
+      const errMsg = \`코딩 에이전트(\${cli}) 실행 실패 (exit=\${agentRes.status ?? "unknown"})\`;
+      if (cfg.commentOnLinkedIssue !== false && linkedIssue) {
+        await postLinkedIssueComment(
+          linkedIssue,
+          \`[Linda Coding Agent] \${errMsg}\\n\\\`\\\`\\\`\\n\${tailSnippet.slice(0, 1200)}\\n\\\`\\\`\\\`\`,
+          cfg.baseUrl,
+          secretValues
+        );
+      }
+      throw new Error(\`\${errMsg}\\n\${tailSnippet}\`);
+    }
+
+    // Optional test verification step
+    let testSummary = "";
+    if (cfg.testCommand && String(cfg.testCommand).trim()) {
+      const testCmd = String(cfg.testCommand).trim();
+      console.log(\`[Linda] 검증 테스트 실행: \${testCmd}\`);
+      const testRes = spawnSync("sh", ["-c", testCmd], {
+        cwd: repoDir,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+        maxBuffer: 5 * 1024 * 1024,
+      });
+      const testOut = maskSecrets(
+        \`\${testRes.stdout || ""}\\n\${testRes.stderr || ""}\`.trim().slice(-2000),
+        secretValues
+      );
+      if (testRes.status !== 0) {
+        const errMsg = \`테스트 명령어(\${testCmd})가 실패하여 PR 생성을 중단했습니다 (exit=\${testRes.status ?? "unknown"}).\`;
+        if (cfg.commentOnLinkedIssue !== false && linkedIssue) {
+          await postLinkedIssueComment(
+            linkedIssue,
+            \`[Linda Coding Agent] \${errMsg}\\n\\\`\\\`\\\`\\n\${testOut.slice(0, 1200)}\\n\\\`\\\`\\\`\`,
+            cfg.baseUrl,
+            secretValues
+          );
+        }
+        throw new Error(\`\${errMsg}\\n\${testOut}\`);
+      }
+      testSummary = \`\\n\\n### 검증 테스트 통과\\n- 명령어: \\\`\${testCmd}\\\`\\n\`;
+    }
+
+    const statusRes = spawnSync("git", ["status", "--porcelain"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    const statusLines = (statusRes.stdout || "")
+      .split(/\\r?\\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    if (statusLines.length === 0) {
+      return {
+        text: \`## 코딩 에이전트 실행 완료 (변경 사항 없음)\\n\\n- CLI: \\\`\${cli}\\\`\\n- 대상 저장소: \\\`\${targetRepo}\\\`\\n- 기준 브랜치: \\\`\${baseBranch}\\\`\\n\\n코드 변경 사항이 없어 브랜치 푸시 및 PR을 생성하지 않았습니다.\${testSummary}\\n\\n### 에이전트 출력 요약\\n\\\`\\\`\\\`\\n\${tailSnippet || "(출력 없음)"}\\n\\\`\\\`\\\`\`,
+        createdPr: null,
+      };
+    }
+
+    spawnSync("git", ["add", "-A"], { cwd: repoDir });
+    const commitMsg = linkedIssue
+      ? \`chore(linda): \${task.title} (#\${linkedIssue.number})\`
+      : \`chore(linda): \${task.title}\`;
+    const commitRes = spawnSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", commitMsg], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    if (commitRes.status !== 0) {
+      throw new Error(maskSecrets(\`커밋 생성 실패: \${commitRes.stderr || commitRes.stdout || ""}\`, secretValues));
+    }
+
+    // Re-verify active branch right before push (guardrail against main/master direct push)
+    const activeBranchRes = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    });
+    const activeBranch = (activeBranchRes.stdout || "").trim();
+    assertSafeTargetBranch(activeBranch, baseBranch);
+
+    const pushRes = spawnSync("git", ["push", "-u", "origin", activeBranch], {
+      cwd: repoDir,
+      encoding: "utf8",
+      timeout: 120_000,
+    });
+    if (pushRes.status !== 0) {
+      throw new Error(
+        maskSecrets(\`브랜치 푸시 실패 (\${activeBranch}): \${pushRes.stderr || pushRes.stdout || ""}\`, secretValues)
+      );
+    }
+
+    const issueLinkLine = linkedIssue
+      ? linkedIssue.repo === targetRepo
+        ? \`\\n\\nCloses #\${linkedIssue.number}\`
+        : \`\\n\\nRef \${linkedIssue.repo}#\${linkedIssue.number}\`
+      : "";
+    const prTitle = linkedIssue
+      ? \`[Linda] \${task.title} (#\${linkedIssue.number})\`
+      : \`[Linda] \${task.title}\`;
+    const isDraft = cfg.draftPr !== false;
+    const prBody = \`Linda 헤드리스 코딩 에이전트(\\\`\${cli}\\\`)가 자동으로 생성한 변경 사항입니다.\\n\\n- 작업 ID: \\\`\${task.id}\\\`\\n- 브랜치: \\\`\${activeBranch}\\\` → \\\`\${baseBranch}\\\`\\n- 변경 파일 수: \${statusLines.length}개\${testSummary}\${issueLinkLine}\`;
+
+    let createdPr = null;
+    if (!token) {
+      console.warn("[Linda] Git 토큰이 없어 PR/MR 자동 생성은 건너뜁니다.");
+    } else {
+      const headers = buildGitApiHeaders(provider, token);
+      if (provider === "github") {
+        const prRes = await fetch(\`\${apiBase}/repos/\${targetRepo}/pulls\`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            title: prTitle,
+            head: activeBranch,
+            base: baseBranch,
+            body: prBody,
+            draft: isDraft,
+          }),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+        if (!prRes.ok) {
+          const errText = await prRes.text().catch(() => "");
+          throw new Error(
+            maskSecrets(\`GitHub PR 생성 실패\${formatGitAuthHint("github", prRes.status)} \${errText.slice(0, 200)}\`, secretValues)
+          );
+        }
+        const prData = await prRes.json();
+        createdPr = {
+          provider: "github",
+          repo: targetRepo,
+          number: prData.number,
+          branch: activeBranch,
+          title: prData.title || prTitle,
+          webUrl: prData.html_url || "",
+          draft: Boolean(prData.draft ?? isDraft),
+        };
+      } else {
+        const mrTitle = isDraft && !/^Draft:/i.test(prTitle) ? \`Draft: \${prTitle}\` : prTitle;
+        const mrRes = await fetch(
+          \`\${apiBase}/api/v4/projects/\${encodeURIComponent(targetRepo)}/merge_requests\`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              title: mrTitle,
+              source_branch: activeBranch,
+              target_branch: baseBranch,
+              description: prBody,
+            }),
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          }
+        );
+        if (!mrRes.ok) {
+          const errText = await mrRes.text().catch(() => "");
+          throw new Error(
+            maskSecrets(\`GitLab MR 생성 실패\${formatGitAuthHint("gitlab", mrRes.status)} \${errText.slice(0, 200)}\`, secretValues)
+          );
+        }
+        const mrData = await mrRes.json();
+        createdPr = {
+          provider: "gitlab",
+          repo: targetRepo,
+          number: mrData.iid,
+          branch: activeBranch,
+          title: mrData.title || mrTitle,
+          webUrl: mrData.web_url || "",
+          draft: isDraft,
+        };
+      }
+    }
+
+    if (cfg.commentOnLinkedIssue !== false && linkedIssue && createdPr) {
+      await postLinkedIssueComment(
+        linkedIssue,
+        \`[Linda Coding Agent] \${createdPr.draft ? "Draft " : ""}PR/MR을 생성했습니다: \${createdPr.webUrl || \`#\${createdPr.number}\`}\\n- 브랜치: \\\`\${activeBranch}\\\`\\n- 변경 파일: \${statusLines.length}개\`,
+        cfg.baseUrl,
+        secretValues
+      );
+    }
+
+    const prLine = createdPr
+      ? \`- PR/MR: [\${createdPr.draft ? "Draft " : ""}#\${createdPr.number}](\${createdPr.webUrl})\`
+      : "- PR/MR: (토큰 미설정으로 생략됨)";
+
+    return {
+      text: \`## 코딩 에이전트 실행 완료\\n\\n- CLI: \\\`\${cli}\\\`\\n- 대상 저장소: \\\`\${targetRepo}\\\`\\n- 브랜치: \\\`\${activeBranch}\\\` → \\\`\${baseBranch}\\\`\\n\${prLine}\\n- 변경 파일 (\${statusLines.length}개):\\n\${statusLines.map((l) => \`  - \\\`\${l}\\\`\`).join("\\n")}\${testSummary}\\n\\n### 에이전트 출력 요약\\n\\\`\\\`\\\`\\n\${tailSnippet || "(출력 없음)"}\\n\\\`\\\`\\\`\`,
+      createdPr,
+    };
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
 async function finalizeTaskResult({
   cwd,
   config,
@@ -1998,6 +2736,7 @@ async function finalizeTaskResult({
   status,
   triggerSource,
   executionMode,
+  taskKind = "ai",
   provider,
   modelId,
   inputTokens,
@@ -2006,12 +2745,39 @@ async function finalizeTaskResult({
   errorMsg,
   resolvedMentions,
   webSearchUsed,
+  createdPr = null,
   noGit,
   visited,
   depth,
   skipGitCommit = false,
   secretValues = [],
 }) {
+  const { createdIssues, warnings: postActionWarnings } = await runCreateIssueActions({
+    task,
+    status,
+    resultText,
+    secretValues,
+  });
+
+  let finalResultText = resultText;
+  if (createdIssues.length > 0) {
+    const issueLines = createdIssues.map((i) => {
+      const actionLabel =
+        i.action === "created"
+          ? "생성됨"
+          : i.action === "commented"
+            ? "기존 이슈에 코멘트 추가"
+            : "중복으로 건너뜀";
+      return i.webUrl
+        ? \`- [\${i.repo}#\${i.number} — \${i.title}](\${i.webUrl}) (\${actionLabel})\`
+        : \`- \${i.repo}#\${i.number} — \${i.title} (\${actionLabel})\`;
+    });
+    finalResultText += \`\\n\\n## 자동 이슈 액션 결과\\n\${issueLines.join("\\n")}\`;
+  }
+  if (postActionWarnings.length > 0) {
+    finalResultText += \`\\n\\n## 후속 액션 경고\\n\${postActionWarnings.map((w) => \`- \${w}\`).join("\\n")}\`;
+  }
+
   const outDir = path.join(cwd, "outputs", task.id);
   ensureDir(outDir);
   const shortId = runId.slice(-4) || crypto.randomBytes(2).toString("hex");
@@ -2025,6 +2791,7 @@ async function finalizeTaskResult({
     runId,
     taskId: task.id,
     taskTitle: task.title,
+    taskKind,
     status,
     triggerSource,
     executionMode,
@@ -2037,12 +2804,14 @@ async function finalizeTaskResult({
     outputTokens,
     resolvedMentions: resolvedMentions || [],
     webSearchUsed: Boolean(webSearchUsed),
+    ...(createdIssues.length > 0 ? { createdIssues } : {}),
+    ...(createdPr ? { createdPr } : {}),
     error: errorMsg || null,
   });
 
   fs.writeFileSync(
     path.join(outDir, outFileName),
-    \`\${frontmatter}\\n\\n\${resultText}\\n\`,
+    \`\${frontmatter}\\n\\n\${finalResultText}\\n\`,
     "utf8"
   );
 
@@ -2064,6 +2833,9 @@ async function finalizeTaskResult({
     outputPath,
     triggerSource,
     executionMode,
+    taskKind,
+    ...(createdIssues.length > 0 ? { createdIssues } : {}),
+    ...(createdPr ? { createdPr } : {}),
     error: errorMsg || null,
   };
   fs.appendFileSync(
@@ -2080,9 +2852,20 @@ async function finalizeTaskResult({
     commitAndPush(cwd, \`chore(linda): \${task.id} (\${status}) [\${ts.fileStamp}]\`, secretValues);
   }
 
-  await sendWebhook({ task, config, logEntry, outputText: resultText });
+  await sendWebhook({ task, config, logEntry, outputText: finalResultText });
 
   console.log(\`[Linda] 완료: \${task.id} -> \${status} (\${durationMs}ms, \${outputPath})\`);
+
+  const primaryIssue =
+    createdIssues.find((i) => i.action !== "skipped") || createdIssues[0] || null;
+  const nextChainContext = primaryIssue
+    ? {
+        linkedIssue: {
+          ...primaryIssue,
+          body: String(resultText || "").slice(0, 4000),
+        },
+      }
+    : null;
 
   const freshTasks = loadAllTasks(cwd);
   const children = freshTasks.filter((t) => {
@@ -2102,11 +2885,12 @@ async function finalizeTaskResult({
       noGit,
       visited: visited || new Set([task.id]),
       depth: (depth || 0) + 1,
+      chainContext: nextChainContext,
     });
   }
 }
 
-async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth }) {
+async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth, chainContext = null }) {
   if (depth > MAX_CHAIN_DEPTH) {
     console.warn(\`[Linda] 최대 연쇄 깊이(\${MAX_CHAIN_DEPTH}) 초과로 중단: \${taskId}\`);
     return;
@@ -2215,6 +2999,8 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
   let outputTokens = 0;
   let errorMsg = null;
   let resolvedMentions = [];
+  let createdPr = null;
+  const taskKind = task.kind === "coding_agent" ? "coding_agent" : "ai";
 
   try {
     const mentionResult = resolveMentions(cwd, task.prompt?.body || "", allTasks, task.mentionOptions);
@@ -2227,7 +3013,17 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
       ? \`\${mentionResult.promptBody}\\n\\n---\\n참고 외부 컨텍스트:\\n\${contextBlock}\`
       : mentionResult.promptBody;
 
-    if (executionMode === "batch") {
+    if (taskKind === "coding_agent") {
+      const agentOut = await runCodingAgentTask({
+        task,
+        userPrompt,
+        ts,
+        chainContext,
+        secretValues,
+      });
+      resultText = agentOut.text;
+      createdPr = agentOut.createdPr;
+    } else if (executionMode === "batch") {
       let submitted;
       if (task.model.provider === "gemini") {
         const key = process.env.GEMINI_API_KEY;
@@ -2277,28 +3073,28 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
 
       console.log(\`[Linda] 배치 제출 완료: \${task.id} -> \${submitted.externalBatchId} (\${runId})\`);
       return;
-    }
-
-    let aiResult;
-    if (task.model.provider === "gemini") {
-      const key = process.env.GEMINI_API_KEY;
-      if (!key) throw new Error("GEMINI_API_KEY 환경변수가 설정되지 않았습니다.");
-      aiResult = await callGemini({ task, userPrompt, apiKey: key });
-    } else if (task.model.provider === "openai") {
-      const key = process.env.OPENAI_API_KEY;
-      if (!key) throw new Error("OPENAI_API_KEY 환경변수가 설정되지 않았습니다.");
-      aiResult = await callOpenAI({ task, userPrompt, apiKey: key });
-    } else if (task.model.provider === "anthropic") {
-      const key = process.env.ANTHROPIC_API_KEY;
-      if (!key) throw new Error("ANTHROPIC_API_KEY 환경변수가 설정되지 않았습니다.");
-      aiResult = await callAnthropic({ task, userPrompt, apiKey: key });
     } else {
-      aiResult = await callCustomEndpoint({ task, config, userPrompt, secretValues });
-    }
+      let aiResult;
+      if (task.model.provider === "gemini") {
+        const key = process.env.GEMINI_API_KEY;
+        if (!key) throw new Error("GEMINI_API_KEY 환경변수가 설정되지 않았습니다.");
+        aiResult = await callGemini({ task, userPrompt, apiKey: key });
+      } else if (task.model.provider === "openai") {
+        const key = process.env.OPENAI_API_KEY;
+        if (!key) throw new Error("OPENAI_API_KEY 환경변수가 설정되지 않았습니다.");
+        aiResult = await callOpenAI({ task, userPrompt, apiKey: key });
+      } else if (task.model.provider === "anthropic") {
+        const key = process.env.ANTHROPIC_API_KEY;
+        if (!key) throw new Error("ANTHROPIC_API_KEY 환경변수가 설정되지 않았습니다.");
+        aiResult = await callAnthropic({ task, userPrompt, apiKey: key });
+      } else {
+        aiResult = await callCustomEndpoint({ task, config, userPrompt, secretValues });
+      }
 
-    resultText = aiResult.text;
-    inputTokens = aiResult.inputTokens;
-    outputTokens = aiResult.outputTokens;
+      resultText = aiResult.text;
+      inputTokens = aiResult.inputTokens;
+      outputTokens = aiResult.outputTokens;
+    }
   } catch (err) {
     status = "failure";
     errorMsg = maskSecrets(formatErrorDetail(err), secretValues);
@@ -2320,6 +3116,7 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
     status,
     triggerSource,
     executionMode,
+    taskKind,
     provider: task.model.provider,
     modelId: task.model.modelId,
     inputTokens,
@@ -2328,6 +3125,7 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
     errorMsg,
     resolvedMentions,
     webSearchUsed: Boolean(task.model.webSearch),
+    createdPr,
     noGit,
     visited,
     depth,
@@ -2505,35 +3303,69 @@ main().catch((err) => {
  * Walks descendant `after_task` chains starting from `rootTaskId` (cycle-safe)
  * and collects all `overrideWebhookSecretName` values needed during execution.
  */
-function collectDescendantWebhookSecrets(
-  rootTaskId: string,
+function collectDescendantRequirements(
+  rootTask: LindaTask,
   allTasks?: LindaTask[]
-): string[] {
-  if (!allTasks || allTasks.length === 0) return [];
-  const childrenByParent = new Map<string, LindaTask[]>();
-  for (const t of allTasks) {
-    if (t.trigger.type === "after_task" && t.trigger.parentTaskId) {
-      const list = childrenByParent.get(t.trigger.parentTaskId) || [];
-      list.push(t);
-      childrenByParent.set(t.trigger.parentTaskId, list);
-    }
-  }
-  const visited = new Set<string>([rootTaskId]);
-  const queue: string[] = [rootTaskId];
+): {
+  webhookSecrets: string[];
+  needsIssuesWrite: boolean;
+  needsPrWrite: boolean;
+  timeoutMinutes: number;
+} {
   const secrets = new Set<string>();
-  while (queue.length > 0) {
-    const currentId = queue.shift()!;
-    const children = childrenByParent.get(currentId) || [];
-    for (const child of children) {
-      if (visited.has(child.id)) continue;
-      visited.add(child.id);
-      if (child.notifications?.overrideWebhookSecretName) {
-        secrets.add(child.notifications.overrideWebhookSecretName);
+  let needsIssuesWrite = false;
+  let needsPrWrite = false;
+  let agentTimeoutTotal = 0;
+
+  const inspectTask = (t: LindaTask) => {
+    if (t.postActions?.some((a) => a.type === "create_issue" && a.enabled !== false)) {
+      needsIssuesWrite = true;
+    }
+    if (t.kind === "coding_agent") {
+      needsIssuesWrite = true;
+      needsPrWrite = true;
+      const agentMinutes = Math.max(5, Math.min(45, t.codingAgent?.timeoutMinutes ?? 15));
+      agentTimeoutTotal += agentMinutes;
+    }
+  };
+
+  inspectTask(rootTask);
+
+  if (allTasks && allTasks.length > 0) {
+    const childrenByParent = new Map<string, LindaTask[]>();
+    for (const t of allTasks) {
+      if (t.trigger.type === "after_task" && t.trigger.parentTaskId) {
+        const list = childrenByParent.get(t.trigger.parentTaskId) || [];
+        list.push(t);
+        childrenByParent.set(t.trigger.parentTaskId, list);
       }
-      queue.push(child.id);
+    }
+    const visited = new Set<string>([rootTask.id]);
+    const queue: string[] = [rootTask.id];
+    while (queue.length > 0) {
+      const currentId = queue.shift()!;
+      const children = childrenByParent.get(currentId) || [];
+      for (const child of children) {
+        if (visited.has(child.id)) continue;
+        visited.add(child.id);
+        if (child.notifications?.overrideWebhookSecretName) {
+          secrets.add(child.notifications.overrideWebhookSecretName);
+        }
+        inspectTask(child);
+        queue.push(child.id);
+      }
     }
   }
-  return Array.from(secrets);
+
+  const timeoutMinutes =
+    agentTimeoutTotal > 0 ? Math.min(60, Math.max(15, agentTimeoutTotal + 5)) : 15;
+
+  return {
+    webhookSecrets: Array.from(secrets),
+    needsIssuesWrite,
+    needsPrWrite,
+    timeoutMinutes,
+  };
 }
 
 /**
@@ -2584,10 +3416,11 @@ export function generateGitHubWorkflowYaml(
   for (const ep of config.customEndpoints || []) {
     secretEnvNames.add(ep.apiKeySecretName);
   }
+  const reqs = collectDescendantRequirements(task, allTasks);
   if (task.notifications?.overrideWebhookSecretName) {
     secretEnvNames.add(task.notifications.overrideWebhookSecretName);
   }
-  for (const secretName of collectDescendantWebhookSecrets(task.id, allTasks)) {
+  for (const secretName of reqs.webhookSecrets) {
     secretEnvNames.add(secretName);
   }
   if (config.notifications?.defaultWebhookSecretName) {
@@ -2606,6 +3439,10 @@ export function generateGitHubWorkflowYaml(
     .replace(/"/g, '\\"')
     .trim();
 
+  const permLines = ["  contents: write", "  actions: write"];
+  if (reqs.needsIssuesWrite) permLines.push("  issues: write");
+  if (reqs.needsPrWrite) permLines.push("  pull-requests: write");
+
   return `# Managed by Linda (린다) — DO NOT EDIT MANUALLY
 name: "Linda: ${safeTitle}"
 
@@ -2613,8 +3450,7 @@ on:
 ${scheduleBlock}  workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: write
+${permLines.join("\n")}
 
 concurrency:
   group: linda-\${{ github.workflow }}
@@ -2623,7 +3459,7 @@ concurrency:
 jobs:
   run-task:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: ${reqs.timeoutMinutes}
     steps:
       - name: Checkout workspace
         uses: actions/checkout@v4
@@ -2746,7 +3582,7 @@ ${envLines}
 export function generateGitLabCiYaml(config: LindaConfig): string {
   const tz = config.timezone || "Asia/Seoul";
   return `# Managed by Linda (린다)
-image: node:20-alpine
+image: node:20
 
 variables:
   TZ: "${tz}"
@@ -2762,7 +3598,7 @@ linda-task:
     - if: '$CI_PIPELINE_SOURCE == "api" && $LINDA_TASK_ID'
     - if: '$CI_PIPELINE_SOURCE == "web" && $LINDA_TASK_ID'
   before_script:
-    - apk add --no-cache git
+    - command -v git >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends git)
     - |
       if [ -n "$LINDA_GIT_TOKEN" ]; then
         git remote set-url origin "https://oauth2:\${LINDA_GIT_TOKEN}@\${CI_SERVER_HOST}/\${CI_PROJECT_PATH}.git"
@@ -2778,7 +3614,7 @@ linda-batch-collect:
     - if: '$CI_PIPELINE_SOURCE == "api" && $LINDA_ACTION == "collect_batches"'
     - if: '$CI_PIPELINE_SOURCE == "web" && $LINDA_ACTION == "collect_batches"'
   before_script:
-    - apk add --no-cache git
+    - command -v git >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends git)
     - |
       if [ -n "$LINDA_GIT_TOKEN" ]; then
         git remote set-url origin "https://oauth2:\${LINDA_GIT_TOKEN}@\${CI_SERVER_HOST}/\${CI_PROJECT_PATH}.git"

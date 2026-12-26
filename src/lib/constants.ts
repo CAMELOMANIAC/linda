@@ -1,6 +1,6 @@
 import type { AiProvider, LindaConfig } from "./schemas";
 
-export const LATEST_RUNNER_VERSION = "0.6.0";
+export const LATEST_RUNNER_VERSION = "0.7.0";
 export const DEFAULT_WORKSPACE_REPO_NAME = "linda-workspace";
 export const LINDA_DIR = ".linda";
 
@@ -107,6 +107,50 @@ export const STANDARD_SECRETS = [
     provider: "webhook" as const,
     placeholder: "https://hooks.slack.com/services/...",
     hint: "Slack, Discord 또는 범용 JSON Webhook URL (완료/실패 알림).",
+  },
+];
+
+export interface CodingAgentCliPreset {
+  cli: "claude" | "codex" | "gemini";
+  label: string;
+  pkg: string;
+  binary: string;
+  secretName: "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "GEMINI_API_KEY";
+  provider: "anthropic" | "openai" | "gemini";
+  fallbackModelId: string;
+  hint: string;
+}
+
+export const CODING_AGENT_CLI_PRESETS: CodingAgentCliPreset[] = [
+  {
+    cli: "claude",
+    label: "Claude Code",
+    pkg: "@anthropic-ai/claude-code",
+    binary: "claude",
+    secretName: "ANTHROPIC_API_KEY",
+    provider: "anthropic",
+    fallbackModelId: "claude-sonnet-4-5",
+    hint: "코드베이스 탐색·리팩터링·테스트 자가 수정에 강점",
+  },
+  {
+    cli: "codex",
+    label: "Codex CLI",
+    pkg: "@openai/codex",
+    binary: "codex",
+    secretName: "OPENAI_API_KEY",
+    provider: "openai",
+    fallbackModelId: "gpt-4.1",
+    hint: "OpenAI 기반 자율 코드 수정 (--full-auto)",
+  },
+  {
+    cli: "gemini",
+    label: "Gemini CLI",
+    pkg: "@google/gemini-cli",
+    binary: "gemini",
+    secretName: "GEMINI_API_KEY",
+    provider: "gemini",
+    fallbackModelId: "gemini-2.5-pro",
+    hint: "넓은 컨텍스트 및 빠른 실행 (--yolo)",
   },
 ];
 

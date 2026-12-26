@@ -12,7 +12,7 @@ export interface LogsResponse {
   activeRuns: ActiveRunStatus[];
 }
 
-export type CalendarViewMode = "week" | "day" | "agenda";
+export type CalendarViewMode = "week" | "month" | "agenda";
 
 export interface ToastItem {
   id: string;

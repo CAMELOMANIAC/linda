@@ -1,4 +1,8 @@
 import type { AiProvider } from "./schemas";
+import {
+  assertSafeOutboundUrl,
+  isPrivateUrlBlockingEnabled,
+} from "./url-guard";
 
 export interface VerifyKeyInput {
   provider: AiProvider;
@@ -69,23 +73,25 @@ export async function verifyAiApiKey(
     if (!rawBase) {
       return { ok: false, error: "커스텀 엔드포인트 Base URL을 입력하세요." };
     }
-    let parsed: URL;
     try {
-      parsed = new URL(rawBase);
-    } catch {
-      return { ok: false, error: "올바른 Base URL 형식이 아닙니다." };
-    }
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      return { ok: false, error: "Base URL은 http:// 또는 https://로 시작해야 합니다." };
+      await assertSafeOutboundUrl(rawBase);
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error ? err.message : "올바른 Base URL 형식이 아닙니다.",
+      };
     }
     url = `${rawBase.replace(/\/+$/, "")}/models`;
     headers = { Authorization: `Bearer ${apiKey}` };
   }
 
   try {
+    const blockPrivate = isPrivateUrlBlockingEnabled();
     const res = await fetchFn(url, {
       method: "GET",
       headers,
+      ...(blockPrivate ? { redirect: "error" as const } : {}),
       signal: AbortSignal.timeout(8000),
       cache: "no-store",
     });

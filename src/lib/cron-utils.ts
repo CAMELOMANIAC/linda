@@ -71,6 +71,68 @@ function getZonedParts(date: Date, timezone: string) {
   };
 }
 
+function safeTimezone(timezone?: string): string {
+  const tz = timezone?.trim() || "Asia/Seoul";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return tz;
+  } catch {
+    return "Asia/Seoul";
+  }
+}
+
+/**
+ * Returns the YYYY-MM-DD date key for an instant in the given IANA timezone.
+ */
+export function getZonedDateKey(date: Date, timezone: string): string {
+  const p = getZonedParts(date, safeTimezone(timezone));
+  return `${String(p.year).padStart(4, "0")}-${String(p.month).padStart(
+    2,
+    "0"
+  )}-${String(p.day).padStart(2, "0")}`;
+}
+
+/**
+ * Returns minutes elapsed since midnight (0..1439) in the given IANA timezone.
+ */
+export function getZonedMinutesOfDay(date: Date, timezone: string): number {
+  const p = getZonedParts(date, safeTimezone(timezone));
+  return p.hour * 60 + p.minute;
+}
+
+/**
+ * Formats an instant as HH:mm in the given IANA timezone.
+ */
+export function formatTimeInTimezone(date: Date, timezone: string): string {
+  const p = getZonedParts(date, safeTimezone(timezone));
+  return `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`;
+}
+
+/**
+ * Converts a YYYY-MM-DD date key plus wall-clock hour/minute in the given IANA
+ * timezone to an exact UTC Date instant (handles DST transitions via two-pass offset).
+ */
+export function buildZonedDate(
+  dateKey: string,
+  hour: number,
+  minute: number,
+  timezone: string
+): Date {
+  const tz = safeTimezone(timezone);
+  const match = dateKey.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) {
+    throw new Error(`Invalid date key: ${dateKey}`);
+  }
+  const year = parseInt(match[1], 10);
+  const month = parseInt(match[2], 10);
+  const day = parseInt(match[3], 10);
+  const utcGuessMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const firstOffsetMin = getTimezoneOffsetMinutes(tz, new Date(utcGuessMs));
+  const firstPassMs = utcGuessMs - firstOffsetMin * 60_000;
+  const secondOffsetMin = getTimezoneOffsetMinutes(tz, new Date(firstPassMs));
+  return new Date(utcGuessMs - secondOffsetMin * 60_000);
+}
+
 function shiftDowNumber(d: number, delta: number): number {
   const normalized = d === 7 ? 0 : d;
   return ((normalized + delta) % 7 + 7) % 7;

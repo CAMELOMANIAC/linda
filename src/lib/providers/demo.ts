@@ -42,6 +42,7 @@ function buildSeedStore(): DemoStore {
     {
       id: "morning-ai-news",
       title: "아침 AI 뉴스 수집",
+      kind: "ai",
       color: "#10b981",
       enabled: true,
       status: "active",
@@ -76,6 +77,8 @@ function buildSeedStore(): DemoStore {
           maxItems: 10,
         },
       ],
+      postActions: [],
+      codingAgent: null,
       mentionOptions: { maxCharsPerMention: 24000, onMissingMention: "warn_and_continue" },
       notifications: { enabled: true, overrideWebhookSecretName: null, onSuccess: false, onFailure: true },
       providerMeta: {},
@@ -85,6 +88,7 @@ function buildSeedStore(): DemoStore {
     {
       id: "standup-briefing",
       title: "스탠드업 브리핑 작성",
+      kind: "ai",
       color: "#6366f1",
       enabled: true,
       status: "active",
@@ -112,6 +116,8 @@ function buildSeedStore(): DemoStore {
         body: "아래 수집된 뉴스를 바탕으로 우리 제품팀이 주목해야 할 포인트 3가지와 오늘 논의 질문을 정리해 주세요.\n\n@morning-ai-news",
       },
       contextSources: [],
+      postActions: [],
+      codingAgent: null,
       mentionOptions: { maxCharsPerMention: 24000, onMissingMention: "warn_and_continue" },
       notifications: { enabled: true, overrideWebhookSecretName: null, onSuccess: true, onFailure: true },
       providerMeta: {},
@@ -121,6 +127,7 @@ function buildSeedStore(): DemoStore {
     {
       id: "weekly-tech-radar",
       title: "주간 기술 레이더",
+      kind: "ai",
       color: "#f59e0b",
       enabled: true,
       status: "active",
@@ -148,6 +155,8 @@ function buildSeedStore(): DemoStore {
         body: "이번 주 새롭게 주목받은 오픈소스 라이브러리와 아키텍처 패턴을 '도입 검토 / 관망 / 보류'로 분류해 주세요.",
       },
       contextSources: [],
+      postActions: [],
+      codingAgent: null,
       mentionOptions: { maxCharsPerMention: 24000, onMissingMention: "warn_and_continue" },
       notifications: { enabled: true, overrideWebhookSecretName: null, onSuccess: true, onFailure: true },
       providerMeta: {},
@@ -157,6 +166,7 @@ function buildSeedStore(): DemoStore {
     {
       id: "release-notes-draft",
       title: "릴리스 노트 초안",
+      kind: "ai",
       color: "#f43f5e",
       enabled: true,
       status: "active",
@@ -184,6 +194,8 @@ function buildSeedStore(): DemoStore {
         body: "이번 스프린트 핵심 기능(GitOps 스케줄링, @이전작업 체이닝, Webhook 알림)을 바탕으로 v0.1.0 릴리스 노트 초안을 작성해 주세요.",
       },
       contextSources: [],
+      postActions: [],
+      codingAgent: null,
       mentionOptions: { maxCharsPerMention: 24000, onMissingMention: "warn_and_continue" },
       notifications: { enabled: true, overrideWebhookSecretName: null, onSuccess: true, onFailure: true },
       providerMeta: {},
@@ -551,6 +563,30 @@ export class DemoProvider implements SchedulerProvider {
 
     const outputPath = `outputs/${task.id}/${fileStamp}.md`;
 
+    const createdIssues = (task.postActions || [])
+      .filter((a) => a.type === "create_issue" && a.enabled !== false)
+      .map((a, idx) => ({
+        provider: a.provider,
+        repo: a.repo,
+        number: 101 + idx,
+        title: `${a.titlePrefix ? `${a.titlePrefix} ` : ""}${task.title}`,
+        webUrl: `https://${a.provider === "gitlab" ? "gitlab.com" : "github.com"}/${a.repo}/issues/${101 + idx}`,
+        action: "created" as const,
+      }));
+
+    const createdPr =
+      task.kind === "coding_agent" && task.codingAgent
+        ? {
+            provider: task.codingAgent.provider,
+            repo: task.codingAgent.targetRepo,
+            number: 102,
+            branch: `${task.codingAgent.branchPrefix || "linda/"}${task.id}-demo`,
+            title: `[Linda] ${task.title}`,
+            webUrl: `https://${task.codingAgent.provider === "gitlab" ? "gitlab.com" : "github.com"}/${task.codingAgent.targetRepo}/${task.codingAgent.provider === "gitlab" ? "-/merge_requests" : "pull"}/102`,
+            draft: task.codingAgent.draftPr !== false,
+          }
+        : null;
+
     const logEntry: LogEntry = {
       runId,
       taskId: task.id,
@@ -567,12 +603,16 @@ export class DemoProvider implements SchedulerProvider {
       outputPath,
       triggerSource: "manual",
       executionMode: "realtime",
+      taskKind: task.kind || "ai",
+      ...(createdIssues.length > 0 ? { createdIssues } : {}),
+      ...(createdPr ? { createdPr } : {}),
     };
 
     const md = `---
 runId: ${JSON.stringify(runId)}
 taskId: ${JSON.stringify(task.id)}
 taskTitle: ${JSON.stringify(task.title)}
+taskKind: ${JSON.stringify(task.kind || "ai")}
 status: "success"
 triggerSource: "manual"
 executionMode: "realtime"
@@ -585,7 +625,7 @@ inputTokens: ${logEntry.inputTokens}
 outputTokens: ${logEntry.outputTokens}
 resolvedMentions: []
 webSearchUsed: ${task.model.webSearch}
-error: null
+${createdIssues.length > 0 ? `createdIssues: ${JSON.stringify(createdIssues)}\n` : ""}${createdPr ? `createdPr: ${JSON.stringify(createdPr)}\n` : ""}error: null
 ---
 
 ## ${task.title} — 데모 실행 결과
@@ -598,7 +638,7 @@ ${task.prompt.body}
 ### 요약
 - 사용 모델: \`${task.model.provider}/${task.model.modelId}\`
 - 웹 검색: ${task.model.webSearch ? "활성화됨" : "비활성화"}
-- 외부 컨텍스트 소스: ${task.contextSources.length}개
+- 외부 컨텍스트 소스: ${task.contextSources.length}개${createdIssues.length > 0 ? `\n- 자동 생성 이슈(데모): ${createdIssues.map((i) => `${i.repo}#${i.number}`).join(", ")}` : ""}${createdPr ? `\n- 생성 PR/MR(데모): ${createdPr.draft ? "Draft " : ""}#${createdPr.number} (\`${createdPr.branch}\`)` : ""}
 `;
 
     store.files.set(outputPath, md);

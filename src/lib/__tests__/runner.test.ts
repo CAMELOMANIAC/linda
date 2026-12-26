@@ -1579,6 +1579,7 @@ describe("runner.mjs end-to-end", () => {
     };
 
     const baseTask = {
+      kind: "ai" as const,
       color: "#6366f1",
       enabled: true,
       status: "active" as const,
@@ -1593,6 +1594,8 @@ describe("runner.mjs end-to-end", () => {
       },
       prompt: { system: "", body: "test" },
       contextSources: [],
+      postActions: [],
+      codingAgent: null,
       mentionOptions: { maxCharsPerMention: 24000, onMissingMention: "warn_and_continue" as const },
       providerMeta: {},
       createdAt: "2026-12-01T00:00:00Z",

@@ -1,25 +1,23 @@
 "use client";
 
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import {
-  addDays,
-  format,
-  isSameDay,
-  setHours,
-  setMinutes,
-  startOfDay,
-  startOfWeek,
-  endOfDay,
-} from "date-fns";
+import { addDays, format, startOfWeek } from "date-fns";
 import { ko } from "date-fns/locale";
 import {
   CheckCircle2,
   Clock,
+  Code2,
   CornerDownRight,
   Loader2,
   XCircle,
 } from "lucide-react";
-import { projectTaskOccurrences } from "@/lib/cron-utils";
+import {
+  buildZonedDate,
+  formatTimeInTimezone,
+  getZonedDateKey,
+  getZonedMinutesOfDay,
+  projectTaskOccurrences,
+} from "@/lib/cron-utils";
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type { LindaTask, LogEntry } from "@/lib/schemas";
 
@@ -27,7 +25,6 @@ const HOUR_HEIGHT = 56; // px per hour
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 
 interface WeekTimeGridProps {
-  mode: "week" | "day";
   selectedDate: Date;
   timezone: string;
   tasks: LindaTask[];
@@ -48,13 +45,9 @@ interface DragState {
   moved: boolean;
 }
 
-function getMinutesOfDay(date: Date): number {
-  return date.getHours() * 60 + date.getMinutes();
-}
-
 export const WeekTimeGrid = memo(function WeekTimeGrid({
-  mode,
   selectedDate,
+  timezone,
   tasks,
   logs,
   activeRuns,
@@ -63,19 +56,33 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
   onOpenOutput,
   onRescheduleTask,
 }: WeekTimeGridProps) {
+  const tz = timezone || "Asia/Seoul";
   const scrollRef = useRef<HTMLDivElement>(null);
   const gridBodyRef = useRef<HTMLDivElement>(null);
   const [now, setNow] = useState(() => new Date());
   const [drag, setDrag] = useState<DragState | null>(null);
 
   const days = useMemo(() => {
-    if (mode === "day") return [startOfDay(selectedDate)];
     const start = startOfWeek(selectedDate, { weekStartsOn: 0 });
-    return Array.from({ length: 7 }, (_, i) => addDays(start, i));
-  }, [mode, selectedDate]);
+    return Array.from({ length: 7 }, (_, i) => {
+      const date = addDays(start, i);
+      return {
+        date,
+        dateKey: format(date, "yyyy-MM-dd"),
+      };
+    });
+  }, [selectedDate]);
 
-  const rangeStart = useMemo(() => startOfDay(days[0]), [days]);
-  const rangeEnd = useMemo(() => endOfDay(days[days.length - 1]), [days]);
+  const rangeStart = useMemo(
+    () => buildZonedDate(days[0].dateKey, 0, 0, tz),
+    [days, tz]
+  );
+  const rangeEnd = useMemo(() => {
+    const last = buildZonedDate(days[days.length - 1].dateKey, 23, 59, tz);
+    return new Date(last.getTime() + 59_999);
+  }, [days, tz]);
+
+  const todayKey = useMemo(() => getZonedDateKey(now, tz), [now, tz]);
 
   const taskMap = useMemo(() => {
     const m = new Map<string, LindaTask>();
@@ -108,7 +115,8 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
     for (const task of tasks) {
       const occs = projectTaskOccurrences(task, rangeStart, rangeEnd);
       for (const occ of occs) {
-        const idx = days.findIndex((d) => isSameDay(d, occ.start));
+        const occKey = getZonedDateKey(occ.start, tz);
+        const idx = days.findIndex((d) => d.dateKey === occKey);
         if (idx === -1) continue;
         items.push({
           key: `${task.id}_${occ.start.toISOString()}`,
@@ -121,7 +129,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
       }
     }
     return items;
-  }, [tasks, rangeStart, rangeEnd, days]);
+  }, [tasks, rangeStart, rangeEnd, days, tz]);
 
   const visibleLogs = useMemo(() => {
     return logs
@@ -130,13 +138,16 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
         date: new Date(log.startedAt),
       }))
       .filter(({ date }) => !Number.isNaN(date.getTime()) && date >= rangeStart && date <= rangeEnd)
-      .map(({ log, date }) => ({
-        log,
-        date,
-        dayIndex: days.findIndex((d) => isSameDay(d, date)),
-      }))
+      .map(({ log, date }) => {
+        const logKey = getZonedDateKey(date, tz);
+        return {
+          log,
+          date,
+          dayIndex: days.findIndex((d) => d.dateKey === logKey),
+        };
+      })
       .filter((x) => x.dayIndex !== -1);
-  }, [logs, rangeStart, rangeEnd, days]);
+  }, [logs, rangeStart, rangeEnd, days, tz]);
 
   // Auto-scroll to 07:00 on mount
   useEffect(() => {
@@ -187,9 +198,11 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
         return;
       }
       const targetDay = days[final.dayIndex];
-      const newDate = setMinutes(
-        setHours(startOfDay(targetDay), Math.floor(final.minutesFromMidnight / 60)),
-        final.minutesFromMidnight % 60
+      const newDate = buildZonedDate(
+        targetDay.dateKey,
+        Math.floor(final.minutesFromMidnight / 60),
+        final.minutesFromMidnight % 60,
+        tz
       );
       onRescheduleTask(final.task, newDate);
     };
@@ -200,9 +213,9 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
     };
-  }, [drag, days, onEditTask, onRescheduleTask]);
+  }, [drag, days, tz, onEditTask, onRescheduleTask]);
 
-  const nowTop = (getMinutesOfDay(now) / 60) * HOUR_HEIGHT;
+  const nowTop = (getZonedMinutesOfDay(now, tz) / 60) * HOUR_HEIGHT;
 
   return (
     <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
@@ -214,21 +227,21 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
           style={{ gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))` }}
         >
           {days.map((day) => {
-            const isToday = isSameDay(day, now);
+            const isToday = day.dateKey === todayKey;
             return (
               <div
-                key={day.toISOString()}
+                key={day.dateKey}
                 className="flex flex-col items-center justify-center py-2.5 border-r last:border-r-0 linda-border"
               >
                 <span className="text-[11px] font-medium linda-muted">
-                  {format(day, "EEE", { locale: ko })}
+                  {format(day.date, "EEE", { locale: ko })}
                 </span>
                 <span
                   className={`mt-0.5 inline-flex h-7 w-7 items-center justify-center rounded-full text-sm font-semibold ${
                     isToday ? "bg-indigo-600 text-white" : ""
                   }`}
                 >
-                  {format(day, "d")}
+                  {format(day.date, "d")}
                 </span>
               </div>
             );
@@ -259,14 +272,14 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
             style={{ gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))` }}
           >
             {days.map((day, dayIndex) => {
-              const isToday = isSameDay(day, now);
+              const isToday = day.dateKey === todayKey;
               const dayProjected = projected.filter((p) => p.dayIndex === dayIndex);
               const dayLogs = visibleLogs.filter((l) => l.dayIndex === dayIndex);
               const dayActive = isToday ? activeRuns : [];
 
               return (
                 <div
-                  key={day.toISOString()}
+                  key={day.dateKey}
                   className="relative border-r last:border-r-0 linda-border"
                 >
                   {/* Hour slot click targets */}
@@ -274,8 +287,8 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                     <button
                       key={hour}
                       type="button"
-                      onClick={() => onSlotClick(setHours(startOfDay(day), hour))}
-                      aria-label={`${format(day, "M월 d일")} ${hour}시에 새 작업 추가`}
+                      onClick={() => onSlotClick(buildZonedDate(day.dateKey, hour, 0, tz))}
+                      aria-label={`${format(day.date, "M월 d일")} ${hour}시에 새 작업 추가`}
                       className="block w-full border-b linda-border hover:bg-indigo-500/[0.04] transition-colors cursor-crosshair"
                       style={{
                         height: HOUR_HEIGHT,
@@ -297,7 +310,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
 
                   {/* Future / Projected cron schedule cards (dashed) */}
                   {dayProjected.map((item) => {
-                    const startMin = getMinutesOfDay(item.start);
+                    const startMin = getZonedMinutesOfDay(item.start, tz);
                     const isPastSlot = item.start < now;
                     const top = (startMin / 60) * HOUR_HEIGHT;
                     const height = Math.max(
@@ -306,11 +319,11 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                     );
                     const children = childrenByParent.get(item.task.id) || [];
 
-                    // Skip rendering duplicate dashed slot when a completed log already covers same task within 30 mins
+                    // Skip rendering duplicate dashed slot when a completed log already covers same task within 35 mins
                     const coveredByLog = dayLogs.some(
                       (l) =>
                         l.log.taskId === item.task.id &&
-                        Math.abs(getMinutesOfDay(l.date) - startMin) < 35
+                        Math.abs(getZonedMinutesOfDay(l.date, tz) - startMin) < 35
                     );
                     if (isPastSlot && coveredByLog) return null;
 
@@ -339,10 +352,17 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                         title={`${item.task.title} · 드래그해서 시간 변경`}
                       >
                         <div className="flex items-center gap-1 min-w-0">
-                          <Clock
-                            className="h-3 w-3 shrink-0"
-                            style={{ color: item.task.color }}
-                          />
+                          {item.task.kind === "coding_agent" ? (
+                            <Code2
+                              className="h-3 w-3 shrink-0"
+                              style={{ color: item.task.color }}
+                            />
+                          ) : (
+                            <Clock
+                              className="h-3 w-3 shrink-0"
+                              style={{ color: item.task.color }}
+                            />
+                          )}
                           <span
                             className="text-[11px] font-semibold truncate"
                             style={{ color: item.task.color }}
@@ -351,7 +371,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                           </span>
                         </div>
                         <div className="text-[10px] linda-muted font-mono truncate">
-                          {format(item.start, "HH:mm")}
+                          {formatTimeInTimezone(item.start, tz)}
                           {item.isOneTime ? " · 단발" : ""} · {item.task.model.modelId}
                         </div>
                         {children.length > 0 ? (
@@ -379,7 +399,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                     );
                     const placedBottoms: number[] = [];
                     return sortedLogs.map((entry) => {
-                      const startMin = getMinutesOfDay(entry.date);
+                      const startMin = getZonedMinutesOfDay(entry.date, tz);
                       const idealTop = (startMin / 60) * HOUR_HEIGHT + 1;
                       const cardHeight = 40;
                       let top = idealTop;
@@ -432,7 +452,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                             </span>
                           </div>
                           <div className="text-[10px] linda-secondary font-mono truncate">
-                            {format(entry.date, "HH:mm")} ·{" "}
+                            {formatTimeInTimezone(entry.date, tz)} ·{" "}
                             {(entry.log.durationMs / 1000).toFixed(1)}s
                           </div>
                         </button>
@@ -443,7 +463,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                   {/* Active running CI jobs */}
                   {dayActive.map((run) => {
                     const startDate = new Date(run.startedAt);
-                    const top = (getMinutesOfDay(startDate) / 60) * HOUR_HEIGHT;
+                    const top = (getZonedMinutesOfDay(startDate, tz) / 60) * HOUR_HEIGHT;
                     const task = taskMap.get(run.taskId);
                     return (
                       <div

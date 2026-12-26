@@ -2,6 +2,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { GitLabCIProvider } from "@/lib/providers/gitlab";
 import { setSession, toPublicSession } from "@/lib/session";
+import {
+  assertSafeOutboundUrl,
+  UnsafeOutboundUrlError,
+} from "@/lib/url-guard";
 
 const BodySchema = z.object({
   baseUrl: z
@@ -61,6 +65,7 @@ export async function POST(request: Request) {
     }
 
     const baseUrl = parsed.data.baseUrl.replace(/\/+$/, "");
+    await assertSafeOutboundUrl(baseUrl);
     const token = parsed.data.token.trim();
     const provider = new GitLabCIProvider({
       accessToken: token,
@@ -87,6 +92,9 @@ export async function POST(request: Request) {
     await setSession(session);
     return NextResponse.json(toPublicSession(session));
   } catch (err) {
+    if (err instanceof UnsafeOutboundUrlError) {
+      return NextResponse.json({ error: err.message }, { status: 400 });
+    }
     const mapped = formatGitLabPatError(err);
     return NextResponse.json({ error: mapped.message }, { status: mapped.status });
   }

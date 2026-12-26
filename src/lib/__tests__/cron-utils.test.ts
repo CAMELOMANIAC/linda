@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildZonedDate,
   describeSchedule,
+  formatTimeInTimezone,
   getTimezoneOffsetMinutes,
+  getZonedDateKey,
+  getZonedMinutesOfDay,
   oneTimeToCron,
   projectTaskOccurrences,
   rescheduleTaskCron,
@@ -13,6 +17,7 @@ function makeTask(overrides: Partial<LindaTask> = {}): LindaTask {
   return {
     id: "sample-task",
     title: "샘플 작업",
+    kind: "ai",
     color: "#6366f1",
     enabled: true,
     status: "active",
@@ -37,6 +42,8 @@ function makeTask(overrides: Partial<LindaTask> = {}): LindaTask {
     },
     prompt: { system: "", body: "테스트" },
     contextSources: [],
+    postActions: [],
+    codingAgent: null,
     mentionOptions: { maxCharsPerMention: 24000, onMissingMention: "warn_and_continue" },
     notifications: { enabled: true, overrideWebhookSecretName: null, onSuccess: true, onFailure: true },
     providerMeta: {},
@@ -139,5 +146,29 @@ describe("cron-utils", () => {
         })
       )
     ).toBe("@morning-news 성공 후");
+  });
+
+  it("handles cross-timezone date keys, minutes, formatting, and buildZonedDate (BUG-01)", () => {
+    // 2026-12-26 16:30 UTC == 2026-12-27 01:30 Asia/Seoul == 2026-12-26 11:30 America/New_York
+    const instant = new Date("2026-12-26T16:30:00Z");
+
+    expect(getZonedDateKey(instant, "UTC")).toBe("2026-12-26");
+    expect(getZonedMinutesOfDay(instant, "UTC")).toBe(16 * 60 + 30);
+    expect(formatTimeInTimezone(instant, "UTC")).toBe("16:30");
+
+    expect(getZonedDateKey(instant, "Asia/Seoul")).toBe("2026-12-27");
+    expect(getZonedMinutesOfDay(instant, "Asia/Seoul")).toBe(90);
+    expect(formatTimeInTimezone(instant, "Asia/Seoul")).toBe("01:30");
+
+    expect(getZonedDateKey(instant, "America/New_York")).toBe("2026-12-26");
+    expect(getZonedMinutesOfDay(instant, "America/New_York")).toBe(11 * 60 + 30);
+    expect(formatTimeInTimezone(instant, "America/New_York")).toBe("11:30");
+
+    expect(buildZonedDate("2026-12-27", 1, 30, "Asia/Seoul").toISOString()).toBe(
+      "2026-12-26T16:30:00.000Z"
+    );
+    expect(buildZonedDate("2026-12-26", 11, 30, "America/New_York").toISOString()).toBe(
+      "2026-12-26T16:30:00.000Z"
+    );
   });
 });

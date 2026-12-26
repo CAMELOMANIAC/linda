@@ -15,6 +15,10 @@ import {
   type LindaConfig,
   type LindaTask,
 } from "../schemas";
+import {
+  assertSafeOutboundUrl,
+  isPrivateUrlBlockingEnabled,
+} from "../url-guard";
 import type {
   ActiveRunStatus,
   FileChange,
@@ -59,9 +63,14 @@ export class GitLabCIProvider implements SchedulerProvider {
   private async request<T>(
     path: string,
     init: RequestInit = {}
-  ): Promise<{ status: number; data: T }> {
+  ): Promise<{ status: number; data: T; headers: Headers }> {
+    const blockPrivate = isPrivateUrlBlockingEnabled();
+    if (blockPrivate) {
+      await assertSafeOutboundUrl(this.baseUrl);
+    }
     const res = await fetch(`${this.baseUrl}/api/v4${path}`, {
       ...init,
+      ...(blockPrivate ? { redirect: "error" as const } : {}),
       headers: {
         ...this.getAuthHeaders(),
         "Content-Type": "application/json",
@@ -71,7 +80,7 @@ export class GitLabCIProvider implements SchedulerProvider {
     });
 
     if (res.status === 204) {
-      return { status: 204, data: undefined as T };
+      return { status: 204, data: undefined as T, headers: res.headers };
     }
     const text = await res.text();
     let json: unknown = undefined;
@@ -92,7 +101,7 @@ export class GitLabCIProvider implements SchedulerProvider {
       err.status = res.status;
       throw err;
     }
-    return { status: res.status, data: json as T };
+    return { status: res.status, data: json as T, headers: res.headers };
   }
 
   private projectId(repo: RepoDescriptor): string {
@@ -163,10 +172,27 @@ export class GitLabCIProvider implements SchedulerProvider {
   }
 
   async listRepositories(): Promise<RepoDescriptor[]> {
-    const { data } = await this.request<GitLabProjectRaw[]>(
-      "/projects?membership=true&simple=true&per_page=100&order_by=last_activity_at"
-    );
-    return data.map((p) => this.toRepoDescriptor(p));
+    const MAX_PAGES = 10;
+    const seen = new Set<string>();
+    const results: RepoDescriptor[] = [];
+    let page = 1;
+
+    for (let i = 0; i < MAX_PAGES; i++) {
+      const { data, headers } = await this.request<GitLabProjectRaw[]>(
+        `/projects?membership=true&simple=true&per_page=100&order_by=last_activity_at&page=${page}`
+      );
+      for (const p of data || []) {
+        if (seen.has(p.path_with_namespace)) continue;
+        seen.add(p.path_with_namespace);
+        results.push(this.toRepoDescriptor(p));
+      }
+      const nextPage = headers.get("x-next-page")?.trim() || "";
+      if (!nextPage) break;
+      const parsedNext = Number.parseInt(nextPage, 10);
+      if (!Number.isFinite(parsedNext) || parsedNext <= page) break;
+      page = parsedNext;
+    }
+    return results;
   }
 
   async getProjectById(projectId: string | number): Promise<RepoDescriptor> {
@@ -706,10 +732,24 @@ export class GitLabCIProvider implements SchedulerProvider {
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {
-    const { data } = await this.request<Array<{ key: string }>>(
-      `/projects/${this.projectId(repo)}/variables?per_page=100`
-    );
-    return (data || []).map((v) => v.key);
+    const MAX_PAGES = 10;
+    const names = new Set<string>();
+    let page = 1;
+
+    for (let i = 0; i < MAX_PAGES; i++) {
+      const { data, headers } = await this.request<Array<{ key: string }>>(
+        `/projects/${this.projectId(repo)}/variables?per_page=100&page=${page}`
+      );
+      for (const v of data || []) {
+        names.add(v.key);
+      }
+      const nextPage = headers.get("x-next-page")?.trim() || "";
+      if (!nextPage) break;
+      const parsedNext = Number.parseInt(nextPage, 10);
+      if (!Number.isFinite(parsedNext) || parsedNext <= page) break;
+      page = parsedNext;
+    }
+    return Array.from(names);
   }
 
   async upsertSecret(
