@@ -22,6 +22,7 @@ import {
   STANDARD_SECRETS,
   TIMEZONE_OPTIONS,
 } from "@/lib/constants";
+import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import type { RepoDescriptor } from "@/lib/providers/types";
 import type { AiProvider, CustomEndpoint, LindaConfig, LogEntry } from "@/lib/schemas";
 import type { PublicSession } from "@/lib/session";
@@ -90,6 +91,17 @@ export function SettingsDialog({
   const [batchInterval, setBatchInterval] = useState<15 | 30 | 60>(
     config.batchCollector?.intervalMinutes || 30
   );
+  const [monthlyLimitInput, setMonthlyLimitInput] = useState<string>(
+    config.budget?.monthlyLimitUsd != null
+      ? String(config.budget.monthlyLimitUsd)
+      : ""
+  );
+  const [warnThresholdPct, setWarnThresholdPct] = useState<number>(
+    config.budget?.warnThresholdPct || 80
+  );
+  const [pauseOnExceed, setPauseOnExceed] = useState<boolean>(
+    Boolean(config.budget?.pauseOnExceed)
+  );
   const [savingConfig, setSavingConfig] = useState(false);
 
   // Workspace repos
@@ -118,6 +130,13 @@ export function SettingsDialog({
       setTimezone(config.timezone);
       setWebhookFormat(config.notifications.defaultWebhookFormat);
       setBatchInterval(config.batchCollector?.intervalMinutes || 30);
+      setMonthlyLimitInput(
+        config.budget?.monthlyLimitUsd != null
+          ? String(config.budget.monthlyLimitUsd)
+          : ""
+      );
+      setWarnThresholdPct(config.budget?.warnThresholdPct || 80);
+      setPauseOnExceed(Boolean(config.budget?.pauseOnExceed));
       setSecretErrors({});
       fetch("/api/secrets")
         .then((r) => r.json())
@@ -187,10 +206,12 @@ export function SettingsDialog({
       monthLogs.reduce((acc, l) => acc + Math.max(20_000, l.durationMs + 15_000), 0) /
         60_000
     );
+    const usage = summarizeMonthlyUsage(logs, currentMonth);
     return {
       count: monthLogs.length,
       totalSeconds: Math.round(totalMs / 1000),
       estimatedMinutes,
+      usage,
     };
   }, [logs]);
 
@@ -803,7 +824,8 @@ export function SettingsDialog({
                   <option value={60}>60분마다 확인 (최소 CI 사용)</option>
                 </select>
                 <p className="mt-1 text-[11px] linda-muted">
-                  대기 중인 배치가 없으면 수집 워크플로우는 즉시 종료됩니다.
+                  배치 작업 제출 시에만 수집 스케줄이 자동 활성화되며, 대기 배치가
+                  없으면 자동 비활성화되어 CI 쿼터를 절약합니다.
                 </p>
               </div>
 
@@ -837,7 +859,7 @@ export function SettingsDialog({
           {tab === "workspace" ? (
             <div className="space-y-5">
               {/* Usage & Runner Version */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div className="rounded-xl border linda-border linda-elevated p-3.5">
                   <div className="text-[11px] linda-muted">이번 달 실행</div>
                   <div className="mt-1 text-xl font-bold font-mono">
@@ -853,6 +875,23 @@ export function SettingsDialog({
                         {" "}
                         / 2,000분
                       </span>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="rounded-xl border linda-border linda-elevated p-3.5">
+                  <div className="text-[11px] linda-muted">이번 달 추정 AI 비용</div>
+                  <div className="mt-1 text-xl font-bold font-mono">
+                    {formatUsd(monthStats.usage.estimatedUsd)}
+                  </div>
+                  <div className="mt-1 text-[10px] linda-muted font-mono space-y-0.5">
+                    <div>
+                      {monthStats.usage.totalTokens.toLocaleString()} tok · 말일 예상{" "}
+                      {formatUsd(monthStats.usage.projectedMonthEndUsd)}
+                    </div>
+                    {monthStats.usage.batchSavedUsd > 0 ? (
+                      <div className="text-emerald-600 dark:text-emerald-400">
+                        Batch 절감 -{formatUsd(monthStats.usage.batchSavedUsd)}
+                      </div>
                     ) : null}
                   </div>
                 </div>
@@ -883,6 +922,127 @@ export function SettingsDialog({
                         : `v${latestRunnerVersion} 업데이트`}
                     </button>
                   </div>
+                </div>
+              </div>
+
+              {/* Per-task Cost Breakdown */}
+              {monthStats.usage.byTask.length > 0 ? (
+                <div className="rounded-xl border linda-border linda-elevated p-3.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold">작업별 이번 달 비용 (Top 5)</span>
+                    {monthStats.usage.unknownPricingCount > 0 ? (
+                      <span className="text-[10px] linda-muted">
+                        단가 미등록 실행 {monthStats.usage.unknownPricingCount}건 제외
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="space-y-1.5">
+                    {monthStats.usage.byTask.slice(0, 5).map((item) => {
+                      const pct =
+                        monthStats.usage.estimatedUsd > 0
+                          ? Math.min(
+                              100,
+                              (item.estimatedUsd / monthStats.usage.estimatedUsd) * 100
+                            )
+                          : 0;
+                      return (
+                        <div key={item.taskId} className="space-y-0.5 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-medium">
+                              {item.taskTitle}
+                            </span>
+                            <span className="font-mono linda-muted shrink-0">
+                              {item.runCount}회 · {item.tokens.toLocaleString()} tok ·{" "}
+                              <strong className="text-[var(--text-primary)]">
+                                {formatUsd(item.estimatedUsd)}
+                              </strong>
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-[var(--surface-panel)] overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-indigo-500"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Monthly Budget Guardrail */}
+              <div className="rounded-xl border linda-border linda-elevated p-3.5 space-y-3">
+                <div className="text-xs font-semibold">월간 비용 가드레일 (USD 추정치 기준)</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <label className="block text-[11px] linda-muted mb-1">
+                      월간 예상 비용 상한 (비워두면 무제한)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="10000"
+                      step="0.5"
+                      value={monthlyLimitInput}
+                      onChange={(e) => setMonthlyLimitInput(e.target.value)}
+                      placeholder="예: 10"
+                      className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 font-mono outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] linda-muted mb-1">
+                      경고 배너 임계치
+                    </label>
+                    <select
+                      value={warnThresholdPct}
+                      onChange={(e) => setWarnThresholdPct(Number(e.target.value))}
+                      className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 outline-none focus:border-indigo-500"
+                    >
+                      <option value={50}>50%</option>
+                      <option value={70}>70%</option>
+                      <option value={80}>80% (기본)</option>
+                      <option value={90}>90%</option>
+                    </select>
+                  </div>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={pauseOnExceed}
+                    onChange={(e) => setPauseOnExceed(e.target.checked)}
+                    className="h-3.5 w-3.5"
+                  />
+                  <span>상한 초과 시 정기 스케줄 자동 일시중지 (러너 v0.6.0+)</span>
+                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[10px] linda-muted">
+                    정기 실행만 차단하며 수동 실행과 후속 질문은 계속 사용할 수 있습니다.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={savingConfig}
+                    onClick={() => {
+                      const trimmed = monthlyLimitInput.trim();
+                      const parsedLimit =
+                        trimmed === ""
+                          ? null
+                          : Number.isFinite(Number(trimmed)) && Number(trimmed) >= 0
+                            ? Number(trimmed)
+                            : null;
+                      persistConfig({
+                        ...config,
+                        budget: {
+                          monthlyLimitUsd: parsedLimit,
+                          warnThresholdPct,
+                          pauseOnExceed,
+                        },
+                      });
+                    }}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-60 cursor-pointer shrink-0"
+                  >
+                    {savingConfig ? "저장 중..." : "예산 설정 저장"}
+                  </button>
                 </div>
               </div>
 

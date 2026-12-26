@@ -1,5 +1,30 @@
 import { oneTimeToCron, tzCronToUtcCron } from "./cron-utils";
+import { MODEL_PRICING_TABLE } from "./pricing";
 import type { LindaConfig, LindaTask } from "./schemas";
+
+const LOG_JSONL_GITATTR_RULE = ".linda/logs/*.jsonl merge=union";
+
+/**
+ * Ensures `.gitattributes` contains the union merge rule for monthly JSONL logs
+ * while preserving any existing lines.
+ */
+export function mergeGitAttributes(existing?: string | null): string {
+  const lines = (existing || "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\r$/, ""));
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  const hasRule = lines.some(
+    (line) =>
+      line.trim() === LOG_JSONL_GITATTR_RULE ||
+      /^\.linda\/logs\/\*\.jsonl\s+merge=union(?:\s|$)/.test(line.trim())
+  );
+  if (!hasRule) {
+    lines.push(LOG_JSONL_GITATTR_RULE);
+  }
+  return lines.join("\n") + "\n";
+}
 
 /**
  * Generates the self-contained, zero-dependency Node.js 20+ ESM runner script
@@ -19,6 +44,54 @@ import { execFileSync } from "node:child_process";
 const MAX_CHAIN_DEPTH = 5;
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_URL_CHARS = 15_000;
+const MAX_ITEMS_CHARS = 25_000;
+const MODEL_PRICING = ${JSON.stringify(MODEL_PRICING_TABLE)};
+const SORTED_PRICING_KEYS = Object.keys(MODEL_PRICING).sort((a, b) => b.length - a.length);
+
+function estimateEntryCostUsd(entry) {
+  if (!entry || entry.provider === "custom" || !entry.modelId) return 0;
+  const normalized = String(entry.modelId).trim().toLowerCase().replace(/^models\\//, "");
+  let rate = MODEL_PRICING[normalized] || null;
+  if (!rate) {
+    for (const key of SORTED_PRICING_KEYS) {
+      if (normalized.startsWith(key)) {
+        rate = MODEL_PRICING[key];
+        break;
+      }
+    }
+  }
+  if (!rate) return 0;
+  const inTok = Math.max(0, Number(entry.inputTokens) || 0);
+  const outTok = Math.max(0, Number(entry.outputTokens) || 0);
+  const base = (inTok / 1_000_000) * rate.inputPer1M + (outTok / 1_000_000) * rate.outputPer1M;
+  return entry.executionMode === "batch" ? base * 0.5 : base;
+}
+
+function computeMonthSpentUsd(cwd, monthKey) {
+  const logPath = path.join(cwd, ".linda", "logs", \`\${monthKey}.jsonl\`);
+  if (!fs.existsSync(logPath)) return 0;
+  const raw = fs.readFileSync(logPath, "utf8");
+  const byRunId = new Map();
+  let anonIdx = 0;
+  for (const line of raw.split(/\\r?\\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        const key = typeof parsed.runId === "string" && parsed.runId ? parsed.runId : \`__anon_\${anonIdx++}\`;
+        byRunId.set(key, parsed);
+      }
+    } catch {
+      // Ignore malformed lines
+    }
+  }
+  let total = 0;
+  for (const entry of byRunId.values()) {
+    total += estimateEntryCostUsd(entry);
+  }
+  return total;
+}
 
 function parseArgs(argv) {
   const args = {
@@ -296,7 +369,34 @@ function formatGitAuthHint(provider, status) {
   return \` (HTTP \${status})\`;
 }
 
-async function fetchGitCommitsSource(src) {
+function findLastSuccessfulRunAt(cwd, taskId) {
+  if (!cwd || !taskId) return null;
+  const outDir = path.join(cwd, "outputs", taskId);
+  if (!fs.existsSync(outDir)) return null;
+  const files = fs
+    .readdirSync(outDir)
+    .filter((f) => f.endsWith(".md"))
+    .sort()
+    .reverse();
+  for (const file of files) {
+    try {
+      const raw = fs.readFileSync(path.join(outDir, file), "utf8");
+      const { data } = parseFrontmatter(raw);
+      if (data.status !== "success") continue;
+      const rawDate = data.startedAt || data.finishedAt;
+      if (!rawDate) continue;
+      const parsed = new Date(rawDate);
+      if (!Number.isNaN(parsed.getTime())) {
+        return parsed;
+      }
+    } catch {
+      // Ignore unreadable output files
+    }
+  }
+  return null;
+}
+
+async function fetchGitCommitsSource(src, ctx = {}) {
   const provider = src.provider === "gitlab" ? "gitlab" : "github";
   const repo = String(src.repo || "").trim().replace(/^\\/+|\\/+$/g, "");
   const branch = src.branch ? String(src.branch).trim() : "";
@@ -310,7 +410,20 @@ async function fetchGitCommitsSource(src) {
     return \`<external_context type="git_commits" label="\${label}" status="error">대상 저장소(repo)가 비어 있습니다.</external_context>\`;
   }
 
-  const sinceIso = new Date(Date.now() - sinceHours * 3600 * 1000).toISOString();
+  let resolvedSinceMode = "hours";
+  let sinceMs = Date.now() - sinceHours * 3600 * 1000;
+  if (src.sinceMode === "last_run") {
+    const lastRun = findLastSuccessfulRunAt(ctx.cwd, ctx.taskId);
+    if (lastRun) {
+      resolvedSinceMode = "last_run";
+      sinceMs = Math.max(lastRun.getTime(), Date.now() - 720 * 3600 * 1000);
+    }
+  }
+  const sinceIso = new Date(sinceMs).toISOString();
+  const emptyMsg =
+    resolvedSinceMode === "last_run"
+      ? \`(마지막 성공 실행(\${sinceIso}) 이후 새 커밋이 없습니다)\`
+      : \`(최근 \${sinceHours}시간 내 새 커밋이 없습니다)\`;
 
   if (provider === "github") {
     const apiBase = (process.env.LINDA_GITHUB_API_BASE || "https://api.github.com").replace(/\\/+$/, "");
@@ -338,7 +451,7 @@ async function fetchGitCommitsSource(src) {
 
     const commits = await listRes.json();
     if (!Array.isArray(commits) || commits.length === 0) {
-      return \`<external_context type="git_commits" provider="github" repo="\${repo}" branch="\${branch || "default"}" sinceHours="\${sinceHours}">(최근 \${sinceHours}시간 내 새 커밋이 없습니다)</external_context>\`;
+      return \`<external_context type="git_commits" provider="github" repo="\${repo}" branch="\${branch || "default"}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" sinceHours="\${sinceHours}">\${emptyMsg}</external_context>\`;
     }
 
     const chunks = [];
@@ -401,7 +514,7 @@ async function fetchGitCommitsSource(src) {
     }
 
     const truncNote = truncated ? \`\\n\\n(참고: 일부 diff는 최대 \${maxDiffChars}자 제한으로 생략되었습니다)\` : "";
-    return \`<external_context type="git_commits" provider="github" repo="\${repo}" branch="\${branch || "default"}" sinceHours="\${sinceHours}" commitCount="\${commits.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
+    return \`<external_context type="git_commits" provider="github" repo="\${repo}" branch="\${branch || "default"}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" sinceHours="\${sinceHours}" commitCount="\${commits.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
   }
 
   // GitLab provider
@@ -430,7 +543,7 @@ async function fetchGitCommitsSource(src) {
 
   const commits = await listRes.json();
   if (!Array.isArray(commits) || commits.length === 0) {
-    return \`<external_context type="git_commits" provider="gitlab" repo="\${repo}" branch="\${branch || "default"}" sinceHours="\${sinceHours}">(최근 \${sinceHours}시간 내 새 커밋이 없습니다)</external_context>\`;
+    return \`<external_context type="git_commits" provider="gitlab" repo="\${repo}" branch="\${branch || "default"}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" sinceHours="\${sinceHours}">\${emptyMsg}</external_context>\`;
   }
 
   const chunks = [];
@@ -494,20 +607,253 @@ async function fetchGitCommitsSource(src) {
   }
 
   const truncNote = truncated ? \`\\n\\n(참고: 일부 diff는 최대 \${maxDiffChars}자 제한으로 생략되었습니다)\` : "";
-  return \`<external_context type="git_commits" provider="gitlab" repo="\${repo}" branch="\${branch || "default"}" sinceHours="\${sinceHours}" commitCount="\${commits.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
+  return \`<external_context type="git_commits" provider="gitlab" repo="\${repo}" branch="\${branch || "default"}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" sinceHours="\${sinceHours}" commitCount="\${commits.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
 }
 
-async function fetchContextSources(sources) {
+async function fetchGitItemsSource(src, ctx = {}) {
+  const provider = src.provider === "gitlab" ? "gitlab" : "github";
+  const repo = String(src.repo || "").trim().replace(/^\\/+|\\/+$/g, "");
+  const itemKind = src.itemKind === "issues" || src.itemKind === "prs" ? src.itemKind : "both";
+  const state = src.state === "closed" || src.state === "all" ? src.state : "open";
+  const labels = String(src.labels || "").trim();
+  const sinceHours = Number.isFinite(src.sinceHours) ? Math.max(1, Math.min(720, src.sinceHours)) : 72;
+  const maxItems = Number.isFinite(src.maxItems) ? Math.max(1, Math.min(30, src.maxItems)) : 15;
+  const includeComments = Boolean(src.includeComments);
+  const label = src.label || repo;
+
+  if (!repo) {
+    return \`<external_context type="git_items" label="\${label}" status="error">대상 저장소(repo)가 비어 있습니다.</external_context>\`;
+  }
+
+  let resolvedSinceMode = "hours";
+  let sinceMs = Date.now() - sinceHours * 3600 * 1000;
+  if (src.sinceMode === "last_run") {
+    const lastRun = findLastSuccessfulRunAt(ctx.cwd, ctx.taskId);
+    if (lastRun) {
+      resolvedSinceMode = "last_run";
+      sinceMs = Math.max(lastRun.getTime(), Date.now() - 720 * 3600 * 1000);
+    }
+  }
+  const sinceIso = new Date(sinceMs).toISOString();
+  const emptyMsg =
+    resolvedSinceMode === "last_run"
+      ? \`(마지막 성공 실행(\${sinceIso}) 이후 업데이트된 항목이 없습니다)\`
+      : \`(최근 \${sinceHours}시간 내 업데이트된 항목이 없습니다)\`;
+
+  if (provider === "github") {
+    const apiBase = (process.env.LINDA_GITHUB_API_BASE || "https://api.github.com").replace(/\\/+$/, "");
+    const token = process.env.LINDA_GIT_TOKEN || process.env.GITHUB_TOKEN || "";
+    const headers = {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "Linda-Runner/0.6",
+    };
+    if (token) headers.Authorization = \`Bearer \${token}\`;
+
+    const query = new URLSearchParams({
+      state,
+      sort: "updated",
+      direction: "desc",
+      since: sinceIso,
+      per_page: String(Math.min(100, maxItems * 2)),
+    });
+    if (labels) query.set("labels", labels);
+
+    const listRes = await fetch(\`\${apiBase}/repos/\${repo}/issues?\${query.toString()}\`, {
+      headers,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!listRes.ok) {
+      return \`<external_context type="git_items" provider="github" repo="\${repo}" label="\${label}" status="error">이슈/PR 목록 조회 실패\${formatGitAuthHint("github", listRes.status)}</external_context>\`;
+    }
+
+    const rawItems = await listRes.json();
+    const filtered = (Array.isArray(rawItems) ? rawItems : []).filter((item) => {
+      const isPr = Boolean(item?.pull_request);
+      if (itemKind === "issues") return !isPr;
+      if (itemKind === "prs") return isPr;
+      return true;
+    }).slice(0, maxItems);
+
+    if (filtered.length === 0) {
+      return \`<external_context type="git_items" provider="github" repo="\${repo}" itemKind="\${itemKind}" state="\${state}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" count="0">\${emptyMsg}</external_context>\`;
+    }
+
+    const chunks = [];
+    let usedChars = 0;
+    let truncated = false;
+
+    for (const item of filtered) {
+      const isPr = Boolean(item?.pull_request);
+      const kindTag = isPr ? "PR" : "Issue";
+      const author = item.user?.login || "unknown";
+      const labelNames = Array.isArray(item.labels)
+        ? item.labels.map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean).join(", ")
+        : "";
+      const rawBody = String(item.body || "").replace(/\\r\\n/g, "\\n").trim();
+      const excerpt = rawBody.length > 600 ? rawBody.slice(0, 600) + "…" : rawBody;
+      const lines = [
+        \`### [\${kindTag}] #\${item.number} — \${item.title || "(제목 없음)"}\`,
+        \`- State: \${item.state || state} | Author: \${author} | Updated: \${item.updated_at || ""}\`,
+      ];
+      if (labelNames) lines.push(\`- Labels: \${labelNames}\`);
+      if (item.html_url) lines.push(\`- URL: \${item.html_url}\`);
+      if (excerpt) lines.push(\`- Body: \${excerpt}\`);
+
+      let block = lines.join("\\n");
+      if (includeComments && usedChars + block.length < MAX_ITEMS_CHARS && item.number) {
+        try {
+          const cRes = await fetch(
+            \`\${apiBase}/repos/\${repo}/issues/\${encodeURIComponent(String(item.number))}/comments?per_page=3&sort=updated&direction=desc\`,
+            { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+          );
+          if (cRes.ok) {
+            const comments = await cRes.json();
+            if (Array.isArray(comments) && comments.length > 0) {
+              const cLines = comments.slice(0, 3).map((c) => {
+                const cUser = c.user?.login || "unknown";
+                const cBody = String(c.body || "").replace(/\\s+/g, " ").trim().slice(0, 300);
+                return \`  - \${cUser}: \${cBody}\`;
+              });
+              block += "\\n- Recent Comments:\\n" + cLines.join("\\n");
+            }
+          }
+        } catch {
+          // Ignore individual comment fetch errors
+        }
+      }
+
+      if (usedChars + block.length > MAX_ITEMS_CHARS) {
+        truncated = true;
+        break;
+      }
+      usedChars += block.length;
+      chunks.push(block);
+    }
+
+    const truncNote = truncated ? \`\\n\\n(참고: 일부 항목은 최대 \${MAX_ITEMS_CHARS}자 제한으로 생략되었습니다)\` : "";
+    return \`<external_context type="git_items" provider="github" repo="\${repo}" itemKind="\${itemKind}" state="\${state}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" count="\${chunks.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
+  }
+
+  // GitLab provider
+  const glBase = (src.baseUrl || process.env.CI_SERVER_URL || "https://gitlab.com").replace(/\\/+$/, "");
+  const headers = { "User-Agent": "Linda-Runner/0.6" };
+  if (process.env.LINDA_GIT_TOKEN) {
+    headers["PRIVATE-TOKEN"] = process.env.LINDA_GIT_TOKEN;
+  } else if (process.env.CI_JOB_TOKEN) {
+    headers["JOB-TOKEN"] = process.env.CI_JOB_TOKEN;
+  }
+  const encodedRepo = encodeURIComponent(repo);
+  const glState = state === "open" ? "opened" : state;
+  const combined = [];
+
+  const endpoints = [];
+  if (itemKind !== "prs") endpoints.push({ kind: "issue", seg: "issues", prefix: "#" });
+  if (itemKind !== "issues") endpoints.push({ kind: "mr", seg: "merge_requests", prefix: "!" });
+
+  for (const ep of endpoints) {
+    const q = new URLSearchParams({
+      state: glState,
+      updated_after: sinceIso,
+      order_by: "updated_at",
+      sort: "desc",
+      per_page: String(maxItems),
+    });
+    if (labels) q.set("labels", labels);
+    const res = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/\${ep.seg}?\${q.toString()}\`, {
+      headers,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      return \`<external_context type="git_items" provider="gitlab" repo="\${repo}" label="\${label}" status="error">GitLab \${ep.seg} 조회 실패\${formatGitAuthHint("gitlab", res.status)}</external_context>\`;
+    }
+    const items = await res.json();
+    for (const item of Array.isArray(items) ? items : []) {
+      combined.push({ ...item, __kind: ep.kind, __seg: ep.seg, __prefix: ep.prefix });
+    }
+  }
+
+  combined.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+  const selected = combined.slice(0, maxItems);
+  if (selected.length === 0) {
+    return \`<external_context type="git_items" provider="gitlab" repo="\${repo}" itemKind="\${itemKind}" state="\${state}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" count="0">\${emptyMsg}</external_context>\`;
+  }
+
+  const chunks = [];
+  let usedChars = 0;
+  let truncated = false;
+  for (const item of selected) {
+    const kindTag = item.__kind === "mr" ? "MR" : "Issue";
+    const author = item.author?.username || item.author?.name || "unknown";
+    const labelNames = Array.isArray(item.labels) ? item.labels.filter(Boolean).join(", ") : "";
+    const rawBody = String(item.description || "").replace(/\\r\\n/g, "\\n").trim();
+    const excerpt = rawBody.length > 600 ? rawBody.slice(0, 600) + "…" : rawBody;
+    const lines = [
+      \`### [\${kindTag}] \${item.__prefix}\${item.iid} — \${item.title || "(제목 없음)"}\`,
+      \`- State: \${item.state || glState} | Author: \${author} | Updated: \${item.updated_at || ""}\`,
+    ];
+    if (labelNames) lines.push(\`- Labels: \${labelNames}\`);
+    if (item.web_url) lines.push(\`- URL: \${item.web_url}\`);
+    if (excerpt) lines.push(\`- Body: \${excerpt}\`);
+    let block = lines.join("\\n");
+
+    if (includeComments && usedChars + block.length < MAX_ITEMS_CHARS && item.iid) {
+      try {
+        const nRes = await fetch(
+          \`\${glBase}/api/v4/projects/\${encodedRepo}/\${item.__seg}/\${encodeURIComponent(String(item.iid))}/notes?per_page=5&sort=desc\`,
+          { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+        );
+        if (nRes.ok) {
+          const notes = await nRes.json();
+          const userNotes = (Array.isArray(notes) ? notes : []).filter((n) => !n?.system).slice(0, 3);
+          if (userNotes.length > 0) {
+            const nLines = userNotes.map((n) => {
+              const nUser = n.author?.username || n.author?.name || "unknown";
+              const nBody = String(n.body || "").replace(/\\s+/g, " ").trim().slice(0, 300);
+              return \`  - \${nUser}: \${nBody}\`;
+            });
+            block += "\\n- Recent Comments:\\n" + nLines.join("\\n");
+          }
+        }
+      } catch {
+        // Ignore individual note fetch errors
+      }
+    }
+
+    if (usedChars + block.length > MAX_ITEMS_CHARS) {
+      truncated = true;
+      break;
+    }
+    usedChars += block.length;
+    chunks.push(block);
+  }
+
+  const truncNote = truncated ? \`\\n\\n(참고: 일부 항목은 최대 \${MAX_ITEMS_CHARS}자 제한으로 생략되었습니다)\` : "";
+  return \`<external_context type="git_items" provider="gitlab" repo="\${repo}" itemKind="\${itemKind}" state="\${state}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" count="\${chunks.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
+}
+
+async function fetchContextSources(sources, ctx = {}) {
   if (!Array.isArray(sources) || sources.length === 0) return "";
   const sections = [];
 
   for (const src of sources) {
     if (src.type === "git_commits") {
       try {
-        sections.push(await fetchGitCommitsSource(src));
+        sections.push(await fetchGitCommitsSource(src, ctx));
       } catch (err) {
         sections.push(
           \`<external_context type="git_commits" repo="\${src.repo || ""}" status="error">커밋 수집 실패: \${err?.message || err}</external_context>\`
+        );
+      }
+      continue;
+    }
+
+    if (src.type === "git_items") {
+      try {
+        sections.push(await fetchGitItemsSource(src, ctx));
+      } catch (err) {
+        sections.push(
+          \`<external_context type="git_items" repo="\${src.repo || ""}" status="error">이슈/PR 수집 실패: \${err?.message || err}</external_context>\`
         );
       }
       continue;
@@ -842,6 +1188,36 @@ async function callCustomEndpoint({ task, config, userPrompt, secretValues }) {
   };
 }
 
+function buildOutputWebUrl(outputPath) {
+  if (!outputPath) return null;
+  const encodedPath = String(outputPath)
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  if (process.env.GITHUB_REPOSITORY) {
+    const server = (process.env.GITHUB_SERVER_URL || "https://github.com").replace(/\\/+$/, "");
+    const branch = encodeURIComponent(process.env.GITHUB_REF_NAME || "main");
+    return \`\${server}/\${process.env.GITHUB_REPOSITORY}/blob/\${branch}/\${encodedPath}\`;
+  }
+  if (process.env.CI_PROJECT_URL) {
+    const projectUrl = process.env.CI_PROJECT_URL.replace(/\\/+$/, "");
+    const branch = encodeURIComponent(
+      process.env.CI_DEFAULT_BRANCH || process.env.CI_COMMIT_REF_NAME || "main"
+    );
+    return \`\${projectUrl}/-/blob/\${branch}/\${encodedPath}\`;
+  }
+  return null;
+}
+
+function buildWebhookPreview(outputText, maxChars = 700) {
+  const normalized = String(outputText || "")
+    .replace(/\\r\\n/g, "\\n")
+    .replace(/\\n{3,}/g, "\\n\\n")
+    .trim();
+  if (normalized.length <= maxChars) return normalized;
+  return normalized.slice(0, maxChars).trimEnd() + "…";
+}
+
 async function sendWebhook({ task, config, logEntry, outputText }) {
   if (!task.notifications?.enabled) return;
   if (logEntry.status === "success" && !task.notifications.onSuccess) return;
@@ -856,13 +1232,62 @@ async function sendWebhook({ task, config, logEntry, outputText }) {
 
   const format = config.notifications?.defaultWebhookFormat || "slack";
   const emoji = logEntry.status === "success" ? "✅" : "❌";
-  const summary = outputText.replace(/\\s+/g, " ").slice(0, 260);
-  const text = \`\${emoji} [Linda] \${task.title} (\${logEntry.status})\\n모델: \${logEntry.modelId} · 소요: \${(logEntry.durationMs / 1000).toFixed(1)}s · 토큰: \${logEntry.inputTokens + logEntry.outputTokens}\\n\${logEntry.status === "success" ? summary : "오류: " + (logEntry.error || "")}\`;
+  const outputUrl = buildOutputWebUrl(logEntry.outputPath);
+  const preview = buildWebhookPreview(outputText, 700);
+  const headerLine = \`\${emoji} [Linda] \${task.title} (\${logEntry.status})\`;
+  const metaLine = \`모델: \${logEntry.modelId} · 소요: \${(logEntry.durationMs / 1000).toFixed(1)}s · 토큰: \${logEntry.inputTokens + logEntry.outputTokens}\`;
+  const bodySection =
+    logEntry.status === "success" ? preview : "오류: " + (logEntry.error || "");
 
   let payload;
-  if (format === "discord") payload = { content: text.slice(0, 1900) };
-  else if (format === "generic") payload = { event: "linda.task.completed", log: logEntry, preview: summary };
-  else payload = { text };
+  if (format === "discord") {
+    const linkFooter = outputUrl ? \`\\n\\n[전체 결과 보기](\${outputUrl})\` : "";
+    const prefix = \`\${headerLine}\\n\${metaLine}\\n\\n\`;
+    const budget = Math.max(80, 1900 - prefix.length - linkFooter.length);
+    const trimmedBody =
+      bodySection.length > budget
+        ? bodySection.slice(0, budget - 1).trimEnd() + "…"
+        : bodySection;
+    payload = { content: \`\${prefix}\${trimmedBody}\${linkFooter}\` };
+  } else if (format === "generic") {
+    payload = {
+      event: "linda.task.completed",
+      log: logEntry,
+      preview,
+      outputUrl,
+    };
+  } else {
+    const linkLine = outputUrl ? \`\\n<\${outputUrl}|전체 결과 보기 ↗>\` : "";
+    const text = \`\${headerLine}\\n\${metaLine}\\n\\n\${bodySection}\${linkLine}\`;
+    const blocks = [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: \`*\${headerLine}*\\n\${metaLine}\`,
+        },
+      },
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: bodySection || "(내용 없음)",
+        },
+      },
+    ];
+    if (outputUrl) {
+      blocks.push({
+        type: "context",
+        elements: [
+          {
+            type: "mrkdwn",
+            text: \`<\${outputUrl}|전체 결과 보기 ↗>\`,
+          },
+        ],
+      });
+    }
+    payload = { text, blocks };
+  }
 
   try {
     await fetch(webhookUrl, {
@@ -883,13 +1308,8 @@ async function deactivateOneTimeTask({ cwd, task }) {
   task.updatedAt = new Date().toISOString();
   fs.writeFileSync(taskPath, JSON.stringify(task, null, 2) + "\\n", "utf8");
 
-  // GitHub Actions cleanup
-  const wfPath = path.join(cwd, ".github", "workflows", \`linda-\${task.id}.yml\`);
-  if (fs.existsSync(wfPath)) {
-    fs.unlinkSync(wfPath);
-  }
-
-  // GitLab Pipeline Schedule cleanup
+  // GitLab Pipeline Schedule cleanup (GitHub workflow file is kept so default
+  // GITHUB_TOKEN never needs workflows permission; runner.mjs guards re-runs)
   const scheduleId = task.providerMeta?.gitlabScheduleId;
   const apiBase = process.env.CI_API_V4_URL;
   const projectId = process.env.CI_PROJECT_ID;
@@ -914,30 +1334,245 @@ async function deactivateOneTimeTask({ cwd, task }) {
   }
 }
 
-function commitAndPush(cwd, message) {
-  const git = (args) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString("utf8");
-  git(["config", "user.name", "Linda Runner"]);
-  git(["config", "user.email", "linda-runner@users.noreply.github.com"]);
-  git(["add", "-A", ".linda", "outputs"]);
-  if (fs.existsSync(path.join(cwd, ".github", "workflows"))) {
-    git(["add", "-A", ".github/workflows"]);
+function isRebaseInProgress(cwd) {
+  return (
+    fs.existsSync(path.join(cwd, ".git", "rebase-merge")) ||
+    fs.existsSync(path.join(cwd, ".git", "rebase-apply"))
+  );
+}
+
+function formatGitError(err, secretValues) {
+  const stderr = err?.stderr ? Buffer.from(err.stderr).toString("utf8").trim() : "";
+  const stdout = err?.stdout ? Buffer.from(err.stdout).toString("utf8").trim() : "";
+  const raw = stderr || stdout || err?.message || String(err);
+  return maskSecrets(raw, secretValues || []);
+}
+
+function execGit(cwd, args, secretValues = [], extraEnv = null) {
+  try {
+    return execFileSync("git", args, {
+      cwd,
+      stdio: "pipe",
+      env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+    }).toString("utf8");
+  } catch (err) {
+    const wrapped = new Error(formatGitError(err, secretValues));
+    wrapped.cause = err;
+    throw wrapped;
   }
-  const status = git(["status", "--porcelain"]).trim();
+}
+
+function mergeJsonlContents(upstreamText, localText) {
+  const byRunId = new Map();
+  const fallbackLines = new Set();
+
+  for (const source of [upstreamText || "", localText || ""]) {
+    for (const rawLine of String(source).split(/\\r?\\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.runId === "string" && parsed.runId.length > 0) {
+          const prev = byRunId.get(parsed.runId);
+          if (!prev || parsed.finishedAt || !prev.finishedAt) {
+            byRunId.set(parsed.runId, parsed);
+          }
+          continue;
+        }
+      } catch {
+        // Keep unparseable lines verbatim so no data is lost
+      }
+      fallbackLines.add(line);
+    }
+  }
+
+  const entries = Array.from(byRunId.values()).sort((a, b) =>
+    String(a.startedAt || "").localeCompare(String(b.startedAt || ""))
+  );
+  const out = entries.map((e) => JSON.stringify(e)).concat(Array.from(fallbackLines));
+  return out.length > 0 ? out.join("\\n") + "\\n" : "";
+}
+
+function abortRebaseSafely(cwd, secretValues) {
+  try {
+    if (isRebaseInProgress(cwd)) {
+      execGit(cwd, ["rebase", "--abort"], secretValues);
+    }
+  } catch (abortErr) {
+    console.warn("[Linda] rebase --abort 경고:", abortErr?.message || abortErr);
+  }
+}
+
+function resolveRebaseConflicts(cwd, secretValues = []) {
+  for (let step = 0; step < 20 && isRebaseInProgress(cwd); step++) {
+    const unmergedRaw = execGit(cwd, ["diff", "--name-only", "--diff-filter=U"], secretValues).trim();
+    const unmergedFiles = unmergedRaw ? unmergedRaw.split(/\\r?\\n/).map((f) => f.trim()).filter(Boolean) : [];
+    const nonLogFiles = unmergedFiles.filter((f) => !/^\\.linda\\/logs\\/.*\\.jsonl$/.test(f));
+
+    if (nonLogFiles.length > 0) {
+      abortRebaseSafely(cwd, secretValues);
+      throw new Error(\`자동 병합할 수 없는 Git 충돌 발생: \${nonLogFiles.join(", ")}\`);
+    }
+
+    for (const relFile of unmergedFiles) {
+      let stage2 = "";
+      let stage3 = "";
+      try {
+        stage2 = execGit(cwd, ["show", \`:2:\${relFile}\`], secretValues);
+      } catch {
+        stage2 = "";
+      }
+      try {
+        stage3 = execGit(cwd, ["show", \`:3:\${relFile}\`], secretValues);
+      } catch {
+        stage3 = "";
+      }
+      const merged = mergeJsonlContents(stage2, stage3);
+      const absPath = path.join(cwd, relFile);
+      ensureDir(path.dirname(absPath));
+      fs.writeFileSync(absPath, merged, "utf8");
+      execGit(cwd, ["add", relFile], secretValues);
+    }
+
+    const staged = execGit(cwd, ["diff", "--cached", "--name-only"], secretValues).trim();
+    try {
+      if (!staged) {
+        execGit(cwd, ["rebase", "--skip"], secretValues);
+      } else {
+        execGit(cwd, ["-c", "core.editor=true", "rebase", "--continue"], secretValues, { GIT_EDITOR: "true" });
+      }
+    } catch (contErr) {
+      if (isRebaseInProgress(cwd)) {
+        const remainingUnmerged = execGit(cwd, ["diff", "--name-only", "--diff-filter=U"], secretValues).trim();
+        if (remainingUnmerged) {
+          continue;
+        }
+      }
+      abortRebaseSafely(cwd, secretValues);
+      throw new Error(\`Rebase 계속 진행 실패: \${maskSecrets(contErr?.message || String(contErr), secretValues)}\`);
+    }
+  }
+
+  if (isRebaseInProgress(cwd)) {
+    abortRebaseSafely(cwd, secretValues);
+    throw new Error("Rebase 충돌 해결 단계 한도(20회)를 초과했습니다.");
+  }
+}
+
+async function setBatchCollectorEnabled(enabled) {
+  const action = enabled ? "enable" : "disable";
+
+  // GitHub Actions workflow enable/disable
+  const ghRepo = process.env.GITHUB_REPOSITORY;
+  const ghToken = process.env.GITHUB_TOKEN || process.env.LINDA_GIT_TOKEN;
+  if (ghRepo && ghToken) {
+    const apiBase = (
+      process.env.LINDA_GITHUB_API_BASE ||
+      process.env.GITHUB_API_URL ||
+      "https://api.github.com"
+    ).replace(/\\/+$/, "");
+    try {
+      const res = await fetch(
+        \`\${apiBase}/repos/\${ghRepo}/actions/workflows/linda-batch-collector.yml/\${action}\`,
+        {
+          method: "PUT",
+          headers: {
+            Accept: "application/vnd.github+json",
+            Authorization: \`Bearer \${ghToken}\`,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "Linda-Runner/0.4",
+          },
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      if (!res.ok) {
+        console.warn(\`[Linda] GitHub 배치 컬렉터 \${action} 경고: HTTP \${res.status}\`);
+      }
+    } catch (err) {
+      console.warn(\`[Linda] GitHub 배치 컬렉터 \${action} 실패:\`, err?.message || err);
+    }
+    return;
+  }
+
+  // GitLab Pipeline Schedule active toggle
+  const glApiBase = process.env.CI_API_V4_URL;
+  const glProjectId = process.env.CI_PROJECT_ID;
+  const glToken = process.env.LINDA_GIT_TOKEN;
+  if (glApiBase && glProjectId && glToken) {
+    const cleanBase = glApiBase.replace(/\\/+$/, "");
+    const headers = {
+      "Content-Type": "application/json",
+      "PRIVATE-TOKEN": glToken,
+    };
+    try {
+      const listRes = await fetch(
+        \`\${cleanBase}/projects/\${encodeURIComponent(glProjectId)}/pipeline_schedules?per_page=100\`,
+        { headers, signal: AbortSignal.timeout(8000) }
+      );
+      if (!listRes.ok) {
+        console.warn(\`[Linda] GitLab 배치 컬렉터 조회 경고: HTTP \${listRes.status}\`);
+        return;
+      }
+      const schedules = await listRes.json().catch(() => []);
+      const collector = Array.isArray(schedules)
+        ? schedules.find((s) => s?.description === "[Linda] Batch Collector")
+        : null;
+      if (!collector?.id) return;
+      const putRes = await fetch(
+        \`\${cleanBase}/projects/\${encodeURIComponent(glProjectId)}/pipeline_schedules/\${collector.id}\`,
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ active: Boolean(enabled) }),
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      if (!putRes.ok) {
+        console.warn(\`[Linda] GitLab 배치 컬렉터 \${action} 경고: HTTP \${putRes.status}\`);
+      }
+    } catch (err) {
+      console.warn(\`[Linda] GitLab 배치 컬렉터 \${action} 실패:\`, err?.message || err);
+    }
+  }
+}
+
+function commitAndPush(cwd, message, secretValues = []) {
+  execGit(cwd, ["config", "user.name", "Linda Runner"], secretValues);
+  execGit(cwd, ["config", "user.email", "linda-runner@users.noreply.github.com"], secretValues);
+  execGit(cwd, ["add", "-A", ".linda", "outputs"], secretValues);
+  const status = execGit(cwd, ["status", "--porcelain"], secretValues).trim();
   if (!status) return;
-  git(["commit", "-m", message]);
+  execGit(cwd, ["commit", "-m", message], secretValues);
+
+  const permanentAuthRe = /permission denied|403|401|authentication failed|refusing to allow|workflows permission|repository not found/i;
 
   for (let attempt = 1; attempt <= 5; attempt++) {
     try {
-      git(["push"]);
+      execGit(cwd, ["push"], secretValues);
       return;
-    } catch {
-      if (attempt === 5) throw new Error("git push 재시도 5회 초과");
+    } catch (pushErr) {
+      const sanitizedErr = maskSecrets(pushErr?.message || String(pushErr), secretValues);
+      if (permanentAuthRe.test(sanitizedErr)) {
+        throw new Error(\`git push 권한/인증 오류: \${sanitizedErr}\`);
+      }
+      if (attempt === 5) {
+        throw new Error(\`git push 재시도 5회 초과: \${sanitizedErr}\`);
+      }
+      console.warn(\`[Linda] git push 실패 (\${attempt}/5) — 재시도 예정: \${sanitizedErr}\`);
       const jitterMs = 1000 + Math.floor(Math.random() * 3000);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, jitterMs);
+      if (isRebaseInProgress(cwd)) {
+        abortRebaseSafely(cwd, secretValues);
+      }
       try {
-        git(["pull", "--rebase", "--autostash"]);
+        execGit(cwd, ["pull", "--rebase", "--autostash"], secretValues);
       } catch (pullErr) {
-        console.warn(\`[Linda] rebase 경고 (\${attempt}/5):\`, pullErr?.message || pullErr);
+        if (isRebaseInProgress(cwd)) {
+          resolveRebaseConflicts(cwd, secretValues);
+        } else {
+          const sanitizedPull = maskSecrets(pullErr?.message || String(pullErr), secretValues);
+          console.warn(\`[Linda] rebase 경고 (\${attempt}/5): \${sanitizedPull}\`);
+        }
       }
     }
   }
@@ -1375,6 +2010,7 @@ async function finalizeTaskResult({
   visited,
   depth,
   skipGitCommit = false,
+  secretValues = [],
 }) {
   const outDir = path.join(cwd, "outputs", task.id);
   ensureDir(outDir);
@@ -1441,7 +2077,7 @@ async function finalizeTaskResult({
   }
 
   if (!noGit && !skipGitCommit) {
-    commitAndPush(cwd, \`chore(linda): \${task.id} (\${status}) [\${ts.fileStamp}]\`);
+    commitAndPush(cwd, \`chore(linda): \${task.id} (\${status}) [\${ts.fileStamp}]\`, secretValues);
   }
 
   await sendWebhook({ task, config, logEntry, outputText: resultText });
@@ -1533,6 +2169,46 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
       ? "batch"
       : "realtime";
 
+  // Monthly budget guardrail (scheduled runs only so manual/follow-up runs stay available)
+  if (
+    triggerSource === "schedule" &&
+    config.budget?.pauseOnExceed === true &&
+    typeof config.budget?.monthlyLimitUsd === "number" &&
+    config.budget.monthlyLimitUsd > 0
+  ) {
+    const spentUsd = computeMonthSpentUsd(cwd, ts.monthKey);
+    if (spentUsd >= config.budget.monthlyLimitUsd) {
+      const budgetErr = \`월간 예상 비용 상한($\${config.budget.monthlyLimitUsd.toFixed(2)})을 초과하여 정기 실행이 자동 일시중지되었습니다 (현재 누적 추정: $\${spentUsd.toFixed(4)}). 설정에서 한도를 조정하거나 수동 실행하세요.\`;
+      const endDate = new Date();
+      const endTs = getZonedTimestampParts(endDate, tz);
+      await finalizeTaskResult({
+        cwd,
+        config,
+        task,
+        runId,
+        ts,
+        endTs,
+        durationMs: Math.max(0, endDate.getTime() - startDate.getTime()),
+        status: "failure",
+        triggerSource,
+        executionMode,
+        provider: task.model.provider,
+        modelId: task.model.modelId,
+        inputTokens: 0,
+        outputTokens: 0,
+        resultText: \`## 월간 예산 상한 도달\\n\\n\${budgetErr}\`,
+        errorMsg: budgetErr,
+        resolvedMentions: [],
+        webSearchUsed: false,
+        noGit,
+        visited,
+        depth,
+        secretValues,
+      });
+      return;
+    }
+  }
+
   let status = "success";
   let resultText = "";
   let inputTokens = 0;
@@ -1543,7 +2219,10 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
   try {
     const mentionResult = resolveMentions(cwd, task.prompt?.body || "", allTasks, task.mentionOptions);
     resolvedMentions = mentionResult.resolvedMentions;
-    const contextBlock = await fetchContextSources(task.contextSources || []);
+    const contextBlock = await fetchContextSources(task.contextSources || [], {
+      cwd,
+      taskId: task.id,
+    });
     const userPrompt = contextBlock
       ? \`\${mentionResult.promptBody}\\n\\n---\\n참고 외부 컨텍스트:\\n\${contextBlock}\`
       : mentionResult.promptBody;
@@ -1591,8 +2270,10 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
       }
 
       if (!noGit) {
-        commitAndPush(cwd, \`chore(linda): submit batch \${task.id} [\${ts.fileStamp}]\`);
+        commitAndPush(cwd, \`chore(linda): submit batch \${task.id} [\${ts.fileStamp}]\`, secretValues);
       }
+
+      await setBatchCollectorEnabled(true);
 
       console.log(\`[Linda] 배치 제출 완료: \${task.id} -> \${submitted.externalBatchId} (\${runId})\`);
       return;
@@ -1650,6 +2331,7 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
     noGit,
     visited,
     depth,
+    secretValues,
   });
 }
 
@@ -1657,11 +2339,13 @@ async function collectPendingBatches({ cwd, noGit }) {
   const pendingDir = path.join(cwd, ".linda", "pending-batches");
   if (!fs.existsSync(pendingDir)) {
     console.log("[Linda] 대기 중인 배치 작업이 없습니다.");
+    await setBatchCollectorEnabled(false);
     return;
   }
   const files = fs.readdirSync(pendingDir).filter((f) => f.endsWith(".json")).sort();
   if (files.length === 0) {
     console.log("[Linda] 대기 중인 배치 작업이 없습니다.");
+    await setBatchCollectorEnabled(false);
     return;
   }
 
@@ -1774,11 +2458,19 @@ async function collectPendingBatches({ cwd, noGit }) {
       visited: new Set([task.id]),
       depth: 0,
       skipGitCommit: true,
+      secretValues,
     });
   }
 
   if (changed && !noGit) {
-    commitAndPush(cwd, "chore(linda): collect completed batch results");
+    commitAndPush(cwd, "chore(linda): collect completed batch results", secretValues);
+  }
+
+  const remaining = fs.existsSync(pendingDir)
+    ? fs.readdirSync(pendingDir).filter((f) => f.endsWith(".json"))
+    : [];
+  if (remaining.length === 0) {
+    await setBatchCollectorEnabled(false);
   }
 }
 
@@ -1810,11 +2502,47 @@ main().catch((err) => {
 }
 
 /**
+ * Walks descendant `after_task` chains starting from `rootTaskId` (cycle-safe)
+ * and collects all `overrideWebhookSecretName` values needed during execution.
+ */
+function collectDescendantWebhookSecrets(
+  rootTaskId: string,
+  allTasks?: LindaTask[]
+): string[] {
+  if (!allTasks || allTasks.length === 0) return [];
+  const childrenByParent = new Map<string, LindaTask[]>();
+  for (const t of allTasks) {
+    if (t.trigger.type === "after_task" && t.trigger.parentTaskId) {
+      const list = childrenByParent.get(t.trigger.parentTaskId) || [];
+      list.push(t);
+      childrenByParent.set(t.trigger.parentTaskId, list);
+    }
+  }
+  const visited = new Set<string>([rootTaskId]);
+  const queue: string[] = [rootTaskId];
+  const secrets = new Set<string>();
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const children = childrenByParent.get(currentId) || [];
+    for (const child of children) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      if (child.notifications?.overrideWebhookSecretName) {
+        secrets.add(child.notifications.overrideWebhookSecretName);
+      }
+      queue.push(child.id);
+    }
+  }
+  return Array.from(secrets);
+}
+
+/**
  * Generates `.github/workflows/linda-{task-id}.yml` for GitHub Actions.
  */
 export function generateGitHubWorkflowYaml(
   task: LindaTask,
-  config: LindaConfig
+  config: LindaConfig,
+  allTasks?: LindaTask[]
 ): string {
   const shouldSchedule =
     task.enabled &&
@@ -1858,6 +2586,9 @@ export function generateGitHubWorkflowYaml(
   }
   if (task.notifications?.overrideWebhookSecretName) {
     secretEnvNames.add(task.notifications.overrideWebhookSecretName);
+  }
+  for (const secretName of collectDescendantWebhookSecrets(task.id, allTasks)) {
+    secretEnvNames.add(secretName);
   }
   if (config.notifications?.defaultWebhookSecretName) {
     secretEnvNames.add(config.notifications.defaultWebhookSecretName);
@@ -1917,7 +2648,10 @@ ${envLines}
  * Generates `.github/workflows/linda-batch-collector.yml` for polling Batch API results.
  * Skips Node setup and runner execution when `.linda/pending-batches/*.json` is empty.
  */
-export function generateGitHubBatchCollectorYaml(config: LindaConfig): string {
+export function generateGitHubBatchCollectorYaml(
+  config: LindaConfig,
+  allTasks?: LindaTask[]
+): string {
   const interval = config.batchCollector?.intervalMinutes || 30;
   const cronExpr = interval === 60 ? "0 * * * *" : `*/${interval} * * * *`;
   const secretEnvNames = new Set<string>([
@@ -1927,6 +2661,14 @@ export function generateGitHubBatchCollectorYaml(config: LindaConfig): string {
     "LINDA_WEBHOOK_URL",
     "LINDA_GIT_TOKEN",
   ]);
+  for (const ep of config.customEndpoints || []) {
+    secretEnvNames.add(ep.apiKeySecretName);
+  }
+  for (const t of allTasks || []) {
+    if (t.notifications?.overrideWebhookSecretName) {
+      secretEnvNames.add(t.notifications.overrideWebhookSecretName);
+    }
+  }
   if (config.notifications?.defaultWebhookSecretName) {
     secretEnvNames.add(config.notifications.defaultWebhookSecretName);
   }
@@ -1971,6 +2713,18 @@ jobs:
             echo "has_pending=false" >> "$GITHUB_OUTPUT"
             echo "No pending batches — skipping collection."
           fi
+
+      - name: Disable idle collector schedule
+        if: steps.check.outputs.has_pending == 'false'
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL -X PUT \\
+            -H "Accept: application/vnd.github+json" \\
+            -H "Authorization: Bearer \${GITHUB_TOKEN}" \\
+            -H "X-GitHub-Api-Version: 2022-11-28" \\
+            "\${GITHUB_API_URL:-https://api.github.com}/repos/\${GITHUB_REPOSITORY}/actions/workflows/linda-batch-collector.yml/disable" \\
+            || true
 
       - name: Setup Node.js 20
         if: steps.check.outputs.has_pending == 'true'

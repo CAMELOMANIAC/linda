@@ -10,6 +10,7 @@ import {
 } from "../onboarding";
 import {
   ContextSourceSchema,
+  LindaConfigSchema,
   LindaTaskSchema,
   PendingBatchSchema,
   TaskModelSchema,
@@ -236,6 +237,18 @@ describe("onboarding helpers", () => {
     expect(gitParsed.success).toBe(true);
     if (gitParsed.success && gitParsed.data.type === "git_commits") {
       expect(gitParsed.data.maxDiffChars).toBe(30000);
+      expect(gitParsed.data.sinceMode).toBe("hours");
+    }
+    const gitLastRunParsed = ContextSourceSchema.safeParse({
+      type: "git_commits",
+      provider: "gitlab",
+      repo: "group/my-app",
+      sinceMode: "last_run",
+    });
+    expect(gitLastRunParsed.success).toBe(true);
+    if (gitLastRunParsed.success && gitLastRunParsed.data.type === "git_commits") {
+      expect(gitLastRunParsed.data.sinceMode).toBe("last_run");
+      expect(gitLastRunParsed.data.sinceHours).toBe(24);
     }
     expect(
       ContextSourceSchema.safeParse({
@@ -272,5 +285,30 @@ describe("onboarding helpers", () => {
     });
     expect(pending.resolvedMentions).toEqual([]);
     expect(pending.webSearchUsed).toBe(false);
+  });
+
+  it("parses git_items context source and defaults LindaConfigSchema.budget", () => {
+    const itemsParsed = ContextSourceSchema.safeParse({
+      type: "git_items",
+      provider: "github",
+      repo: "owner/my-app",
+      itemKind: "prs",
+      state: "open",
+      labels: "security",
+      includeComments: true,
+    });
+    expect(itemsParsed.success).toBe(true);
+    if (itemsParsed.success && itemsParsed.data.type === "git_items") {
+      expect(itemsParsed.data.sinceMode).toBe("last_run");
+      expect(itemsParsed.data.sinceHours).toBe(72);
+      expect(itemsParsed.data.maxItems).toBe(15);
+    }
+
+    const cfg = LindaConfigSchema.parse({});
+    expect(cfg.budget).toEqual({
+      monthlyLimitUsd: null,
+      warnThresholdPct: 80,
+      pauseOnExceed: false,
+    });
   });
 });

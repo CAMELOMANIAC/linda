@@ -5,7 +5,12 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { generateRunnerScript } from "../runner-template";
+import {
+  generateGitHubBatchCollectorYaml,
+  generateGitHubWorkflowYaml,
+  generateRunnerScript,
+  mergeGitAttributes,
+} from "../runner-template";
 
 const execFileAsync = promisify(execFile);
 
@@ -13,12 +18,23 @@ describe("runner.mjs end-to-end", () => {
   let server: http.Server;
   let baseUrl = "";
   const llmCalls: Array<{ model: string; prompt: string }> = [];
-  const webhookCalls: Array<{ text?: string }> = [];
+  const webhookCalls: Array<{
+    text?: string;
+    content?: string;
+    blocks?: Array<{ type: string; [k: string]: unknown }>;
+    outputUrl?: string | null;
+    preview?: string;
+    event?: string;
+  }> = [];
+  const commitListQueries: string[] = [];
   let transientGeminiFailuresLeft = 0;
   let lastGeminiKeyHeader: string | undefined;
   let geminiMockMode: "normal" | "max_tokens_then_ok" | "safety_block" = "normal";
   const geminiMaxOutputTokensSeen: number[] = [];
   let geminiBatchState: "pending" | "succeeded" | "expired" = "pending";
+  let geminiBatch2State: "pending" | "succeeded" = "pending";
+  let geminiBatchUseSecond = false;
+  const collectorToggleCalls: string[] = [];
   let anthropicBatchState: "in_progress" | "ended" = "ended";
   let openaiBatchState: "in_progress" | "completed" = "completed";
   let lastBatchRunId = "";
@@ -112,6 +128,18 @@ describe("runner.mjs end-to-end", () => {
         return;
       }
 
+      // GitHub Actions workflow enable/disable mock
+      if (
+        req.method === "PUT" &&
+        (req.url === "/repos/owner/linda-workspace/actions/workflows/linda-batch-collector.yml/enable" ||
+          req.url === "/repos/owner/linda-workspace/actions/workflows/linda-batch-collector.yml/disable")
+      ) {
+        collectorToggleCalls.push(req.url.endsWith("/enable") ? "enable" : "disable");
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
       // Gemini Batch API mock
       if (req.url === "/v1beta/models/gemini-2.5-flash:batchGenerateContent" && req.method === "POST") {
         let body = "";
@@ -120,9 +148,45 @@ describe("runner.mjs end-to-end", () => {
           const parsed = JSON.parse(body || "{}");
           lastBatchRunId =
             parsed?.batch?.input_config?.requests?.requests?.[0]?.metadata?.key || "";
+          const name = geminiBatchUseSecond ? "batches/gem-batch-2" : "batches/gem-batch-1";
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ name: "batches/gem-batch-1" }));
+          res.end(JSON.stringify({ name }));
         });
+        return;
+      }
+
+      if (req.url === "/v1beta/batches/gem-batch-2" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (geminiBatch2State === "pending") {
+          res.end(JSON.stringify({ name: "batches/gem-batch-2", metadata: { state: "BATCH_STATE_RUNNING" } }));
+        } else {
+          res.end(
+            JSON.stringify({
+              name: "batches/gem-batch-2",
+              done: true,
+              metadata: { state: "BATCH_STATE_SUCCEEDED" },
+              response: {
+                inlinedResponses: {
+                  inlinedResponses: [
+                    {
+                      response: {
+                        candidates: [
+                          {
+                            finishReason: "STOP",
+                            content: {
+                              parts: [{ text: "Gemini batch 2 OK" }],
+                            },
+                          },
+                        ],
+                        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 40 },
+                      },
+                    },
+                  ],
+                },
+              },
+            })
+          );
+        }
         return;
       }
 
@@ -293,6 +357,7 @@ describe("runner.mjs end-to-end", () => {
       }
 
       if (req.url?.startsWith("/repos/owner/app/commits?")) {
+        commitListQueries.push(req.url);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify([
@@ -302,6 +367,49 @@ describe("runner.mjs end-to-end", () => {
                 message: "feat: add user query endpoint",
                 author: { name: "Alice", date: "2026-12-26T09:00:00Z" },
               },
+            },
+          ])
+        );
+        return;
+      }
+
+      if (req.url?.startsWith("/repos/owner/app/issues?")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            {
+              number: 101,
+              title: "Login redirect bug",
+              state: "open",
+              user: { login: "alice" },
+              labels: [{ name: "bug" }],
+              body: "Redirect fails after callback.",
+              updated_at: "2026-12-26T08:00:00Z",
+              html_url: "https://github.com/owner/app/issues/101",
+            },
+            {
+              number: 202,
+              title: "feat: add budget guardrail",
+              state: "open",
+              user: { login: "bob" },
+              labels: [{ name: "enhancement" }],
+              body: "Adds monthly USD cap for scheduled runs.",
+              updated_at: "2026-12-26T09:00:00Z",
+              html_url: "https://github.com/owner/app/pull/202",
+              pull_request: { url: "https://api.github.com/repos/owner/app/pulls/202" },
+            },
+          ])
+        );
+        return;
+      }
+
+      if (req.url?.startsWith("/repos/owner/app/issues/202/comments")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            {
+              user: { login: "carol" },
+              body: "LGTM, please double check batch discount math.",
             },
           ])
         );
@@ -453,7 +561,7 @@ describe("runner.mjs end-to-end", () => {
     expect(webhookCalls[0].text).toContain("부모 뉴스 수집");
   });
 
-  it("auto-completes one-time task and removes GitHub workflow file", async () => {
+  it("auto-completes one-time task while keeping GitHub workflow file and guarding reruns", async () => {
     const year = new Date().getUTCFullYear();
     const onceTask = {
       id: "once-release",
@@ -478,6 +586,7 @@ describe("runner.mjs end-to-end", () => {
     fs.writeFileSync(taskPath, JSON.stringify(onceTask, null, 2));
     fs.writeFileSync(wfPath, "name: once\n");
 
+    const beforeCalls = llmCalls.length;
     await execFileAsync(
       process.execPath,
       [path.join(tmpDir, ".linda", "runner.mjs"), "--task", "once-release", "--no-git", "--cwd", tmpDir],
@@ -489,7 +598,27 @@ describe("runner.mjs end-to-end", () => {
     const updated = JSON.parse(fs.readFileSync(taskPath, "utf8"));
     expect(updated.status).toBe("completed");
     expect(updated.enabled).toBe(false);
-    expect(fs.existsSync(wfPath)).toBe(false);
+    expect(fs.existsSync(wfPath)).toBe(true);
+    expect(llmCalls.length).toBe(beforeCalls + 1);
+
+    // Re-running on schedule trigger must skip via one-time guard
+    await execFileAsync(
+      process.execPath,
+      [
+        path.join(tmpDir, ".linda", "runner.mjs"),
+        "--task",
+        "once-release",
+        "--trigger",
+        "schedule",
+        "--no-git",
+        "--cwd",
+        tmpDir,
+      ],
+      {
+        env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" },
+      }
+    );
+    expect(llmCalls.length).toBe(beforeCalls + 1);
   });
 
   it("fetches GitHub git_commits diff and skips lockfile patches", async () => {
@@ -873,6 +1002,819 @@ describe("runner.mjs end-to-end", () => {
       expect(fs.readdirSync(path.join(batchDir, ".linda", "pending-batches")).filter((f) => f.endsWith(".json"))).toHaveLength(0);
     } finally {
       fs.rmSync(batchDir, { recursive: true, force: true });
+    }
+  });
+
+  it("pushes one-time task completion without touching .github/workflows/", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-git-once-"));
+    try {
+      const bareDir = path.join(rootDir, "remote.git");
+      const workDir = path.join(rootDir, "work");
+      await execFileAsync("git", ["init", "--bare", "-b", "main", bareDir]);
+      await execFileAsync("git", ["clone", bareDir, workDir]);
+      await execFileAsync("git", ["config", "user.name", "Tester"], { cwd: workDir });
+      await execFileAsync("git", ["config", "user.email", "tester@example.com"], { cwd: workDir });
+
+      fs.mkdirSync(path.join(workDir, ".linda", "tasks"), { recursive: true });
+      fs.mkdirSync(path.join(workDir, ".github", "workflows"), { recursive: true });
+      fs.writeFileSync(path.join(workDir, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+      fs.writeFileSync(
+        path.join(workDir, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.4.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            { id: "mock-llm", name: "Mock", baseUrl: `${baseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+          ],
+        })
+      );
+      const year = new Date().getUTCFullYear();
+      fs.writeFileSync(
+        path.join(workDir, ".linda", "tasks", "git-once.json"),
+        JSON.stringify({
+          id: "git-once",
+          title: "Git 단발 작업",
+          color: "#6366f1",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "once", timezone: "Asia/Seoul", oneTimeAt: `${year}-12-28T10:00:00+09:00` },
+          model: { provider: "custom", modelId: "mock-git-once", customEndpointId: "mock-llm", temperature: 0.2, maxTokens: 500, webSearch: false },
+          prompt: { system: "", body: "Once task body" },
+          contextSources: [],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        }, null, 2)
+      );
+      fs.writeFileSync(path.join(workDir, ".github", "workflows", "linda-git-once.yml"), "name: git-once\n");
+
+      await execFileAsync("git", ["add", "-A"], { cwd: workDir });
+      await execFileAsync("git", ["commit", "-m", "init"], { cwd: workDir });
+      await execFileAsync("git", ["push", "-u", "origin", "main"], { cwd: workDir });
+
+      await execFileAsync(
+        process.execPath,
+        [path.join(workDir, ".linda", "runner.mjs"), "--task", "git-once", "--cwd", workDir],
+        { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" } }
+      );
+
+      const { stdout: changedFiles } = await execFileAsync(
+        "git",
+        ["show", "--name-only", "--pretty=", "HEAD"],
+        { cwd: bareDir }
+      );
+      const files = changedFiles.trim().split(/\r?\n/).filter(Boolean);
+      expect(files.some((f) => f.startsWith(".github/workflows/"))).toBe(false);
+      expect(files.some((f) => f === ".linda/tasks/git-once.json")).toBe(true);
+      expect(files.some((f) => f.startsWith("outputs/git-once/"))).toBe(true);
+      expect(fs.existsSync(path.join(workDir, ".github", "workflows", "linda-git-once.yml"))).toBe(true);
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("auto-merges concurrent .linda/logs/YYYY-MM.jsonl rebase conflicts without .gitattributes", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-git-conflict-"));
+    try {
+      const bareDir = path.join(rootDir, "remote.git");
+      const cloneA = path.join(rootDir, "cloneA");
+      const cloneB = path.join(rootDir, "cloneB");
+      await execFileAsync("git", ["init", "--bare", "-b", "main", bareDir]);
+      await execFileAsync("git", ["clone", bareDir, cloneA]);
+      await execFileAsync("git", ["config", "user.name", "Tester"], { cwd: cloneA });
+      await execFileAsync("git", ["config", "user.email", "tester@example.com"], { cwd: cloneA });
+
+      fs.mkdirSync(path.join(cloneA, ".linda", "tasks"), { recursive: true });
+      fs.mkdirSync(path.join(cloneA, ".linda", "logs"), { recursive: true });
+      fs.writeFileSync(path.join(cloneA, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+      fs.writeFileSync(
+        path.join(cloneA, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.4.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            { id: "mock-llm", name: "Mock", baseUrl: `${baseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+          ],
+        })
+      );
+
+      for (const id of ["task-a", "task-b"]) {
+        fs.writeFileSync(
+          path.join(cloneA, ".linda", "tasks", `${id}.json`),
+          JSON.stringify({
+            id,
+            title: `Concurrent ${id}`,
+            color: "#6366f1",
+            enabled: true,
+            status: "active",
+            trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * *" },
+            model: { provider: "custom", modelId: `mock-${id}`, customEndpointId: "mock-llm", temperature: 0.2, maxTokens: 500, webSearch: false },
+            prompt: { system: "", body: `Run ${id}` },
+            contextSources: [],
+            notifications: { enabled: false, onSuccess: false, onFailure: false },
+          }, null, 2)
+        );
+      }
+
+      const monthKey = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Seoul",
+        year: "numeric",
+        month: "2-digit",
+      }).format(new Date()).slice(0, 7);
+      fs.writeFileSync(
+        path.join(cloneA, ".linda", "logs", `${monthKey}.jsonl`),
+        JSON.stringify({ runId: "run_seed", taskId: "seed", taskTitle: "Seed", status: "success", startedAt: "2026-12-01T00:00:00+09:00", durationMs: 100, provider: "custom", modelId: "seed" }) + "\n"
+      );
+
+      await execFileAsync("git", ["add", "-A"], { cwd: cloneA });
+      await execFileAsync("git", ["commit", "-m", "init"], { cwd: cloneA });
+      await execFileAsync("git", ["push", "-u", "origin", "main"], { cwd: cloneA });
+
+      // Clone B from the exact same base commit (no .gitattributes present)
+      await execFileAsync("git", ["clone", bareDir, cloneB]);
+
+      // Clone A executes task-a and pushes first
+      await execFileAsync(
+        process.execPath,
+        [path.join(cloneA, ".linda", "runner.mjs"), "--task", "task-a", "--cwd", cloneA],
+        { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" } }
+      );
+
+      // Clone B (stale base) executes task-b -> triggers real rebase conflict on YYYY-MM.jsonl
+      await execFileAsync(
+        process.execPath,
+        [path.join(cloneB, ".linda", "runner.mjs"), "--task", "task-b", "--cwd", cloneB],
+        { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" } }
+      );
+
+      // Verify bare remote has all 3 log entries and both outputs
+      const { stdout: logContent } = await execFileAsync(
+        "git",
+        ["show", `main:.linda/logs/${monthKey}.jsonl`],
+        { cwd: bareDir }
+      );
+      const entries = logContent
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l));
+      const taskIds = entries.map((e: { taskId: string }) => e.taskId);
+      expect(taskIds).toContain("seed");
+      expect(taskIds).toContain("task-a");
+      expect(taskIds).toContain("task-b");
+      expect(entries).toHaveLength(3);
+
+      const { stdout: treeOut } = await execFileAsync("git", ["ls-tree", "-r", "--name-only", "main"], { cwd: bareDir });
+      expect(treeOut).toContain("outputs/task-a/");
+      expect(treeOut).toContain("outputs/task-b/");
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("aborts rebase cleanly on non-log file conflict without leaving rebase state", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-git-nonlog-conflict-"));
+    try {
+      const bareDir = path.join(rootDir, "remote.git");
+      const cloneA = path.join(rootDir, "cloneA");
+      const cloneB = path.join(rootDir, "cloneB");
+      await execFileAsync("git", ["init", "--bare", "-b", "main", bareDir]);
+      await execFileAsync("git", ["clone", bareDir, cloneA]);
+      await execFileAsync("git", ["config", "user.name", "Tester"], { cwd: cloneA });
+      await execFileAsync("git", ["config", "user.email", "tester@example.com"], { cwd: cloneA });
+
+      fs.mkdirSync(path.join(cloneA, ".linda", "tasks"), { recursive: true });
+      fs.writeFileSync(path.join(cloneA, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+      fs.writeFileSync(
+        path.join(cloneA, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.4.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            { id: "mock-llm", name: "Mock", baseUrl: `${baseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+          ],
+        })
+      );
+      const year = new Date().getUTCFullYear();
+      const sharedTaskPath = (dir: string) => path.join(dir, ".linda", "tasks", "shared-once.json");
+      fs.writeFileSync(
+        sharedTaskPath(cloneA),
+        JSON.stringify({
+          id: "shared-once",
+          title: "Shared Once",
+          color: "#6366f1",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "once", timezone: "Asia/Seoul", oneTimeAt: `${year}-12-28T10:00:00+09:00` },
+          model: { provider: "custom", modelId: "mock-shared", customEndpointId: "mock-llm", temperature: 0.2, maxTokens: 500, webSearch: false },
+          prompt: { system: "", body: "Shared once" },
+          contextSources: [],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        }, null, 2)
+      );
+      await execFileAsync("git", ["add", "-A"], { cwd: cloneA });
+      await execFileAsync("git", ["commit", "-m", "init"], { cwd: cloneA });
+      await execFileAsync("git", ["push", "-u", "origin", "main"], { cwd: cloneA });
+
+      await execFileAsync("git", ["clone", bareDir, cloneB]);
+
+      // Clone A modifies shared-once.json and pushes
+      fs.writeFileSync(sharedTaskPath(cloneA), JSON.stringify({ id: "shared-once", title: "Remote Conflict Edit" }, null, 2));
+      await execFileAsync("git", ["add", "-A"], { cwd: cloneA });
+      await execFileAsync("git", ["commit", "-m", "remote edit"], { cwd: cloneA });
+      await execFileAsync("git", ["push"], { cwd: cloneA });
+
+      // Clone B runs shared-once (updates shared-once.json to completed) -> real non-log conflict
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [path.join(cloneB, ".linda", "runner.mjs"), "--task", "shared-once", "--cwd", cloneB],
+          { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" } }
+        )
+      ).rejects.toThrow();
+
+      expect(fs.existsSync(path.join(cloneB, ".git", "rebase-merge"))).toBe(false);
+      expect(fs.existsSync(path.join(cloneB, ".git", "rebase-apply"))).toBe(false);
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("enables batch collector on submit and disables only when last pending batch finishes", async () => {
+    const batchDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-batch-toggle-"));
+    try {
+      collectorToggleCalls.length = 0;
+      fs.mkdirSync(path.join(batchDir, ".linda", "tasks"), { recursive: true });
+      fs.writeFileSync(path.join(batchDir, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+      fs.writeFileSync(path.join(batchDir, ".linda", "config.json"), JSON.stringify({ timezone: "Asia/Seoul" }));
+      fs.writeFileSync(
+        path.join(batchDir, ".linda", "tasks", "gem-t1.json"),
+        JSON.stringify({
+          id: "gem-t1",
+          title: "Batch 1",
+          color: "#10b981",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 2 * * *" },
+          model: { provider: "gemini", modelId: "gemini-2.5-flash", executionMode: "batch", temperature: 0.2, maxTokens: 8192, webSearch: false },
+          prompt: { system: "", body: "Job 1" },
+          contextSources: [],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        })
+      );
+      fs.writeFileSync(
+        path.join(batchDir, ".linda", "tasks", "gem-t2.json"),
+        JSON.stringify({
+          id: "gem-t2",
+          title: "Batch 2",
+          color: "#10b981",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 3 * * *" },
+          model: { provider: "gemini", modelId: "gemini-2.5-flash", executionMode: "batch", temperature: 0.2, maxTokens: 8192, webSearch: false },
+          prompt: { system: "", body: "Job 2" },
+          contextSources: [],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        })
+      );
+
+      const runnerPath = path.join(batchDir, ".linda", "runner.mjs");
+      const env = {
+        ...process.env,
+        GEMINI_API_KEY: "AIzaBatchKey",
+        LINDA_GEMINI_BASE_URL: baseUrl,
+        LINDA_GITHUB_API_BASE: baseUrl,
+        GITHUB_REPOSITORY: "owner/linda-workspace",
+        GITHUB_TOKEN: "ghs_test_token",
+      };
+
+      // Submit batch 1 -> enable called
+      geminiBatchUseSecond = false;
+      await execFileAsync(process.execPath, [runnerPath, "--task", "gem-t1", "--no-git", "--cwd", batchDir], { env });
+      expect(collectorToggleCalls).toEqual(["enable"]);
+
+      // Submit batch 2 -> enable called again
+      geminiBatchUseSecond = true;
+      await execFileAsync(process.execPath, [runnerPath, "--task", "gem-t2", "--no-git", "--cwd", batchDir], { env });
+      geminiBatchUseSecond = false;
+      expect(collectorToggleCalls).toEqual(["enable", "enable"]);
+
+      // Collect when batch 1 succeeded and batch 2 still pending -> NO disable
+      geminiBatchState = "succeeded";
+      geminiBatch2State = "pending";
+      await execFileAsync(process.execPath, [runnerPath, "--collect-batches", "--no-git", "--cwd", batchDir], { env });
+      expect(collectorToggleCalls).toEqual(["enable", "enable"]);
+      expect(fs.readdirSync(path.join(batchDir, ".linda", "pending-batches")).filter((f) => f.endsWith(".json"))).toHaveLength(1);
+
+      // Collect when batch 2 also succeeded -> disable called
+      geminiBatch2State = "succeeded";
+      await execFileAsync(process.execPath, [runnerPath, "--collect-batches", "--no-git", "--cwd", batchDir], { env });
+      expect(collectorToggleCalls).toEqual(["enable", "enable", "disable"]);
+      expect(fs.readdirSync(path.join(batchDir, ".linda", "pending-batches")).filter((f) => f.endsWith(".json"))).toHaveLength(0);
+    } finally {
+      fs.rmSync(batchDir, { recursive: true, force: true });
+    }
+  });
+
+  it("includes idle disable step in collector workflow and merges .gitattributes idempotently", () => {
+    const yaml = generateGitHubBatchCollectorYaml({
+      schemaVersion: 1,
+      runnerVersion: "0.4.0",
+      timezone: "Asia/Seoul",
+      defaultModel: { provider: "gemini", modelId: "gemini-2.5-flash" },
+      customEndpoints: [],
+      batchCollector: { intervalMinutes: 30 },
+      budget: {
+        monthlyLimitUsd: null,
+        warnThresholdPct: 80,
+        pauseOnExceed: false,
+      },
+      notifications: {
+        defaultWebhookSecretName: "LINDA_WEBHOOK_URL",
+        defaultWebhookFormat: "slack",
+        notifyOnSuccess: true,
+        notifyOnFailure: true,
+      },
+    });
+    expect(yaml).toContain("Disable idle collector schedule");
+    expect(yaml).toContain("linda-batch-collector.yml/disable");
+
+    const first = mergeGitAttributes("*.png binary\n");
+    expect(first).toBe("*.png binary\n.linda/logs/*.jsonl merge=union\n");
+    const second = mergeGitAttributes(first);
+    expect(second).toBe(first);
+    expect(mergeGitAttributes(null)).toBe(".linda/logs/*.jsonl merge=union\n");
+  });
+
+  it("sends rich Slack, Discord, and generic webhooks with full output link", async () => {
+    const whDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-webhook-rich-"));
+    try {
+      fs.mkdirSync(path.join(whDir, ".linda", "tasks"), { recursive: true });
+      fs.writeFileSync(path.join(whDir, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+      const runnerPath = path.join(whDir, ".linda", "runner.mjs");
+
+      const makeTask = (id: string) => ({
+        id,
+        title: `Rich ${id}`,
+        color: "#6366f1",
+        enabled: true,
+        status: "active",
+        trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * *" },
+        model: { provider: "custom", modelId: "mock-wh", customEndpointId: "mock-llm", temperature: 0.2, maxTokens: 500, webSearch: false },
+        prompt: { system: "", body: "Write summary" },
+        contextSources: [],
+        notifications: { enabled: true, onSuccess: true, onFailure: true },
+      });
+
+      const writeCfg = (format: "slack" | "discord" | "generic") => {
+        fs.writeFileSync(
+          path.join(whDir, ".linda", "config.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            runnerVersion: "0.5.0",
+            timezone: "Asia/Seoul",
+            customEndpoints: [
+              { id: "mock-llm", name: "Mock", baseUrl: `${baseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+            ],
+            notifications: {
+              defaultWebhookSecretName: "LINDA_WEBHOOK_URL",
+              defaultWebhookFormat: format,
+            },
+          })
+        );
+      };
+
+      const env = {
+        ...process.env,
+        LINDA_MOCK_KEY: "secret-mock-key",
+        LINDA_WEBHOOK_URL: `${baseUrl}/webhook`,
+        GITHUB_REPOSITORY: "owner/linda-workspace",
+        GITHUB_REF_NAME: "main",
+      };
+
+      // Slack
+      webhookCalls.length = 0;
+      writeCfg("slack");
+      fs.writeFileSync(path.join(whDir, ".linda", "tasks", "wh-slack.json"), JSON.stringify(makeTask("wh-slack")));
+      await execFileAsync(process.execPath, [runnerPath, "--task", "wh-slack", "--no-git", "--cwd", whDir], { env });
+      expect(webhookCalls).toHaveLength(1);
+      expect(webhookCalls[0].text).toContain("https://github.com/owner/linda-workspace/blob/main/outputs/wh-slack/");
+      expect(Array.isArray(webhookCalls[0].blocks)).toBe(true);
+      expect(webhookCalls[0].blocks?.some((b) => b.type === "context")).toBe(true);
+
+      // Discord
+      webhookCalls.length = 0;
+      writeCfg("discord");
+      fs.writeFileSync(path.join(whDir, ".linda", "tasks", "wh-discord.json"), JSON.stringify(makeTask("wh-discord")));
+      await execFileAsync(process.execPath, [runnerPath, "--task", "wh-discord", "--no-git", "--cwd", whDir], { env });
+      expect(webhookCalls).toHaveLength(1);
+      expect(webhookCalls[0].content).toContain("[전체 결과 보기](https://github.com/owner/linda-workspace/blob/main/outputs/wh-discord/");
+      expect((webhookCalls[0].content || "").length).toBeLessThanOrEqual(1900);
+
+      // Generic
+      webhookCalls.length = 0;
+      writeCfg("generic");
+      fs.writeFileSync(path.join(whDir, ".linda", "tasks", "wh-generic.json"), JSON.stringify(makeTask("wh-generic")));
+      await execFileAsync(process.execPath, [runnerPath, "--task", "wh-generic", "--no-git", "--cwd", whDir], { env });
+      expect(webhookCalls).toHaveLength(1);
+      expect(webhookCalls[0].event).toBe("linda.task.completed");
+      expect(webhookCalls[0].outputUrl).toContain("https://github.com/owner/linda-workspace/blob/main/outputs/wh-generic/");
+    } finally {
+      fs.rmSync(whDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses latest successful output startedAt for git_commits sinceMode=last_run and ignores newer failures", async () => {
+    const lrDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-last-run-"));
+    try {
+      fs.mkdirSync(path.join(lrDir, ".linda", "tasks"), { recursive: true });
+      fs.mkdirSync(path.join(lrDir, "outputs", "lr-audit"), { recursive: true });
+      fs.writeFileSync(path.join(lrDir, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+      fs.writeFileSync(
+        path.join(lrDir, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.5.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            { id: "mock-llm", name: "Mock", baseUrl: `${baseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+          ],
+        })
+      );
+
+      const recentSuccessIso = new Date(Date.now() - 4 * 24 * 3600 * 1000).toISOString();
+      const newerFailureIso = new Date(Date.now() - 1 * 24 * 3600 * 1000).toISOString();
+
+      // Older success output
+      fs.writeFileSync(
+        path.join(lrDir, "outputs", "lr-audit", "2026-12-20_0900.md"),
+        `---\nstatus: "success"\nstartedAt: "${recentSuccessIso}"\n---\n\nOK\n`
+      );
+      // Newer failure output (must be ignored)
+      fs.writeFileSync(
+        path.join(lrDir, "outputs", "lr-audit", "2026-12-25_0900.md"),
+        `---\nstatus: "failure"\nstartedAt: "${newerFailureIso}"\n---\n\nFAIL\n`
+      );
+
+      fs.writeFileSync(
+        path.join(lrDir, ".linda", "tasks", "lr-audit.json"),
+        JSON.stringify({
+          id: "lr-audit",
+          title: "Last Run Audit",
+          color: "#10b981",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * 1-5" },
+          model: { provider: "custom", modelId: "mock-lr", customEndpointId: "mock-llm", temperature: 0.1, maxTokens: 500, webSearch: false },
+          prompt: { system: "", body: "Audit" },
+          contextSources: [
+            {
+              type: "git_commits",
+              provider: "github",
+              repo: "owner/app",
+              sinceMode: "last_run",
+              sinceHours: 24,
+              maxCommits: 5,
+              includeDiff: false,
+            },
+          ],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        })
+      );
+
+      commitListQueries.length = 0;
+      await execFileAsync(
+        process.execPath,
+        [path.join(lrDir, ".linda", "runner.mjs"), "--task", "lr-audit", "--no-git", "--cwd", lrDir],
+        {
+          env: {
+            ...process.env,
+            LINDA_MOCK_KEY: "secret-mock-key",
+            LINDA_GITHUB_API_BASE: baseUrl,
+            LINDA_GIT_TOKEN: "ghp_test_token_123456",
+          },
+        }
+      );
+
+      expect(commitListQueries).toHaveLength(1);
+      const q = new URL(commitListQueries[0], "http://127.0.0.1");
+      expect(q.searchParams.get("since")).toBe(recentSuccessIso);
+
+      // Task without prior success falls back to sinceHours (~24h)
+      fs.writeFileSync(
+        path.join(lrDir, ".linda", "tasks", "lr-first.json"),
+        JSON.stringify({
+          id: "lr-first",
+          title: "First Run Audit",
+          color: "#10b981",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * 1-5" },
+          model: { provider: "custom", modelId: "mock-lr", customEndpointId: "mock-llm", temperature: 0.1, maxTokens: 500, webSearch: false },
+          prompt: { system: "", body: "Audit" },
+          contextSources: [
+            {
+              type: "git_commits",
+              provider: "github",
+              repo: "owner/app",
+              sinceMode: "last_run",
+              sinceHours: 24,
+              maxCommits: 5,
+              includeDiff: false,
+            },
+          ],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        })
+      );
+
+      commitListQueries.length = 0;
+      const beforeMs = Date.now();
+      await execFileAsync(
+        process.execPath,
+        [path.join(lrDir, ".linda", "runner.mjs"), "--task", "lr-first", "--no-git", "--cwd", lrDir],
+        {
+          env: {
+            ...process.env,
+            LINDA_MOCK_KEY: "secret-mock-key",
+            LINDA_GITHUB_API_BASE: baseUrl,
+            LINDA_GIT_TOKEN: "ghp_test_token_123456",
+          },
+        }
+      );
+      expect(commitListQueries).toHaveLength(1);
+      const qFirst = new URL(commitListQueries[0], "http://127.0.0.1");
+      const sinceFirstMs = new Date(qFirst.searchParams.get("since") || "").getTime();
+      expect(Math.abs(beforeMs - 24 * 3600 * 1000 - sinceFirstMs)).toBeLessThan(60_000);
+    } finally {
+      fs.rmSync(lrDir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects descendant after_task webhook secrets and custom endpoint secrets into workflows", () => {
+    const config = {
+      schemaVersion: 1,
+      runnerVersion: "0.5.0",
+      timezone: "Asia/Seoul",
+      defaultModel: { provider: "gemini" as const, modelId: "gemini-2.5-flash" },
+      customEndpoints: [
+        {
+          id: "corp-llm",
+          name: "Corp LLM",
+          baseUrl: "https://llm.corp.local/v1",
+          apiKeySecretName: "LINDA_CORP_LLM_KEY",
+        },
+      ],
+      batchCollector: { intervalMinutes: 30 as const },
+      budget: {
+        monthlyLimitUsd: null,
+        warnThresholdPct: 80,
+        pauseOnExceed: false,
+      },
+      notifications: {
+        defaultWebhookSecretName: "LINDA_WEBHOOK_URL",
+        defaultWebhookFormat: "slack" as const,
+        notifyOnSuccess: true,
+        notifyOnFailure: true,
+      },
+    };
+
+    const baseTask = {
+      color: "#6366f1",
+      enabled: true,
+      status: "active" as const,
+      model: {
+        provider: "gemini" as const,
+        modelId: "gemini-2.5-flash",
+        customEndpointId: null,
+        executionMode: "realtime" as const,
+        temperature: 0.4,
+        maxTokens: 8192,
+        webSearch: false,
+      },
+      prompt: { system: "", body: "test" },
+      contextSources: [],
+      mentionOptions: { maxCharsPerMention: 24000, onMissingMention: "warn_and_continue" as const },
+      providerMeta: {},
+      createdAt: "2026-12-01T00:00:00Z",
+      updatedAt: "2026-12-01T00:00:00Z",
+    };
+
+    const parent = {
+      ...baseTask,
+      id: "parent-a",
+      title: "Parent",
+      trigger: {
+        type: "schedule" as const,
+        mode: "recurring" as const,
+        timezone: "Asia/Seoul",
+        cron: "0 9 * * *",
+        oneTimeAt: null,
+        durationMinutes: 30,
+        parentTaskId: null,
+        runOnParentStatus: "success" as const,
+      },
+      notifications: { enabled: true, overrideWebhookSecretName: null, onSuccess: true, onFailure: true },
+    };
+    const child = {
+      ...baseTask,
+      id: "child-b",
+      title: "Child",
+      trigger: {
+        type: "after_task" as const,
+        mode: "recurring" as const,
+        timezone: "Asia/Seoul",
+        cron: null,
+        oneTimeAt: null,
+        durationMinutes: 30,
+        parentTaskId: "parent-a",
+        runOnParentStatus: "success" as const,
+      },
+      notifications: { enabled: true, overrideWebhookSecretName: "LINDA_CHILD_WEBHOOK", onSuccess: true, onFailure: true },
+    };
+    const grandchild = {
+      ...baseTask,
+      id: "grandchild-c",
+      title: "Grandchild",
+      trigger: {
+        type: "after_task" as const,
+        mode: "recurring" as const,
+        timezone: "Asia/Seoul",
+        cron: null,
+        oneTimeAt: null,
+        durationMinutes: 30,
+        parentTaskId: "child-b",
+        runOnParentStatus: "success" as const,
+      },
+      notifications: { enabled: true, overrideWebhookSecretName: "LINDA_GRANDCHILD_WEBHOOK", onSuccess: true, onFailure: true },
+    };
+
+    // Introduce a cycle back to parent-a to confirm cycle safety
+    const parentCycled = {
+      ...parent,
+      trigger: { ...parent.trigger, parentTaskId: "grandchild-c" },
+    };
+    const allTasks = [parentCycled, child, grandchild];
+
+    const parentYaml = generateGitHubWorkflowYaml(parentCycled, config, allTasks);
+    expect(parentYaml).toContain("LINDA_CORP_LLM_KEY: ${{ secrets.LINDA_CORP_LLM_KEY }}");
+    expect(parentYaml).toContain("LINDA_CHILD_WEBHOOK: ${{ secrets.LINDA_CHILD_WEBHOOK }}");
+    expect(parentYaml).toContain("LINDA_GRANDCHILD_WEBHOOK: ${{ secrets.LINDA_GRANDCHILD_WEBHOOK }}");
+
+    const collectorYaml = generateGitHubBatchCollectorYaml(config, allTasks);
+    expect(collectorYaml).toContain("LINDA_CORP_LLM_KEY: ${{ secrets.LINDA_CORP_LLM_KEY }}");
+    expect(collectorYaml).toContain("LINDA_CHILD_WEBHOOK: ${{ secrets.LINDA_CHILD_WEBHOOK }}");
+    expect(collectorYaml).toContain("LINDA_GRANDCHILD_WEBHOOK: ${{ secrets.LINDA_GRANDCHILD_WEBHOOK }}");
+  });
+
+  it("fetches GitHub git_items filtered by itemKind and includes recent comments", async () => {
+    const itemsDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-git-items-"));
+    try {
+      fs.mkdirSync(path.join(itemsDir, ".linda", "tasks"), { recursive: true });
+      fs.writeFileSync(path.join(itemsDir, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+      fs.writeFileSync(
+        path.join(itemsDir, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.6.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            { id: "mock-llm", name: "Mock", baseUrl: `${baseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+          ],
+        })
+      );
+
+      fs.writeFileSync(
+        path.join(itemsDir, ".linda", "tasks", "pr-triage.json"),
+        JSON.stringify({
+          id: "pr-triage",
+          title: "PR Triage",
+          color: "#0ea5e9",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * 1-5" },
+          model: { provider: "custom", modelId: "mock-pr-triage", customEndpointId: "mock-llm", temperature: 0.2, maxTokens: 500, webSearch: false },
+          prompt: { system: "", body: "Triage open PRs" },
+          contextSources: [
+            {
+              type: "git_items",
+              provider: "github",
+              repo: "owner/app",
+              itemKind: "prs",
+              state: "open",
+              sinceMode: "last_run",
+              sinceHours: 72,
+              maxItems: 10,
+              includeComments: true,
+            },
+          ],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        })
+      );
+
+      const beforeCalls = llmCalls.length;
+      await execFileAsync(
+        process.execPath,
+        [path.join(itemsDir, ".linda", "runner.mjs"), "--task", "pr-triage", "--no-git", "--cwd", itemsDir],
+        {
+          env: {
+            ...process.env,
+            LINDA_MOCK_KEY: "secret-mock-key",
+            LINDA_GITHUB_API_BASE: baseUrl,
+            LINDA_GIT_TOKEN: "ghp_test_token_123456",
+          },
+        }
+      );
+
+      expect(llmCalls.length).toBe(beforeCalls + 1);
+      const call = llmCalls[llmCalls.length - 1];
+      expect(call.prompt).toContain("[PR] #202 — feat: add budget guardrail");
+      expect(call.prompt).toContain("LGTM, please double check batch discount math.");
+      expect(call.prompt).not.toContain("Login redirect bug");
+    } finally {
+      fs.rmSync(itemsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks scheduled runs when monthly budget cap is exceeded while allowing manual runs", async () => {
+    const budgetDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-budget-"));
+    try {
+      fs.mkdirSync(path.join(budgetDir, ".linda", "tasks"), { recursive: true });
+      fs.mkdirSync(path.join(budgetDir, ".linda", "logs"), { recursive: true });
+      fs.writeFileSync(path.join(budgetDir, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+      fs.writeFileSync(
+        path.join(budgetDir, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.6.0",
+          timezone: "Asia/Seoul",
+          budget: {
+            monthlyLimitUsd: 0.05,
+            warnThresholdPct: 80,
+            pauseOnExceed: true,
+          },
+          customEndpoints: [
+            { id: "mock-llm", name: "Mock", baseUrl: `${baseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+          ],
+        })
+      );
+
+      const monthKey = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Seoul",
+        year: "numeric",
+        month: "2-digit",
+      }).format(new Date()).slice(0, 7);
+
+      // Seed prior log totaling ~$1.80 (exceeds $0.05 cap)
+      fs.writeFileSync(
+        path.join(budgetDir, ".linda", "logs", `${monthKey}.jsonl`),
+        JSON.stringify({
+          runId: "run_expensive_1",
+          taskId: "prev-task",
+          taskTitle: "Expensive",
+          status: "success",
+          startedAt: new Date().toISOString(),
+          durationMs: 1000,
+          provider: "anthropic",
+          modelId: "claude-sonnet-4-5",
+          inputTokens: 600_000,
+          outputTokens: 0,
+        }) + "\n"
+      );
+
+      fs.writeFileSync(
+        path.join(budgetDir, ".linda", "tasks", "budget-task.json"),
+        JSON.stringify({
+          id: "budget-task",
+          title: "Budget Guarded Task",
+          color: "#f43f5e",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * *" },
+          model: { provider: "custom", modelId: "mock-budget", customEndpointId: "mock-llm", temperature: 0.2, maxTokens: 500, webSearch: false },
+          prompt: { system: "", body: "Should be blocked on schedule" },
+          contextSources: [],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        })
+      );
+
+      const runnerPath = path.join(budgetDir, ".linda", "runner.mjs");
+      const env = { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" };
+
+      const beforeCalls = llmCalls.length;
+      // Scheduled run -> blocked
+      await execFileAsync(process.execPath, [runnerPath, "--task", "budget-task", "--trigger", "schedule", "--no-git", "--cwd", budgetDir], { env });
+      expect(llmCalls.length).toBe(beforeCalls);
+      const outs = fs.readdirSync(path.join(budgetDir, "outputs", "budget-task")).sort();
+      expect(outs).toHaveLength(1);
+      const blockedMd = fs.readFileSync(path.join(budgetDir, "outputs", "budget-task", outs[0]), "utf8");
+      expect(blockedMd).toContain('status: "failure"');
+      expect(blockedMd).toContain("월간 예상 비용 상한");
+
+      // Manual run -> still allowed
+      await execFileAsync(process.execPath, [runnerPath, "--task", "budget-task", "--trigger", "manual", "--no-git", "--cwd", budgetDir], { env });
+      expect(llmCalls.length).toBe(beforeCalls + 1);
+    } finally {
+      fs.rmSync(budgetDir, { recursive: true, force: true });
     }
   });
 });

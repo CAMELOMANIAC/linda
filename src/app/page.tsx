@@ -10,7 +10,7 @@ interface HomePageProps {
 
 export default async function HomePage({ searchParams }: HomePageProps) {
   const [session, resolvedParams] = await Promise.all([
-    getSession(),
+    getSession({ refresh: false }),
     searchParams,
   ]);
   const publicSession = toPublicSession(session);

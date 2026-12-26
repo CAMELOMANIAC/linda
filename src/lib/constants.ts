@@ -1,6 +1,6 @@
 import type { AiProvider, LindaConfig } from "./schemas";
 
-export const LATEST_RUNNER_VERSION = "0.3.0";
+export const LATEST_RUNNER_VERSION = "0.6.0";
 export const DEFAULT_WORKSPACE_REPO_NAME = "linda-workspace";
 export const LINDA_DIR = ".linda";
 
@@ -132,6 +132,11 @@ export const DEFAULT_CONFIG: LindaConfig = {
   customEndpoints: [],
   batchCollector: {
     intervalMinutes: 30,
+  },
+  budget: {
+    monthlyLimitUsd: null,
+    warnThresholdPct: 80,
+    pauseOnExceed: false,
   },
   notifications: {
     defaultWebhookSecretName: "LINDA_WEBHOOK_URL",

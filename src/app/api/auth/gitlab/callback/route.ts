@@ -40,6 +40,9 @@ export async function GET(request: Request) {
     });
     const tokenJson = (await tokenRes.json()) as {
       access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      created_at?: number;
       error?: string;
     };
     if (!tokenJson.access_token) {
@@ -56,12 +59,23 @@ export async function GET(request: Request) {
     const user = await provider.getCurrentUser();
     const repo = await provider.findOrCreateWorkspaceRepo();
     await provider.ensureInitialized(repo, "Asia/Seoul");
+    const gitTokenMode = await provider.ensureGitToken(repo).catch(() => "skipped");
+
+    const createdAtMs =
+      typeof tokenJson.created_at === "number"
+        ? tokenJson.created_at * 1000
+        : Date.now();
+    const expiresInSec =
+      typeof tokenJson.expires_in === "number" ? tokenJson.expires_in : 7200;
 
     await setSession({
       provider: "gitlab",
       authType: "oauth",
       baseUrl,
       accessToken: tokenJson.access_token,
+      refreshToken: tokenJson.refresh_token,
+      tokenExpiresAt: createdAtMs + expiresInSec * 1000,
+      gitlabAutoSyncOAuthToken: gitTokenMode === "oauth_fallback",
       user,
       repo,
       createdAt: new Date().toISOString(),

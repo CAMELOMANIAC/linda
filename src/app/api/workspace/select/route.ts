@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createProviderFromSession } from "@/lib/providers/factory";
+import { GitLabCIProvider } from "@/lib/providers/gitlab";
 import { getSession, setSession, toPublicSession } from "@/lib/session";
 
 const RepoSchema = z.object({
@@ -27,7 +28,19 @@ export async function POST(request: Request) {
     const provider = createProviderFromSession(session);
     await provider.ensureInitialized(parsed.data, "Asia/Seoul");
 
-    const updated = { ...session, repo: parsed.data };
+    let gitlabAutoSyncOAuthToken = session.gitlabAutoSyncOAuthToken;
+    if (provider instanceof GitLabCIProvider && session.authType === "oauth") {
+      const gitTokenMode = await provider
+        .ensureGitToken(parsed.data)
+        .catch(() => "skipped");
+      gitlabAutoSyncOAuthToken = gitTokenMode === "oauth_fallback";
+    }
+
+    const updated = {
+      ...session,
+      repo: parsed.data,
+      gitlabAutoSyncOAuthToken,
+    };
     await setSession(updated);
     return NextResponse.json(toPublicSession(updated));
   } catch (err) {

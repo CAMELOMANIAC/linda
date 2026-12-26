@@ -16,11 +16,16 @@ export interface LindaSessionRepo {
   webUrl: string;
 }
 
+export const GITLAB_TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
 export interface LindaSession {
   provider: "github" | "gitlab" | "demo";
   authType: "oauth" | "pat" | "demo";
   baseUrl?: string; // Self-hosted GitLab base URL
   accessToken: string;
+  refreshToken?: string;
+  tokenExpiresAt?: number;
+  gitlabAutoSyncOAuthToken?: boolean;
   user: {
     id: string;
     username: string;
@@ -93,11 +98,168 @@ async function decryptPayload<T>(token: string): Promise<T | null> {
   }
 }
 
-export async function getSession(): Promise<LindaSession | null> {
+const gitlabRefreshInFlight = new Map<string, Promise<LindaSession | null>>();
+
+function shouldRefreshGitLabSession(session: LindaSession): boolean {
+  if (
+    session.provider !== "gitlab" ||
+    session.authType !== "oauth" ||
+    !session.refreshToken
+  ) {
+    return false;
+  }
+  if (!session.tokenExpiresAt) return false;
+  return Date.now() >= session.tokenExpiresAt - GITLAB_TOKEN_REFRESH_BUFFER_MS;
+}
+
+async function syncGitLabRunnerToken(session: LindaSession): Promise<void> {
+  if (!session.gitlabAutoSyncOAuthToken || !session.repo) return;
+  const baseUrl = (session.baseUrl || "https://gitlab.com").replace(/\/+$/, "");
+  const projectId = encodeURIComponent(
+    String(session.repo.projectId ?? session.repo.fullName)
+  );
+  const url = `${baseUrl}/api/v4/projects/${projectId}/variables/LINDA_GIT_TOKEN`;
+  const headers = {
+    Authorization: `Bearer ${session.accessToken}`,
+    "Content-Type": "application/json",
+  };
+
+  for (const masked of [true, false]) {
+    try {
+      const res = await fetch(url, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          key: "LINDA_GIT_TOKEN",
+          value: session.accessToken,
+          protected: false,
+          masked,
+        }),
+        cache: "no-store",
+      });
+      if (res.ok) return;
+    } catch {
+      return;
+    }
+  }
+}
+
+export async function refreshGitLabOAuthSession(
+  session: LindaSession
+): Promise<LindaSession | null> {
+  if (!shouldRefreshGitLabSession(session)) {
+    return session;
+  }
+  const refreshKey = session.refreshToken!;
+  const existing = gitlabRefreshInFlight.get(refreshKey);
+  if (existing) {
+    return existing;
+  }
+
+  const clientId = process.env.GITLAB_CLIENT_ID;
+  const clientSecret = process.env.GITLAB_CLIENT_SECRET;
+  if (!clientId || !clientSecret) {
+    return session;
+  }
+
+  const baseUrl = (
+    session.baseUrl ||
+    process.env.GITLAB_OAUTH_BASE_URL ||
+    "https://gitlab.com"
+  ).replace(/\/+$/, "");
+
+  const promise = (async (): Promise<LindaSession | null> => {
+    try {
+      const res = await fetch(`${baseUrl}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: refreshKey,
+          grant_type: "refresh_token",
+        }),
+        cache: "no-store",
+      });
+
+      if (res.status === 400 || res.status === 401) {
+        return null;
+      }
+      if (!res.ok) {
+        return session;
+      }
+
+      const json = (await res.json().catch(() => null)) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        created_at?: number;
+      } | null;
+
+      if (!json?.access_token) {
+        return session;
+      }
+
+      const createdAtMs =
+        typeof json.created_at === "number" ? json.created_at * 1000 : Date.now();
+      const expiresInSec =
+        typeof json.expires_in === "number" ? json.expires_in : 7200;
+
+      const updated: LindaSession = {
+        ...session,
+        accessToken: json.access_token,
+        refreshToken: json.refresh_token || session.refreshToken,
+        tokenExpiresAt: createdAtMs + expiresInSec * 1000,
+      };
+
+      if (updated.gitlabAutoSyncOAuthToken && updated.repo) {
+        await syncGitLabRunnerToken(updated).catch(() => {});
+      }
+
+      return updated;
+    } catch {
+      // Preserve session on transient network outages
+      return session;
+    }
+  })().finally(() => {
+    gitlabRefreshInFlight.delete(refreshKey);
+  });
+
+  gitlabRefreshInFlight.set(refreshKey, promise);
+  return promise;
+}
+
+export async function getSession(options?: {
+  refresh?: boolean;
+}): Promise<LindaSession | null> {
   const cookieStore = await cookies();
   const raw = cookieStore.get(SESSION_COOKIE_NAME)?.value;
   if (!raw) return null;
-  return decryptPayload<LindaSession>(raw);
+  const session = await decryptPayload<LindaSession>(raw);
+  if (!session) return null;
+
+  const shouldRefresh = options?.refresh !== false;
+  if (shouldRefresh && shouldRefreshGitLabSession(session)) {
+    const refreshed = await refreshGitLabOAuthSession(session);
+    if (!refreshed) {
+      try {
+        await clearSession();
+      } catch {
+        // Ignore read-only cookie errors in Server Component context
+      }
+      return null;
+    }
+    if (refreshed.accessToken !== session.accessToken) {
+      try {
+        await setSession(refreshed);
+      } catch {
+        // Ignore read-only cookie errors in Server Component context
+      }
+    }
+    return refreshed;
+  }
+
+  return session;
 }
 
 export async function setSession(session: LindaSession): Promise<void> {

@@ -1,8 +1,12 @@
 import { NextResponse } from "next/server";
 import { createProviderFromSession } from "@/lib/providers/factory";
 import { GitLabCIProvider } from "@/lib/providers/gitlab";
-import { generateGitHubBatchCollectorYaml } from "@/lib/runner-template";
-import { LindaConfigSchema } from "@/lib/schemas";
+import {
+  generateGitHubBatchCollectorYaml,
+  generateGitHubWorkflowYaml,
+  generateGitLabCiYaml,
+} from "@/lib/runner-template";
+import { LindaConfigSchema, LindaTaskSchema, type LindaTask } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
 
 export async function PUT(request: Request) {
@@ -26,18 +30,57 @@ export async function PUT(request: Request) {
         content: JSON.stringify(parsed.data, null, 2) + "\n",
       },
     ];
+
+    let syncedWorkflowCount = 0;
+
     if (provider.kind === "github") {
-      const existingCollector = await provider.readFile(
-        session.repo,
-        ".github/workflows/linda-batch-collector.yml"
+      const [existingCollector, taskPaths] = await Promise.all([
+        provider.readFile(
+          session.repo,
+          ".github/workflows/linda-batch-collector.yml"
+        ),
+        provider.listFiles(session.repo, ".linda/tasks"),
+      ]);
+      const jsonTaskPaths = taskPaths.filter((p) => p.endsWith(".json"));
+      const taskFiles = await Promise.all(
+        jsonTaskPaths.map((p) => provider.readFile(session.repo!, p))
       );
+      const allTasks: LindaTask[] = [];
+      for (const tf of taskFiles) {
+        if (!tf) continue;
+        try {
+          const parsedTask = LindaTaskSchema.safeParse(JSON.parse(tf.content));
+          if (parsedTask.success) {
+            allTasks.push(parsedTask.data);
+          }
+        } catch {
+          // Ignore invalid task JSON
+        }
+      }
+
+      for (const task of allTasks) {
+        changes.push({
+          path: `.github/workflows/linda-${task.id}.yml`,
+          content: generateGitHubWorkflowYaml(task, parsed.data, allTasks),
+        });
+        syncedWorkflowCount++;
+      }
+
       if (existingCollector) {
         changes.push({
           path: ".github/workflows/linda-batch-collector.yml",
-          content: generateGitHubBatchCollectorYaml(parsed.data),
+          content: generateGitHubBatchCollectorYaml(parsed.data, allTasks),
         });
+        syncedWorkflowCount++;
       }
+    } else if (provider.kind === "gitlab") {
+      changes.push({
+        path: ".gitlab-ci.yml",
+        content: generateGitLabCiYaml(parsed.data),
+      });
+      syncedWorkflowCount++;
     }
+
     await provider.commitChanges(
       session.repo,
       "chore(linda): update config.json",
@@ -46,11 +89,13 @@ export async function PUT(request: Request) {
 
     if (provider instanceof GitLabCIProvider) {
       await provider
-        .ensureBatchCollectorSchedule(session.repo, parsed.data)
+        .ensureBatchCollectorSchedule(session.repo, parsed.data, {
+          createIfMissing: false,
+        })
         .catch(() => {});
     }
 
-    return NextResponse.json({ config: parsed.data });
+    return NextResponse.json({ config: parsed.data, syncedWorkflowCount });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "설정 저장 실패" },

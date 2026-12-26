@@ -700,4 +700,25 @@ error: null
   async deleteSecret(_repo: RepoDescriptor, name: string): Promise<void> {
     getStore().secrets.delete(name);
   }
+
+  async createIssue(
+    targetRepoFullName: string,
+    _input: { title: string; body: string; labels?: string[] }
+  ): Promise<{ number: number; webUrl: string }> {
+    const num = 100 + Math.floor(Math.random() * 900);
+    return {
+      number: num,
+      webUrl: `https://github.com/${targetRepoFullName}/issues/${num}`,
+    };
+  }
+
+  async createItemComment(
+    targetRepoFullName: string,
+    input: { number: number; targetKind: "issue" | "pr"; body: string }
+  ): Promise<{ webUrl: string }> {
+    const segment = input.targetKind === "pr" ? "pull" : "issues";
+    return {
+      webUrl: `https://github.com/${targetRepoFullName}/${segment}/${input.number}#issuecomment-demo`,
+    };
+  }
 }

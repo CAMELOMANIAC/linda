@@ -12,6 +12,7 @@ import {
 } from "date-fns";
 import { ko } from "date-fns/locale";
 import {
+  AlertTriangle,
   ArrowUpCircle,
   CalendarClock,
   ChevronLeft,
@@ -26,6 +27,7 @@ import {
 } from "lucide-react";
 import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "@/lib/constants";
 import { rescheduleTaskCron } from "@/lib/cron-utils";
+import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import {
   computeOnboardingProgress,
   getOnboardingStorageKey,
@@ -442,6 +444,96 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const runnerNeedsUpdate =
     config.runnerVersion && config.runnerVersion !== latestRunnerVersion;
 
+  const monthlyUsage = useMemo(
+    () => summarizeMonthlyUsage(logs, format(new Date(), "yyyy-MM")),
+    [logs]
+  );
+
+  const budgetAlert = useMemo(() => {
+    const limit = config.budget?.monthlyLimitUsd;
+    if (typeof limit !== "number" || limit <= 0) return null;
+    const pct = (monthlyUsage.estimatedUsd / limit) * 100;
+    const warnPct = config.budget?.warnThresholdPct || 80;
+    if (pct < warnPct) return null;
+    return {
+      limit,
+      pct,
+      exceeded: pct >= 100,
+    };
+  }, [config.budget, monthlyUsage.estimatedUsd]);
+
+  const handleRunFollowUp = async (input: {
+    sourceLog: LogEntry;
+    sourceContent: string;
+    question: string;
+    linkedTask?: LindaTask | null;
+  }) => {
+    const nowIso = new Date().toISOString();
+    const baseProvider =
+      input.linkedTask?.model.provider || config.defaultModel.provider;
+    const baseModelId =
+      input.linkedTask?.model.modelId || config.defaultModel.modelId;
+    const baseCustomEndpointId =
+      baseProvider === "custom"
+        ? input.linkedTask?.model.customEndpointId || null
+        : null;
+    const shortQuestion = input.question.replace(/\s+/g, " ").trim().slice(0, 28);
+    const payload: Partial<LindaTask> = {
+      title: `후속: ${shortQuestion}`,
+      color: input.linkedTask?.color || "#6366f1",
+      enabled: true,
+      status: "active",
+      trigger: {
+        type: "schedule",
+        mode: "once",
+        timezone: config.timezone || "Asia/Seoul",
+        cron: null,
+        oneTimeAt: nowIso,
+        durationMinutes: 30,
+        parentTaskId: null,
+        runOnParentStatus: "success",
+      },
+      model: {
+        provider: baseProvider,
+        modelId: baseModelId,
+        customEndpointId: baseCustomEndpointId,
+        executionMode: "realtime",
+        temperature: 0.4,
+        maxTokens: 8192,
+        webSearch: false,
+      },
+      prompt: {
+        system:
+          "이전 AI 실행 결과를 바탕으로 사용자의 후속 질문에 정확하고 실행 가능하게 한국어 마크다운으로 답변하세요.",
+        body: `아래 직전 결과(@${input.sourceLog.taskId})를 참고하여 요청에 답해 주세요.\n\n## 요청\n${input.question}\n\n@${input.sourceLog.taskId}`,
+      },
+      contextSources: [],
+      mentionOptions: {
+        maxCharsPerMention: 24000,
+        onMissingMention: "warn_and_continue",
+      },
+      notifications: {
+        enabled: true,
+        overrideWebhookSecretName: null,
+        onSuccess: true,
+        onFailure: true,
+      },
+    };
+
+    const createRes = await fetch("/api/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const createdData = await createRes.json();
+    if (!createRes.ok) {
+      throw new Error(createdData.error || "후속 작업 생성 실패");
+    }
+    const createdTask = createdData.task as LindaTask;
+    setTasks((prev) => [...prev, createdTask]);
+    await handleRunNow(createdTask.id);
+  };
+
   return (
     <div className="flex h-dvh flex-col overflow-hidden">
       {/* Top Toolbar */}
@@ -640,6 +732,40 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         </div>
       ) : null}
 
+      {/* Budget alert banner */}
+      {budgetAlert ? (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-xs ${
+            budgetAlert.exceeded
+              ? "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+              : "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              이번 달 추정 AI 비용이{" "}
+              <strong>{formatUsd(monthlyUsage.estimatedUsd)}</strong> /{" "}
+              {formatUsd(budgetAlert.limit)} ({Math.round(budgetAlert.pct)}%)에
+              도달했습니다
+              {budgetAlert.exceeded && config.budget?.pauseOnExceed
+                ? " — 정기 스케줄 자동 일시중지 활성"
+                : "."}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsInitialTab("workspace");
+              setSettingsOpen(true);
+            }}
+            className="rounded-md border border-current/30 px-2.5 py-0.5 text-[11px] font-medium hover:opacity-80 cursor-pointer shrink-0"
+          >
+            예산 설정
+          </button>
+        </div>
+      ) : null}
+
       {/* Runner update banner */}
       {runnerNeedsUpdate ? (
         <div className="flex items-center justify-between gap-3 border-b border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs">
@@ -759,6 +885,14 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             ? tasks.find((t) => t.id === viewingLog.taskId) || null
             : null
         }
+        providerKind={initialSession.provider || "github"}
+        defaultRepoFullName={initialSession.repo?.fullName}
+        allTaskLogs={
+          viewingLog
+            ? logs.filter((l) => l.taskId === viewingLog.taskId)
+            : []
+        }
+        onSelectLog={setViewingLog}
         onClose={() => setViewingLog(null)}
         onRerunTask={(taskId) => {
           setViewingLog(null);
@@ -770,6 +904,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           setInitialSlotDate(null);
           setEditorOpen(true);
         }}
+        onRunFollowUp={handleRunFollowUp}
+        onToast={addToast}
       />
 
       <SettingsDialog

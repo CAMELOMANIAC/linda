@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createProviderFromSession } from "@/lib/providers/factory";
-import { getSession } from "@/lib/session";
+import { getSession, setSession } from "@/lib/session";
 
 const SECRET_NAME_REGEX = /^[A-Z][A-Z0-9_]{1,63}$/;
 const PutBodySchema = z.object({
@@ -35,6 +35,9 @@ export async function PUT(
     }
     const provider = createProviderFromSession(session);
     await provider.upsertSecret(session.repo, name, parsed.data.value);
+    if (name === "LINDA_GIT_TOKEN" && session.gitlabAutoSyncOAuthToken) {
+      await setSession({ ...session, gitlabAutoSyncOAuthToken: false });
+    }
     return NextResponse.json({ ok: true, name });
   } catch (err) {
     return NextResponse.json(

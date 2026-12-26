@@ -36,7 +36,7 @@ export async function GET(request: Request) {
       provider.listFiles(session.repo, ".linda/pending-batches"),
     ]);
 
-    const logs: LogEntry[] = [];
+    const logsByRunId = new Map<string, LogEntry>();
     for (const file of logFiles) {
       if (!file) continue;
       for (const line of file.content.split(/\r?\n/)) {
@@ -44,13 +44,20 @@ export async function GET(request: Request) {
         if (!trimmed) continue;
         try {
           const parsed = LogEntrySchema.safeParse(JSON.parse(trimmed));
-          if (parsed.success) logs.push(parsed.data);
+          if (parsed.success) {
+            const prev = logsByRunId.get(parsed.data.runId);
+            if (!prev || parsed.data.finishedAt || !prev.finishedAt) {
+              logsByRunId.set(parsed.data.runId, parsed.data);
+            }
+          }
         } catch {
           // Ignore corrupted NDJSON lines
         }
       }
     }
-    logs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    const logs = Array.from(logsByRunId.values()).sort((a, b) =>
+      b.startedAt.localeCompare(a.startedAt)
+    );
 
     const pendingJsonPaths = pendingPaths.filter((p) => p.endsWith(".json"));
     const pendingFiles = await Promise.all(

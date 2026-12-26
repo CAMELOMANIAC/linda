@@ -4,8 +4,17 @@ import {
   LATEST_RUNNER_VERSION,
 } from "../constants";
 import { oneTimeToCron } from "../cron-utils";
-import { generateGitLabCiYaml, generateRunnerScript } from "../runner-template";
-import { LindaConfigSchema, type LindaConfig, type LindaTask } from "../schemas";
+import {
+  generateGitLabCiYaml,
+  generateRunnerScript,
+  mergeGitAttributes,
+} from "../runner-template";
+import {
+  LindaConfigSchema,
+  LindaTaskSchema,
+  type LindaConfig,
+  type LindaTask,
+} from "../schemas";
 import type {
   ActiveRunStatus,
   FileChange,
@@ -194,6 +203,54 @@ export class GitLabCIProvider implements SchedulerProvider {
     return this.toRepoDescriptor(created);
   }
 
+  async ensureGitToken(
+    repo: RepoDescriptor
+  ): Promise<"existing" | "pat" | "project_token" | "oauth_fallback" | "skipped"> {
+    if (!this.accessToken) return "skipped";
+    try {
+      const names = await this.listSecretNames(repo);
+      if (names.includes("LINDA_GIT_TOKEN")) {
+        return "existing";
+      }
+    } catch {
+      // Proceed to attempt storing token
+    }
+
+    if (this.authType === "pat") {
+      await this.upsertSecret(repo, "LINDA_GIT_TOKEN", this.accessToken);
+      return "pat";
+    }
+
+    if (this.authType === "oauth") {
+      const expiresDate = new Date(Date.now() + 364 * 24 * 3600 * 1000);
+      const expiresAt = expiresDate.toISOString().slice(0, 10);
+      try {
+        const { data: created } = await this.request<{ token?: string }>(
+          `/projects/${this.projectId(repo)}/access_tokens`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              name: "linda-runner",
+              scopes: ["api", "write_repository"],
+              access_level: 40,
+              expires_at: expiresAt,
+            }),
+          }
+        );
+        if (created?.token) {
+          await this.upsertSecret(repo, "LINDA_GIT_TOKEN", created.token);
+          return "project_token";
+        }
+      } catch {
+        // Fallback for plans without Project Access Tokens (e.g., GitLab.com Free)
+      }
+      await this.upsertSecret(repo, "LINDA_GIT_TOKEN", this.accessToken);
+      return "oauth_fallback";
+    }
+
+    return "skipped";
+  }
+
   async ensureInitialized(repo: RepoDescriptor, timezone: string): Promise<void> {
     const existing = await this.readFile(repo, ".linda/config.json");
     if (existing) return;
@@ -207,16 +264,12 @@ export class GitLabCIProvider implements SchedulerProvider {
     await this.commitChanges(repo, "chore(linda): initialize workspace", [
       { path: ".linda/config.json", content: JSON.stringify(config, null, 2) + "\n" },
       { path: ".linda/runner.mjs", content: generateRunnerScript() },
+      { path: ".gitattributes", content: mergeGitAttributes() },
       { path: ".gitlab-ci.yml", content: generateGitLabCiYaml(config) },
       { path: ".linda/tasks/.gitkeep", content: "" },
     ]);
 
-    // Store PAT as LINDA_GIT_TOKEN so CI jobs can push outputs back to the repo
-    if (this.authType === "pat" && this.accessToken) {
-      await this.upsertSecret(repo, "LINDA_GIT_TOKEN", this.accessToken).catch(
-        () => {}
-      );
-    }
+    await this.ensureGitToken(repo).catch(() => "skipped");
   }
 
   async readFile(
@@ -422,8 +475,22 @@ export class GitLabCIProvider implements SchedulerProvider {
       nextTask.providerMeta.gitlabScheduleId = null;
     }
 
-    if (nextTask.model.executionMode === "batch") {
-      await this.ensureBatchCollectorSchedule(repo, config).catch(() => {});
+    if (
+      nextTask.model.executionMode === "batch" &&
+      nextTask.enabled &&
+      nextTask.status === "active"
+    ) {
+      await this.ensureBatchCollectorSchedule(repo, config, {
+        createIfMissing: true,
+      }).catch(() => {});
+    } else if (prevTask?.model.executionMode === "batch") {
+      const hasOtherBatch = await this.hasRemainingBatchUsage(repo, nextTask.id);
+      if (!hasOtherBatch) {
+        await this.ensureBatchCollectorSchedule(repo, config, {
+          createIfMissing: false,
+          active: false,
+        }).catch(() => {});
+      }
     }
 
     await this.commitChanges(
@@ -442,15 +509,51 @@ export class GitLabCIProvider implements SchedulerProvider {
     return nextTask;
   }
 
+  private async hasRemainingBatchUsage(
+    repo: RepoDescriptor,
+    excludeTaskId?: string
+  ): Promise<boolean> {
+    const pendingFiles = await this.listFiles(repo, ".linda/pending-batches");
+    if (pendingFiles.some((p) => p.endsWith(".json"))) {
+      return true;
+    }
+    const taskFiles = (await this.listFiles(repo, ".linda/tasks")).filter(
+      (p) =>
+        p.endsWith(".json") &&
+        (!excludeTaskId || p !== `.linda/tasks/${excludeTaskId}.json`)
+    );
+    const contents = await Promise.all(
+      taskFiles.map((p) => this.readFile(repo, p))
+    );
+    for (const file of contents) {
+      if (!file) continue;
+      try {
+        const parsed = LindaTaskSchema.safeParse(JSON.parse(file.content));
+        if (
+          parsed.success &&
+          parsed.data.model.executionMode === "batch" &&
+          parsed.data.enabled &&
+          parsed.data.status === "active"
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore invalid task JSON
+      }
+    }
+    return false;
+  }
+
   async ensureBatchCollectorSchedule(
     repo: RepoDescriptor,
-    config: LindaConfig
+    config: LindaConfig,
+    options?: { createIfMissing?: boolean; active?: boolean }
   ): Promise<void> {
     const interval = config.batchCollector?.intervalMinutes || 30;
     const cron = interval === 60 ? "0 * * * *" : `*/${interval} * * * *`;
     const description = "[Linda] Batch Collector";
     const { data: schedules } = await this.request<
-      Array<{ id: number; description?: string }>
+      Array<{ id: number; description?: string; active?: boolean }>
     >(`/projects/${this.projectId(repo)}/pipeline_schedules?per_page=100`);
     const existing = (schedules || []).find((s) => s.description === description);
 
@@ -464,10 +567,14 @@ export class GitLabCIProvider implements SchedulerProvider {
             ref: repo.defaultBranch || "main",
             cron,
             cron_timezone: config.timezone || "Asia/Seoul",
-            active: true,
+            active: options?.active ?? existing.active ?? false,
           }),
         }
       );
+      return;
+    }
+
+    if (options?.createIfMissing === false) {
       return;
     }
 
@@ -480,7 +587,7 @@ export class GitLabCIProvider implements SchedulerProvider {
           ref: repo.defaultBranch || "main",
           cron,
           cron_timezone: config.timezone || "Asia/Seoul",
-          active: true,
+          active: options?.active ?? false,
         }),
       }
     );
@@ -497,6 +604,16 @@ export class GitLabCIProvider implements SchedulerProvider {
     const scheduleId = task.providerMeta?.gitlabScheduleId;
     if (scheduleId) {
       await this.deleteSchedule(repo, scheduleId);
+    }
+    if (task.model.executionMode === "batch") {
+      const hasOtherBatch = await this.hasRemainingBatchUsage(repo, task.id);
+      if (!hasOtherBatch) {
+        const config = await this.readConfig(repo);
+        await this.ensureBatchCollectorSchedule(repo, config, {
+          createIfMissing: false,
+          active: false,
+        }).catch(() => {});
+      }
     }
     await this.commitChanges(repo, `chore(linda): delete task ${task.id}`, [
       { path: `.linda/tasks/${task.id}.json`, content: null },
@@ -638,5 +755,55 @@ export class GitLabCIProvider implements SchedulerProvider {
       `/projects/${this.projectId(repo)}/variables/${encodeURIComponent(name)}`,
       { method: "DELETE" }
     );
+  }
+
+  private assertValidRepo(repoFullName: string): string {
+    const clean = repoFullName.trim().replace(/^\/+|\/+$/g, "");
+    if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/.test(clean) || clean.includes("..")) {
+      throw new Error("유효하지 않은 저장소 경로입니다.");
+    }
+    return clean;
+  }
+
+  async createIssue(
+    targetRepoFullName: string,
+    input: { title: string; body: string; labels?: string[] }
+  ): Promise<{ number: number; webUrl: string }> {
+    const cleanRepo = this.assertValidRepo(targetRepoFullName);
+    const { data } = await this.request<{ iid: number; web_url: string }>(
+      `/projects/${encodeURIComponent(cleanRepo)}/issues`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          title: input.title,
+          description: input.body,
+          ...(input.labels && input.labels.length > 0
+            ? { labels: input.labels.join(",") }
+            : {}),
+        }),
+      }
+    );
+    return {
+      number: data.iid,
+      webUrl: data.web_url,
+    };
+  }
+
+  async createItemComment(
+    targetRepoFullName: string,
+    input: { number: number; targetKind: "issue" | "pr"; body: string }
+  ): Promise<{ webUrl: string }> {
+    const cleanRepo = this.assertValidRepo(targetRepoFullName);
+    const segment = input.targetKind === "pr" ? "merge_requests" : "issues";
+    const { data } = await this.request<{ id: number }>(
+      `/projects/${encodeURIComponent(cleanRepo)}/${segment}/${input.number}/notes`,
+      {
+        method: "POST",
+        body: JSON.stringify({ body: input.body }),
+      }
+    );
+    return {
+      webUrl: `${this.baseUrl}/${cleanRepo}/-/${segment}/${input.number}#note_${data.id}`,
+    };
   }
 }

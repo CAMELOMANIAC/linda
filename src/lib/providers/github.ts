@@ -8,8 +8,14 @@ import {
   generateGitHubBatchCollectorYaml,
   generateGitHubWorkflowYaml,
   generateRunnerScript,
+  mergeGitAttributes,
 } from "../runner-template";
-import { LindaConfigSchema, type LindaConfig, type LindaTask } from "../schemas";
+import {
+  LindaConfigSchema,
+  LindaTaskSchema,
+  type LindaConfig,
+  type LindaTask,
+} from "../schemas";
 import type {
   ActiveRunStatus,
   FileChange,
@@ -213,10 +219,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
     await this.commitChanges(repo, "chore(linda): initialize workspace", [
       { path: ".linda/config.json", content: JSON.stringify(config, null, 2) + "\n" },
       { path: ".linda/runner.mjs", content: generateRunnerScript() },
-      {
-        path: ".github/workflows/linda-batch-collector.yml",
-        content: generateGitHubBatchCollectorYaml(config),
-      },
+      { path: ".gitattributes", content: mergeGitAttributes() },
       { path: ".linda/tasks/.gitkeep", content: "" },
       { path: "outputs/.gitkeep", content: "" },
     ]);
@@ -367,13 +370,77 @@ export class GitHubActionsProvider implements SchedulerProvider {
     }
   }
 
+  async setWorkflowEnabled(
+    repo: RepoDescriptor,
+    workflowFile: string,
+    enabled: boolean
+  ): Promise<void> {
+    const action = enabled ? "enable" : "disable";
+    await this.request(
+      `/repos/${repo.fullName}/actions/workflows/${encodeURIComponent(
+        workflowFile
+      )}/${action}`,
+      { method: "PUT" }
+    );
+  }
+
+  private async loadAllTasks(repo: RepoDescriptor): Promise<LindaTask[]> {
+    const taskFiles = (await this.listFiles(repo, ".linda/tasks")).filter((p) =>
+      p.endsWith(".json")
+    );
+    const contents = await Promise.all(
+      taskFiles.map((p) => this.readFile(repo, p))
+    );
+    const tasks: LindaTask[] = [];
+    for (const file of contents) {
+      if (!file) continue;
+      try {
+        const parsed = LindaTaskSchema.safeParse(JSON.parse(file.content));
+        if (parsed.success) {
+          tasks.push(parsed.data);
+        }
+      } catch {
+        // Ignore invalid task JSON
+      }
+    }
+    return tasks;
+  }
+
+  private async hasRemainingBatchUsage(
+    repo: RepoDescriptor,
+    excludeTaskId?: string
+  ): Promise<boolean> {
+    const pendingFiles = await this.listFiles(repo, ".linda/pending-batches");
+    if (pendingFiles.some((p) => p.endsWith(".json"))) {
+      return true;
+    }
+    const tasks = await this.loadAllTasks(repo);
+    return tasks.some(
+      (t) =>
+        (!excludeTaskId || t.id !== excludeTaskId) &&
+        t.model.executionMode === "batch" &&
+        t.enabled &&
+        t.status === "active"
+    );
+  }
+
   async upsertTask(
     repo: RepoDescriptor,
     task: LindaTask,
     prevTask?: LindaTask
   ): Promise<LindaTask> {
-    const config = await this.readConfig(repo);
-    const workflowYaml = generateGitHubWorkflowYaml(task, config);
+    const [config, existingTasks] = await Promise.all([
+      this.readConfig(repo),
+      this.loadAllTasks(repo),
+    ]);
+    const allTasks = [
+      ...existingTasks.filter((t) => t.id !== task.id),
+      task,
+    ];
+    const tasksById = new Map<string, LindaTask>(allTasks.map((t) => [t.id, t]));
+    const workflowYaml = generateGitHubWorkflowYaml(task, config, allTasks);
+    const collectorPath = ".github/workflows/linda-batch-collector.yml";
+    const collectorFile = "linda-batch-collector.yml";
     const changes: FileChange[] = [
       {
         path: `.linda/tasks/${task.id}.json`,
@@ -385,13 +452,88 @@ export class GitHubActionsProvider implements SchedulerProvider {
       },
     ];
 
-    if (task.model.executionMode === "batch") {
-      const collectorPath = ".github/workflows/linda-batch-collector.yml";
+    let createdCollector = false;
+    let disableCollectorAfterCommit = false;
+    let collectorTouched = false;
+
+    if (
+      task.model.executionMode === "batch" &&
+      task.enabled &&
+      task.status === "active"
+    ) {
       const existingCollector = await this.readFile(repo, collectorPath);
       if (!existingCollector) {
         changes.push({
           path: collectorPath,
-          content: generateGitHubBatchCollectorYaml(config),
+          content: generateGitHubBatchCollectorYaml(config, allTasks),
+        });
+        createdCollector = true;
+        collectorTouched = true;
+      }
+    } else if (prevTask?.model.executionMode === "batch") {
+      const hasOtherBatch = await this.hasRemainingBatchUsage(repo, task.id);
+      if (!hasOtherBatch) {
+        if (task.model.executionMode !== "batch") {
+          const existingCollector = await this.readFile(repo, collectorPath);
+          if (existingCollector) {
+            changes.push({ path: collectorPath, content: null });
+            collectorTouched = true;
+          }
+        } else {
+          disableCollectorAfterCommit = true;
+        }
+      }
+    }
+
+    const webhookChanged =
+      prevTask?.notifications?.overrideWebhookSecretName !==
+      task.notifications?.overrideWebhookSecretName;
+    const hasOverrideWebhook = Boolean(
+      task.notifications?.overrideWebhookSecretName
+    );
+    const shouldSyncAncestors =
+      (task.trigger.type === "after_task" &&
+        (hasOverrideWebhook || webhookChanged)) ||
+      (prevTask?.trigger.type === "after_task" &&
+        prevTask.trigger.parentTaskId !== task.trigger.parentTaskId);
+
+    if (shouldSyncAncestors) {
+      const visited = new Set<string>([task.id]);
+      const queue: string[] = [];
+      if (task.trigger.type === "after_task" && task.trigger.parentTaskId) {
+        queue.push(task.trigger.parentTaskId);
+      }
+      if (
+        prevTask?.trigger.type === "after_task" &&
+        prevTask.trigger.parentTaskId
+      ) {
+        queue.push(prevTask.trigger.parentTaskId);
+      }
+      while (queue.length > 0) {
+        const parentId = queue.shift()!;
+        if (visited.has(parentId)) continue;
+        visited.add(parentId);
+        const parentTask = tasksById.get(parentId);
+        if (!parentTask) continue;
+        changes.push({
+          path: `.github/workflows/linda-${parentTask.id}.yml`,
+          content: generateGitHubWorkflowYaml(parentTask, config, allTasks),
+        });
+        if (
+          parentTask.trigger.type === "after_task" &&
+          parentTask.trigger.parentTaskId
+        ) {
+          queue.push(parentTask.trigger.parentTaskId);
+        }
+      }
+    }
+
+    if (!collectorTouched && (hasOverrideWebhook || webhookChanged)) {
+      const existingCollector = await this.readFile(repo, collectorPath);
+      if (existingCollector) {
+        changes.push({
+          path: collectorPath,
+          content: generateGitHubBatchCollectorYaml(config, allTasks),
         });
       }
     }
@@ -401,6 +543,16 @@ export class GitHubActionsProvider implements SchedulerProvider {
       : `feat(linda): create task ${task.id}`;
 
     await this.commitChanges(repo, message, changes);
+
+    if (createdCollector) {
+      const pendingFiles = await this.listFiles(repo, ".linda/pending-batches");
+      if (!pendingFiles.some((p) => p.endsWith(".json"))) {
+        await this.setWorkflowEnabled(repo, collectorFile, false).catch(() => {});
+      }
+    } else if (disableCollectorAfterCommit) {
+      await this.setWorkflowEnabled(repo, collectorFile, false).catch(() => {});
+    }
+
     return task;
   }
 
@@ -412,6 +564,16 @@ export class GitHubActionsProvider implements SchedulerProvider {
     ];
     if (wfExists) {
       changes.push({ path: wfPath, content: null });
+    }
+    if (task.model.executionMode === "batch") {
+      const hasOtherBatch = await this.hasRemainingBatchUsage(repo, task.id);
+      if (!hasOtherBatch) {
+        const collectorPath = ".github/workflows/linda-batch-collector.yml";
+        const existingCollector = await this.readFile(repo, collectorPath);
+        if (existingCollector) {
+          changes.push({ path: collectorPath, content: null });
+        }
+      }
     }
     await this.commitChanges(repo, `chore(linda): delete task ${task.id}`, changes);
   }
@@ -521,6 +683,8 @@ export class GitHubActionsProvider implements SchedulerProvider {
         [{ path: wfPath, content: generateGitHubBatchCollectorYaml(config) }]
       );
       restored = true;
+    } else {
+      await this.setWorkflowEnabled(repo, wfFile, true).catch(() => {});
     }
 
     const attempts = restored ? 3 : 2;
@@ -536,6 +700,9 @@ export class GitHubActionsProvider implements SchedulerProvider {
       } catch (err) {
         const status = (err as { status?: number } | null)?.status;
         if (status !== 404 && status !== 422) throw err;
+        if (status === 422) {
+          await this.setWorkflowEnabled(repo, wfFile, true).catch(() => {});
+        }
         if (!restored) {
           const config = await this.readConfig(repo);
           await this.commitChanges(
@@ -639,5 +806,50 @@ export class GitHubActionsProvider implements SchedulerProvider {
       `/repos/${repo.fullName}/actions/secrets/${encodeURIComponent(name)}`,
       { method: "DELETE" }
     );
+  }
+
+  private assertValidRepo(repoFullName: string): string {
+    const clean = repoFullName.trim().replace(/^\/+|\/+$/g, "");
+    if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/.test(clean) || clean.includes("..")) {
+      throw new Error("유효하지 않은 저장소 경로입니다.");
+    }
+    return clean;
+  }
+
+  async createIssue(
+    targetRepoFullName: string,
+    input: { title: string; body: string; labels?: string[] }
+  ): Promise<{ number: number; webUrl: string }> {
+    const cleanRepo = this.assertValidRepo(targetRepoFullName);
+    const { data } = await this.request<{ number: number; html_url: string }>(
+      `/repos/${cleanRepo}/issues`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          title: input.title,
+          body: input.body,
+          ...(input.labels && input.labels.length > 0 ? { labels: input.labels } : {}),
+        }),
+      }
+    );
+    return {
+      number: data.number,
+      webUrl: data.html_url,
+    };
+  }
+
+  async createItemComment(
+    targetRepoFullName: string,
+    input: { number: number; targetKind: "issue" | "pr"; body: string }
+  ): Promise<{ webUrl: string }> {
+    const cleanRepo = this.assertValidRepo(targetRepoFullName);
+    const { data } = await this.request<{ html_url: string }>(
+      `/repos/${cleanRepo}/issues/${input.number}/comments`,
+      {
+        method: "POST",
+        body: JSON.stringify({ body: input.body }),
+      }
+    );
+    return { webUrl: data.html_url };
   }
 }

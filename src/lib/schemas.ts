@@ -29,6 +29,7 @@ export const GitCommitsContextSourceSchema = z.object({
   provider: z.enum(["github", "gitlab"]).default("github"),
   repo: z.string().min(1, "대상 저장소를 선택하세요.").max(200),
   branch: z.string().max(120).optional(),
+  sinceMode: z.enum(["hours", "last_run"]).default("hours"),
   sinceHours: z.number().int().min(1).max(720).default(24),
   maxCommits: z.number().int().min(1).max(30).default(10),
   includeDiff: z.boolean().default(true),
@@ -37,15 +38,32 @@ export const GitCommitsContextSourceSchema = z.object({
   label: z.string().min(1).max(80).optional(),
 });
 
+export const GitItemsContextSourceSchema = z.object({
+  type: z.literal("git_items"),
+  provider: z.enum(["github", "gitlab"]).default("github"),
+  repo: z.string().min(1, "대상 저장소를 선택하세요.").max(200),
+  itemKind: z.enum(["both", "issues", "prs"]).default("both"),
+  state: z.enum(["open", "closed", "all"]).default("open"),
+  labels: z.string().max(200).optional(),
+  sinceMode: z.enum(["hours", "last_run"]).default("last_run"),
+  sinceHours: z.number().int().min(1).max(720).default(72),
+  maxItems: z.number().int().min(1).max(30).default(15),
+  includeComments: z.boolean().default(false),
+  baseUrl: z.string().url().optional(),
+  label: z.string().min(1).max(80).optional(),
+});
+
 export const ContextSourceSchema = z.discriminatedUnion("type", [
   UrlContextSourceSchema,
   RssContextSourceSchema,
   GitCommitsContextSourceSchema,
+  GitItemsContextSourceSchema,
 ]);
 export type ContextSource = z.infer<typeof ContextSourceSchema>;
 export type GitCommitsContextSource = z.infer<
   typeof GitCommitsContextSourceSchema
 >;
+export type GitItemsContextSource = z.infer<typeof GitItemsContextSourceSchema>;
 
 export const TaskTriggerSchema = z.object({
   type: z.enum(["schedule", "after_task"]),
@@ -136,7 +154,7 @@ export type CustomEndpoint = z.infer<typeof CustomEndpointSchema>;
 
 export const LindaConfigSchema = z.object({
   schemaVersion: z.number().int().default(1),
-  runnerVersion: z.string().default("0.3.0"),
+  runnerVersion: z.string().default("0.6.0"),
   timezone: z.string().default("Asia/Seoul"),
   defaultModel: z
     .object({
@@ -156,6 +174,17 @@ export const LindaConfigSchema = z.object({
     })
     .default({
       intervalMinutes: 30,
+    }),
+  budget: z
+    .object({
+      monthlyLimitUsd: z.number().min(0).max(10000).nullable().default(null),
+      warnThresholdPct: z.number().int().min(10).max(100).default(80),
+      pauseOnExceed: z.boolean().default(false),
+    })
+    .default({
+      monthlyLimitUsd: null,
+      warnThresholdPct: 80,
+      pauseOnExceed: false,
     }),
   notifications: z
     .object({

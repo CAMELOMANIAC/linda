@@ -24,6 +24,7 @@ import {
   ListTodo,
   Loader2,
   RefreshCw,
+  Search,
   XCircle,
 } from "lucide-react";
 import { describeSchedule } from "@/lib/cron-utils";
@@ -71,6 +72,8 @@ export function Sidebar({
     startOfMonth(selectedDate)
   );
   const [tab, setTab] = useState<"tasks" | "inbox">("tasks");
+  const [inboxQuery, setInboxQuery] = useState("");
+  const [inboxTaskFilter, setInboxTaskFilter] = useState("all");
 
   const monthDays = useMemo(() => {
     const start = startOfWeek(startOfMonth(miniMonth), { weekStartsOn: 0 });
@@ -82,6 +85,21 @@ export function Sidebar({
     () => logs.filter((l) => l.status === "failure").length,
     [logs]
   );
+
+  const filteredLogs = useMemo(() => {
+    const q = inboxQuery.trim().toLowerCase();
+    return logs.filter((l) => {
+      if (inboxTaskFilter !== "all" && l.taskId !== inboxTaskFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        l.taskTitle.toLowerCase().includes(q) ||
+        l.modelId.toLowerCase().includes(q) ||
+        (l.error || "").toLowerCase().includes(q)
+      );
+    });
+  }, [logs, inboxQuery, inboxTaskFilter]);
 
   const today = new Date();
 
@@ -313,12 +331,41 @@ export function Sidebar({
               </div>
             ) : null}
 
-            {logs.length === 0 && pendingBatches.length === 0 ? (
+            {logs.length > 0 ? (
+              <div className="space-y-1.5 pb-1">
+                <div className="relative">
+                  <Search className="h-3.5 w-3.5 linda-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={inboxQuery}
+                    onChange={(e) => setInboxQuery(e.target.value)}
+                    placeholder="결과 검색 (제목, 모델, 오류)..."
+                    className="w-full rounded-lg border linda-border linda-panel pl-8 pr-2.5 py-1.5 text-[11px] outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <select
+                  value={inboxTaskFilter}
+                  onChange={(e) => setInboxTaskFilter(e.target.value)}
+                  className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1 text-[11px] outline-none focus:border-indigo-500"
+                >
+                  <option value="all">전체 작업 ({logs.length})</option>
+                  {tasks.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+
+            {filteredLogs.length === 0 && pendingBatches.length === 0 ? (
               <p className="p-4 text-center text-xs linda-muted">
-                아직 실행된 결과물이 없습니다.
+                {logs.length === 0
+                  ? "아직 실행된 결과물이 없습니다."
+                  : "검색 조건에 맞는 실행 결과가 없습니다."}
               </p>
             ) : (
-              logs.slice(0, 30).map((log) => (
+              filteredLogs.slice(0, 50).map((log) => (
                 <button
                   key={log.runId}
                   type="button"

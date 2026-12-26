@@ -7,6 +7,7 @@ import {
   Bell,
   ChevronDown,
   GitBranch,
+  GitPullRequest,
   Globe,
   Link2,
   Loader2,
@@ -26,6 +27,7 @@ import type {
   ContextSource,
   ExecutionMode,
   GitCommitsContextSource,
+  GitItemsContextSource,
   LindaConfig,
   LindaTask,
 } from "@/lib/schemas";
@@ -242,7 +244,9 @@ export function TaskEditorDrawer({
 
   useEffect(() => {
     if (!open || repos.length > 0) return;
-    const hasGitSource = sources.some((s) => s.type === "git_commits");
+    const hasGitSource = sources.some(
+      (s) => s.type === "git_commits" || s.type === "git_items"
+    );
     if (!hasGitSource) return;
     setLoadingRepos(true);
     fetch("/api/workspace/repos")
@@ -390,7 +394,7 @@ export function TaskEditorDrawer({
       },
       contextSources: sources
         .filter((s) =>
-          s.type === "git_commits"
+          s.type === "git_commits" || s.type === "git_items"
             ? s.repo.trim().length > 0
             : s.url.trim().length > 0
         )
@@ -403,11 +407,19 @@ export function TaskEditorDrawer({
                 label: s.label?.trim() || undefined,
                 baseUrl: s.baseUrl?.trim() || undefined,
               }
-            : {
-                ...s,
-                url: s.url.trim(),
-                label: s.label?.trim() || undefined,
-              }
+            : s.type === "git_items"
+              ? {
+                  ...s,
+                  repo: s.repo.trim(),
+                  labels: s.labels?.trim() || undefined,
+                  label: s.label?.trim() || undefined,
+                  baseUrl: s.baseUrl?.trim() || undefined,
+                }
+              : {
+                  ...s,
+                  url: s.url.trim(),
+                  label: s.label?.trim() || undefined,
+                }
         ),
       mentionOptions: editingTask?.mentionOptions || {
         maxCharsPerMention: 24000,
@@ -1019,6 +1031,7 @@ export function TaskEditorDrawer({
                         type: "git_commits",
                         provider: gitProv,
                         repo: repos[0]?.fullName || "",
+                        sinceMode: "last_run",
                         sinceHours: 24,
                         maxCommits: 10,
                         includeDiff: true,
@@ -1033,6 +1046,32 @@ export function TaskEditorDrawer({
                   >
                     <GitBranch className="h-3.5 w-3.5" />
                     Git 커밋(diff) 추가
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const gitProv: "github" | "gitlab" =
+                        providerKind === "gitlab" ? "gitlab" : "github";
+                      const newSrc: GitItemsContextSource = {
+                        type: "git_items",
+                        provider: gitProv,
+                        repo: repos[0]?.fullName || "",
+                        itemKind: "both",
+                        state: "open",
+                        sinceMode: "last_run",
+                        sinceHours: 72,
+                        maxItems: 15,
+                        includeComments: false,
+                        ...(gitProv === "gitlab" && sessionBaseUrl
+                          ? { baseUrl: sessionBaseUrl }
+                          : {}),
+                      };
+                      setSources((prev) => [...prev, newSrc]);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                  >
+                    <GitPullRequest className="h-3.5 w-3.5" />
+                    Git 이슈·PR
                   </button>
                   <button
                     type="button"
@@ -1150,21 +1189,36 @@ export function TaskEditorDrawer({
                       <label className="inline-flex items-center gap-1.5">
                         <span className="text-[11px] linda-muted">범위</span>
                         <select
-                          value={src.sinceHours}
+                          value={
+                            src.sinceMode === "last_run"
+                              ? "last_run"
+                              : String(src.sinceHours)
+                          }
                           onChange={(e) => {
                             const next = [...sources];
-                            next[idx] = {
-                              ...src,
-                              sinceHours: Number(e.target.value),
-                            };
+                            if (e.target.value === "last_run") {
+                              next[idx] = {
+                                ...src,
+                                sinceMode: "last_run",
+                              };
+                            } else {
+                              next[idx] = {
+                                ...src,
+                                sinceMode: "hours",
+                                sinceHours: Number(e.target.value),
+                              };
+                            }
                             setSources(next);
                           }}
                           className="rounded-md border linda-border linda-panel px-2 py-1 text-[11px]"
                         >
-                          <option value={24}>최근 24시간</option>
-                          <option value={48}>최근 48시간</option>
-                          <option value={72}>최근 72시간</option>
-                          <option value={168}>최근 7일</option>
+                          <option value="last_run">
+                            마지막 성공 실행 이후 (권장)
+                          </option>
+                          <option value="24">최근 24시간</option>
+                          <option value="48">최근 48시간</option>
+                          <option value="72">최근 72시간</option>
+                          <option value="168">최근 7일</option>
                         </select>
                       </label>
                       <label className="inline-flex items-center gap-1.5">
@@ -1204,11 +1258,253 @@ export function TaskEditorDrawer({
                       </label>
                     </div>
 
+                    {src.sinceMode === "last_run" ? (
+                      <p className="text-[10px] linda-muted">
+                        주말·휴일을 건너뛰어도 이전 성공 실행 이후 커밋을 누락 없이
+                        수집합니다 (첫 실행 시 최근 24시간).
+                      </p>
+                    ) : null}
+
                     {providerKind !== "demo" &&
                     !secretNames.includes("LINDA_GIT_TOKEN") ? (
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
                         <span>
                           Private 저장소 커밋을 읽으려면{" "}
+                          <code className="font-mono font-semibold">
+                            LINDA_GIT_TOKEN
+                          </code>{" "}
+                          시크릿이 필요합니다.
+                        </span>
+                        <button
+                          type="button"
+                          disabled={syncingGitToken}
+                          onClick={async () => {
+                            setSyncingGitToken(true);
+                            try {
+                              const res = await fetch(
+                                "/api/secrets/sync-git-token",
+                                { method: "POST" }
+                              );
+                              if (!res.ok) {
+                                const data = await res.json().catch(() => ({}));
+                                throw new Error(
+                                  data.error || "토큰 동기화에 실패했습니다."
+                                );
+                              }
+                              onSecretSaved?.("LINDA_GIT_TOKEN");
+                            } catch (err) {
+                              setError(
+                                err instanceof Error
+                                  ? err.message
+                                  : "LINDA_GIT_TOKEN 등록 실패"
+                              );
+                            } finally {
+                              setSyncingGitToken(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-amber-500 disabled:opacity-60 cursor-pointer shrink-0"
+                        >
+                          {syncingGitToken ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : null}
+                          현재 Git 토큰으로 원클릭 등록
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : src.type === "git_items" ? (
+                  <div
+                    key={idx}
+                    className="rounded-xl border linda-border linda-elevated p-3 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-600 dark:text-sky-400">
+                        <GitPullRequest className="h-3.5 w-3.5" />
+                        Git 이슈 &amp; {src.provider === "gitlab" ? "MR" : "PR"} ({src.provider})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSources((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label="소스 제거"
+                        className="p-1 linda-muted hover:text-rose-500 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div className="sm:col-span-2">
+                        <label className="block text-[10px] linda-muted mb-1">
+                          대상 저장소
+                        </label>
+                        {repos.length > 0 && !manualRepoIndexes[idx] ? (
+                          <select
+                            value={
+                              repos.some((r) => r.fullName === src.repo)
+                                ? src.repo
+                                : "__manual__"
+                            }
+                            onChange={(e) => {
+                              const next = [...sources];
+                              if (e.target.value === "__manual__") {
+                                setManualRepoIndexes((prev) => ({
+                                  ...prev,
+                                  [idx]: true,
+                                }));
+                              } else {
+                                next[idx] = { ...src, repo: e.target.value };
+                                setSources(next);
+                              }
+                            }}
+                            className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                          >
+                            <option value="">저장소 선택...</option>
+                            {repos.map((r) => (
+                              <option key={r.fullName} value={r.fullName}>
+                                {r.fullName}
+                                {r.private ? " (private)" : ""}
+                              </option>
+                            ))}
+                            <option value="__manual__">
+                              직접 입력 (owner/repo)...
+                            </option>
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            value={src.repo}
+                            onChange={(e) => {
+                              const next = [...sources];
+                              next[idx] = { ...src, repo: e.target.value };
+                              setSources(next);
+                            }}
+                            placeholder={
+                              loadingRepos
+                                ? "저장소 목록 불러오는 중..."
+                                : "owner/repo 또는 group/project"
+                            }
+                            className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                          />
+                        )}
+                      </div>
+                      <div>
+                        <label className="block text-[10px] linda-muted mb-1">
+                          라벨 필터 (선택)
+                        </label>
+                        <input
+                          type="text"
+                          value={src.labels || ""}
+                          onChange={(e) => {
+                            const next = [...sources];
+                            next[idx] = { ...src, labels: e.target.value };
+                            setSources(next);
+                          }}
+                          placeholder="bug, urgent"
+                          className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                      <select
+                        value={src.itemKind}
+                        onChange={(e) => {
+                          const next = [...sources];
+                          next[idx] = {
+                            ...src,
+                            itemKind: e.target.value as "both" | "issues" | "prs",
+                          };
+                          setSources(next);
+                        }}
+                        className="rounded-md border linda-border linda-panel px-2 py-1 text-[11px]"
+                      >
+                        <option value="both">이슈 + PR/MR</option>
+                        <option value="issues">이슈만</option>
+                        <option value="prs">PR/MR만</option>
+                      </select>
+                      <select
+                        value={src.state}
+                        onChange={(e) => {
+                          const next = [...sources];
+                          next[idx] = {
+                            ...src,
+                            state: e.target.value as "open" | "closed" | "all",
+                          };
+                          setSources(next);
+                        }}
+                        className="rounded-md border linda-border linda-panel px-2 py-1 text-[11px]"
+                      >
+                        <option value="open">열림</option>
+                        <option value="closed">닫힘</option>
+                        <option value="all">전체</option>
+                      </select>
+                      <select
+                        value={
+                          src.sinceMode === "last_run"
+                            ? "last_run"
+                            : String(src.sinceHours)
+                        }
+                        onChange={(e) => {
+                          const next = [...sources];
+                          if (e.target.value === "last_run") {
+                            next[idx] = { ...src, sinceMode: "last_run" };
+                          } else {
+                            next[idx] = {
+                              ...src,
+                              sinceMode: "hours",
+                              sinceHours: Number(e.target.value),
+                            };
+                          }
+                          setSources(next);
+                        }}
+                        className="rounded-md border linda-border linda-panel px-2 py-1 text-[11px]"
+                      >
+                        <option value="last_run">마지막 성공 이후</option>
+                        <option value="24">최근 24시간</option>
+                        <option value="72">최근 72시간</option>
+                        <option value="168">최근 7일</option>
+                      </select>
+                      <select
+                        value={src.maxItems}
+                        onChange={(e) => {
+                          const next = [...sources];
+                          next[idx] = {
+                            ...src,
+                            maxItems: Number(e.target.value),
+                          };
+                          setSources(next);
+                        }}
+                        className="rounded-md border linda-border linda-panel px-2 py-1 text-[11px]"
+                      >
+                        <option value={5}>5건</option>
+                        <option value={15}>15건</option>
+                        <option value={30}>30건</option>
+                      </select>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={src.includeComments}
+                          onChange={(e) => {
+                            const next = [...sources];
+                            next[idx] = {
+                              ...src,
+                              includeComments: e.target.checked,
+                            };
+                            setSources(next);
+                          }}
+                          className="h-3.5 w-3.5"
+                        />
+                        <span className="text-[11px]">최신 코멘트 포함</span>
+                      </label>
+                    </div>
+
+                    {providerKind !== "demo" &&
+                    !secretNames.includes("LINDA_GIT_TOKEN") ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                        <span>
+                          Private 저장소 이슈/PR을 읽으려면{" "}
                           <code className="font-mono font-semibold">
                             LINDA_GIT_TOKEN
                           </code>{" "}

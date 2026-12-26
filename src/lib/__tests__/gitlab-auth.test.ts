@@ -1,0 +1,265 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { GitLabCIProvider } from "../providers/gitlab";
+import type { RepoDescriptor } from "../providers/types";
+import {
+  GITLAB_TOKEN_REFRESH_BUFFER_MS,
+  refreshGitLabOAuthSession,
+  type LindaSession,
+} from "../session";
+
+const DEMO_REPO: RepoDescriptor = {
+  owner: "alice",
+  name: "linda-workspace",
+  fullName: "alice/linda-workspace",
+  projectId: 42,
+  defaultBranch: "main",
+  private: true,
+  webUrl: "https://gitlab.example.com/alice/linda-workspace",
+};
+
+function makeOAuthSession(overrides: Partial<LindaSession> = {}): LindaSession {
+  return {
+    provider: "gitlab",
+    authType: "oauth",
+    baseUrl: "https://gitlab.example.com",
+    accessToken: "old-access-token",
+    refreshToken: "old-refresh-token",
+    tokenExpiresAt: Date.now() + 60_000, // Expiring within 5 min buffer
+    gitlabAutoSyncOAuthToken: false,
+    user: { id: "1", username: "alice" },
+    repo: DEMO_REPO,
+    createdAt: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+describe("GitLab OAuth token refresh & LINDA_GIT_TOKEN provisioning", () => {
+  const originalClientId = process.env.GITLAB_CLIENT_ID;
+  const originalClientSecret = process.env.GITLAB_CLIENT_SECRET;
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    process.env.GITLAB_CLIENT_ID = "gl-client-id";
+    process.env.GITLAB_CLIENT_SECRET = "gl-client-secret";
+  });
+
+  afterEach(() => {
+    process.env.GITLAB_CLIENT_ID = originalClientId;
+    process.env.GITLAB_CLIENT_SECRET = originalClientSecret;
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("skips refresh when token has more than 5 minutes remaining", async () => {
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const session = makeOAuthSession({
+      tokenExpiresAt: Date.now() + GITLAB_TOKEN_REFRESH_BUFFER_MS + 60_000,
+    });
+    const result = await refreshGitLabOAuthSession(session);
+    expect(result).toBe(session);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refreshes expiring token, rotates refreshToken, and skips LINDA_GIT_TOKEN sync when autoSync is false", async () => {
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(
+        JSON.stringify({
+          access_token: "new-access-token",
+          refresh_token: "new-refresh-token",
+          expires_in: 7200,
+          created_at: Math.floor(Date.now() / 1000),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await refreshGitLabOAuthSession(makeOAuthSession());
+    expect(result).not.toBeNull();
+    expect(result?.accessToken).toBe("new-access-token");
+    expect(result?.refreshToken).toBe("new-refresh-token");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "https://gitlab.example.com/oauth/token"
+    );
+  });
+
+  it("deduplicates concurrent refresh requests into a single OAuth token HTTP call", async () => {
+    let resolveToken!: (res: Response) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveToken = resolve;
+        })
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const session = makeOAuthSession({ refreshToken: "shared-rotating-token" });
+    const p1 = refreshGitLabOAuthSession(session);
+    const p2 = refreshGitLabOAuthSession(session);
+    const p3 = refreshGitLabOAuthSession(session);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    resolveToken(
+      new Response(
+        JSON.stringify({
+          access_token: "deduped-access",
+          refresh_token: "deduped-refresh",
+          expires_in: 7200,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(r1?.accessToken).toBe("deduped-access");
+    expect(r2?.accessToken).toBe("deduped-access");
+    expect(r3?.accessToken).toBe("deduped-access");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns null on 401 invalid_grant and preserves session on transient 503", async () => {
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ error: "invalid_grant" }), { status: 401 })
+    ) as unknown as typeof fetch;
+    const revoked = await refreshGitLabOAuthSession(
+      makeOAuthSession({ refreshToken: "revoked-token" })
+    );
+    expect(revoked).toBeNull();
+
+    globalThis.fetch = vi.fn(async () =>
+      new Response("Service Unavailable", { status: 503 })
+    ) as unknown as typeof fetch;
+    const transientSession = makeOAuthSession({ refreshToken: "transient-token" });
+    const preserved = await refreshGitLabOAuthSession(transientSession);
+    expect(preserved).toBe(transientSession);
+  });
+
+  it("syncs LINDA_GIT_TOKEN variable when gitlabAutoSyncOAuthToken is true", async () => {
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        method: init?.method,
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      if (String(url).endsWith("/oauth/token")) {
+        return new Response(
+          JSON.stringify({
+            access_token: "synced-access-token",
+            refresh_token: "synced-refresh-token",
+            expires_in: 7200,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const result = await refreshGitLabOAuthSession(
+      makeOAuthSession({
+        refreshToken: "autosync-token",
+        gitlabAutoSyncOAuthToken: true,
+      })
+    );
+    expect(result?.accessToken).toBe("synced-access-token");
+    expect(calls).toHaveLength(2);
+    expect(calls[1].url).toBe(
+      "https://gitlab.example.com/api/v4/projects/42/variables/LINDA_GIT_TOKEN"
+    );
+    expect(calls[1].method).toBe("PUT");
+    expect(calls[1].body).toContain("synced-access-token");
+  });
+
+  it("ensureGitToken preserves existing LINDA_GIT_TOKEN", async () => {
+    const fetchMock = vi.fn(async (url: RequestInfo | URL) => {
+      if (String(url).includes("/variables?")) {
+        return new Response(JSON.stringify([{ key: "LINDA_GIT_TOKEN" }]), {
+          status: 200,
+        });
+      }
+      throw new Error(`Unexpected call: ${url}`);
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const provider = new GitLabCIProvider({
+      accessToken: "oauth-token",
+      authType: "oauth",
+      baseUrl: "https://gitlab.example.com",
+    });
+    const mode = await provider.ensureGitToken(DEMO_REPO);
+    expect(mode).toBe("existing");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("ensureGitToken provisions a Project Access Token when allowed", async () => {
+    const savedVars: Array<{ key: string; value: string }> = [];
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/variables?")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (u.endsWith("/access_tokens") && init?.method === "POST") {
+        return new Response(JSON.stringify({ token: "glpat-project-runner" }), {
+          status: 201,
+        });
+      }
+      if (u.endsWith("/variables") && init?.method === "POST") {
+        savedVars.push(JSON.parse(String(init.body)));
+        return new Response("{}", { status: 201 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const provider = new GitLabCIProvider({
+      accessToken: "oauth-token",
+      authType: "oauth",
+      baseUrl: "https://gitlab.example.com",
+    });
+    const mode = await provider.ensureGitToken(DEMO_REPO);
+    expect(mode).toBe("project_token");
+    expect(savedVars).toEqual([
+      expect.objectContaining({
+        key: "LINDA_GIT_TOKEN",
+        value: "glpat-project-runner",
+      }),
+    ]);
+  });
+
+  it("ensureGitToken falls back to OAuth access token when Project Access Token creation returns 403", async () => {
+    const savedVars: Array<{ key: string; value: string }> = [];
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/variables?")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (u.endsWith("/access_tokens") && init?.method === "POST") {
+        return new Response(JSON.stringify({ message: "403 Forbidden" }), {
+          status: 403,
+        });
+      }
+      if (u.endsWith("/variables") && init?.method === "POST") {
+        savedVars.push(JSON.parse(String(init.body)));
+        return new Response("{}", { status: 201 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const provider = new GitLabCIProvider({
+      accessToken: "oauth-fallback-token",
+      authType: "oauth",
+      baseUrl: "https://gitlab.example.com",
+    });
+    const mode = await provider.ensureGitToken(DEMO_REPO);
+    expect(mode).toBe("oauth_fallback");
+    expect(savedVars).toEqual([
+      expect.objectContaining({
+        key: "LINDA_GIT_TOKEN",
+        value: "oauth-fallback-token",
+      }),
+    ]);
+  });
+});

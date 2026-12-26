@@ -66,4 +66,14 @@ export interface SchedulerProvider {
   listSecretNames(repo: RepoDescriptor): Promise<string[]>;
   upsertSecret(repo: RepoDescriptor, name: string, value: string): Promise<void>;
   deleteSecret(repo: RepoDescriptor, name: string): Promise<void>;
+
+  // Write-back actions (Issues / PR & MR comments)
+  createIssue(
+    targetRepoFullName: string,
+    input: { title: string; body: string; labels?: string[] }
+  ): Promise<{ number: number; webUrl: string }>;
+  createItemComment(
+    targetRepoFullName: string,
+    input: { number: number; targetKind: "issue" | "pr"; body: string }
+  ): Promise<{ webUrl: string }>;
 }
