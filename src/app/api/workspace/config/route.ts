@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 import { createProviderFromSession } from "@/lib/providers/factory";
 import { GitLabCIProvider } from "@/lib/providers/gitlab";
+import { loadAllTasks } from "@/lib/providers/workspace-store";
 import {
   generateGitHubBatchCollectorYaml,
   generateGitHubWorkflowYaml,
   generateGitLabCiYaml,
 } from "@/lib/runner-template";
-import { LindaConfigSchema, LindaTaskSchema, type LindaTask } from "@/lib/schemas";
+import { LindaConfigSchema } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
 
 export async function PUT(request: Request) {
@@ -41,31 +42,7 @@ export async function PUT(request: Request) {
         ),
         provider.listTasks
           ? provider.listTasks(session.repo)
-          : (async () => {
-              const taskPaths = await provider.listFiles(
-                session.repo!,
-                ".linda/tasks"
-              );
-              const jsonTaskPaths = taskPaths.filter((p) => p.endsWith(".json"));
-              const taskFiles = await Promise.all(
-                jsonTaskPaths.map((p) => provider.readFile(session.repo!, p))
-              );
-              const loaded: LindaTask[] = [];
-              for (const tf of taskFiles) {
-                if (!tf) continue;
-                try {
-                  const parsedTask = LindaTaskSchema.safeParse(
-                    JSON.parse(tf.content)
-                  );
-                  if (parsedTask.success) {
-                    loaded.push(parsedTask.data);
-                  }
-                } catch {
-                  // Ignore invalid task JSON
-                }
-              }
-              return loaded;
-            })(),
+          : loadAllTasks(provider, session.repo),
       ]);
 
       for (const task of allTasks) {
