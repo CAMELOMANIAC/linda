@@ -12,7 +12,6 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@date-fns/tz": "^1.2.0",
     "blakejs": "^1.2.1",
     "cron-parser": "^5.1.0",
     "date-fns": "^4.1.0",
