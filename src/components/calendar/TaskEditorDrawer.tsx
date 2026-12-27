@@ -26,6 +26,7 @@ import {
   TASK_COLORS,
 } from "@/lib/constants";
 import { tzCronToUtcCron } from "@/lib/cron-utils";
+import { syncGitTokenSecret } from "@/lib/git-token-sync";
 import {
   getRequiredSecretForCodingAgent,
   getRequiredSecretForTaskModel,
@@ -53,6 +54,97 @@ function isHighFrequencyCron(cron: string): boolean {
     hourField.includes("/") ||
     hourField.includes(",") ||
     hourField.includes("-")
+  );
+}
+
+interface GitRepoFieldProps {
+  repo: string;
+  repos: RepoDescriptor[];
+  loadingRepos: boolean;
+  isManual: boolean;
+  onChangeRepo: (repo: string) => void;
+  onSelectManual: () => void;
+}
+
+function GitRepoField({
+  repo,
+  repos,
+  loadingRepos,
+  isManual,
+  onChangeRepo,
+  onSelectManual,
+}: GitRepoFieldProps) {
+  return (
+    <div className="sm:col-span-2">
+      <label className="block text-[10px] linda-muted mb-1">대상 저장소</label>
+      {repos.length > 0 && !isManual ? (
+        <select
+          value={
+            repos.some((r) => r.fullName === repo) ? repo : "__manual__"
+          }
+          onChange={(e) => {
+            if (e.target.value === "__manual__") {
+              onSelectManual();
+            } else {
+              onChangeRepo(e.target.value);
+            }
+          }}
+          className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+        >
+          <option value="">저장소 선택...</option>
+          {repos.map((r) => (
+            <option key={r.fullName} value={r.fullName}>
+              {r.fullName}
+              {r.private ? " (private)" : ""}
+            </option>
+          ))}
+          <option value="__manual__">직접 입력 (owner/repo)...</option>
+        </select>
+      ) : (
+        <input
+          type="text"
+          value={repo}
+          onChange={(e) => onChangeRepo(e.target.value)}
+          placeholder={
+            loadingRepos
+              ? "저장소 목록 불러오는 중..."
+              : "owner/repo 또는 group/project"
+          }
+          className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+        />
+      )}
+    </div>
+  );
+}
+
+interface GitTokenMissingBannerProps {
+  messagePrefix: string;
+  syncing: boolean;
+  onSync: () => void;
+}
+
+function GitTokenMissingBanner({
+  messagePrefix,
+  syncing,
+  onSync,
+}: GitTokenMissingBannerProps) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+      <span>
+        {messagePrefix}{" "}
+        <code className="font-mono font-semibold">LINDA_GIT_TOKEN</code>{" "}
+        시크릿이 필요합니다.
+      </span>
+      <button
+        type="button"
+        disabled={syncing}
+        onClick={onSync}
+        className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-amber-500 disabled:opacity-60 cursor-pointer shrink-0"
+      >
+        {syncing ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+        현재 Git 토큰으로 원클릭 등록
+      </button>
+    </div>
   );
 }
 
@@ -473,12 +565,29 @@ export function TaskEditorDrawer({
     Boolean(requiredSecretName) &&
     !secretNames.includes(requiredSecretName!);
 
+  const isGitTokenMissing =
+    providerKind !== "demo" && !secretNames.includes("LINDA_GIT_TOKEN");
+
   const showHighFreqCodingAgentWarning =
     taskKind === "coding_agent" &&
     triggerTab === "recurring" &&
     isHighFrequencyCron(computedCron);
 
   if (!open) return null;
+
+  const handleSyncGitToken = async () => {
+    setSyncingGitToken(true);
+    try {
+      await syncGitTokenSecret("토큰 동기화에 실패했습니다.");
+      onSecretSaved?.("LINDA_GIT_TOKEN");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "LINDA_GIT_TOKEN 등록 실패"
+      );
+    } finally {
+      setSyncingGitToken(false);
+    }
+  };
 
   const handlePromptChange = (val: string, cursorPos: number) => {
     setPromptBody(val);
@@ -1626,60 +1735,23 @@ export function TaskEditorDrawer({
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <div className="sm:col-span-2">
-                        <label className="block text-[10px] linda-muted mb-1">
-                          대상 저장소
-                        </label>
-                        {repos.length > 0 && !manualRepoIndexes[idx] ? (
-                          <select
-                            value={
-                              repos.some((r) => r.fullName === src.repo)
-                                ? src.repo
-                                : "__manual__"
-                            }
-                            onChange={(e) => {
-                              const next = [...sources];
-                              if (e.target.value === "__manual__") {
-                                setManualRepoIndexes((prev) => ({
-                                  ...prev,
-                                  [idx]: true,
-                                }));
-                              } else {
-                                next[idx] = { ...src, repo: e.target.value };
-                                setSources(next);
-                              }
-                            }}
-                            className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
-                          >
-                            <option value="">저장소 선택...</option>
-                            {repos.map((r) => (
-                              <option key={r.fullName} value={r.fullName}>
-                                {r.fullName}
-                                {r.private ? " (private)" : ""}
-                              </option>
-                            ))}
-                            <option value="__manual__">
-                              직접 입력 (owner/repo)...
-                            </option>
-                          </select>
-                        ) : (
-                          <input
-                            type="text"
-                            value={src.repo}
-                            onChange={(e) => {
-                              const next = [...sources];
-                              next[idx] = { ...src, repo: e.target.value };
-                              setSources(next);
-                            }}
-                            placeholder={
-                              loadingRepos
-                                ? "저장소 목록 불러오는 중..."
-                                : "owner/repo 또는 group/project"
-                            }
-                            className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
-                          />
-                        )}
-                      </div>
+                      <GitRepoField
+                        repo={src.repo}
+                        repos={repos}
+                        loadingRepos={loadingRepos}
+                        isManual={Boolean(manualRepoIndexes[idx])}
+                        onChangeRepo={(repo) => {
+                          const next = [...sources];
+                          next[idx] = { ...src, repo };
+                          setSources(next);
+                        }}
+                        onSelectManual={() =>
+                          setManualRepoIndexes((prev) => ({
+                            ...prev,
+                            [idx]: true,
+                          }))
+                        }
+                      />
                       <div>
                         <label className="block text-[10px] linda-muted mb-1">
                           브랜치 (선택)
@@ -1778,51 +1850,12 @@ export function TaskEditorDrawer({
                       </p>
                     ) : null}
 
-                    {providerKind !== "demo" &&
-                    !secretNames.includes("LINDA_GIT_TOKEN") ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
-                        <span>
-                          Private 저장소 커밋을 읽으려면{" "}
-                          <code className="font-mono font-semibold">
-                            LINDA_GIT_TOKEN
-                          </code>{" "}
-                          시크릿이 필요합니다.
-                        </span>
-                        <button
-                          type="button"
-                          disabled={syncingGitToken}
-                          onClick={async () => {
-                            setSyncingGitToken(true);
-                            try {
-                              const res = await fetch(
-                                "/api/secrets/sync-git-token",
-                                { method: "POST" }
-                              );
-                              if (!res.ok) {
-                                const data = await res.json().catch(() => ({}));
-                                throw new Error(
-                                  data.error || "토큰 동기화에 실패했습니다."
-                                );
-                              }
-                              onSecretSaved?.("LINDA_GIT_TOKEN");
-                            } catch (err) {
-                              setError(
-                                err instanceof Error
-                                  ? err.message
-                                  : "LINDA_GIT_TOKEN 등록 실패"
-                              );
-                            } finally {
-                              setSyncingGitToken(false);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-amber-500 disabled:opacity-60 cursor-pointer shrink-0"
-                        >
-                          {syncingGitToken ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : null}
-                          현재 Git 토큰으로 원클릭 등록
-                        </button>
-                      </div>
+                    {isGitTokenMissing ? (
+                      <GitTokenMissingBanner
+                        messagePrefix="Private 저장소 커밋을 읽으려면"
+                        syncing={syncingGitToken}
+                        onSync={handleSyncGitToken}
+                      />
                     ) : null}
                   </div>
                 ) : src.type === "git_items" ? (
@@ -1848,60 +1881,23 @@ export function TaskEditorDrawer({
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <div className="sm:col-span-2">
-                        <label className="block text-[10px] linda-muted mb-1">
-                          대상 저장소
-                        </label>
-                        {repos.length > 0 && !manualRepoIndexes[idx] ? (
-                          <select
-                            value={
-                              repos.some((r) => r.fullName === src.repo)
-                                ? src.repo
-                                : "__manual__"
-                            }
-                            onChange={(e) => {
-                              const next = [...sources];
-                              if (e.target.value === "__manual__") {
-                                setManualRepoIndexes((prev) => ({
-                                  ...prev,
-                                  [idx]: true,
-                                }));
-                              } else {
-                                next[idx] = { ...src, repo: e.target.value };
-                                setSources(next);
-                              }
-                            }}
-                            className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
-                          >
-                            <option value="">저장소 선택...</option>
-                            {repos.map((r) => (
-                              <option key={r.fullName} value={r.fullName}>
-                                {r.fullName}
-                                {r.private ? " (private)" : ""}
-                              </option>
-                            ))}
-                            <option value="__manual__">
-                              직접 입력 (owner/repo)...
-                            </option>
-                          </select>
-                        ) : (
-                          <input
-                            type="text"
-                            value={src.repo}
-                            onChange={(e) => {
-                              const next = [...sources];
-                              next[idx] = { ...src, repo: e.target.value };
-                              setSources(next);
-                            }}
-                            placeholder={
-                              loadingRepos
-                                ? "저장소 목록 불러오는 중..."
-                                : "owner/repo 또는 group/project"
-                            }
-                            className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
-                          />
-                        )}
-                      </div>
+                      <GitRepoField
+                        repo={src.repo}
+                        repos={repos}
+                        loadingRepos={loadingRepos}
+                        isManual={Boolean(manualRepoIndexes[idx])}
+                        onChangeRepo={(repo) => {
+                          const next = [...sources];
+                          next[idx] = { ...src, repo };
+                          setSources(next);
+                        }}
+                        onSelectManual={() =>
+                          setManualRepoIndexes((prev) => ({
+                            ...prev,
+                            [idx]: true,
+                          }))
+                        }
+                      />
                       <div>
                         <label className="block text-[10px] linda-muted mb-1">
                           라벨 필터 (선택)
@@ -2013,51 +2009,12 @@ export function TaskEditorDrawer({
                       </label>
                     </div>
 
-                    {providerKind !== "demo" &&
-                    !secretNames.includes("LINDA_GIT_TOKEN") ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
-                        <span>
-                          Private 저장소 이슈/PR을 읽으려면{" "}
-                          <code className="font-mono font-semibold">
-                            LINDA_GIT_TOKEN
-                          </code>{" "}
-                          시크릿이 필요합니다.
-                        </span>
-                        <button
-                          type="button"
-                          disabled={syncingGitToken}
-                          onClick={async () => {
-                            setSyncingGitToken(true);
-                            try {
-                              const res = await fetch(
-                                "/api/secrets/sync-git-token",
-                                { method: "POST" }
-                              );
-                              if (!res.ok) {
-                                const data = await res.json().catch(() => ({}));
-                                throw new Error(
-                                  data.error || "토큰 동기화에 실패했습니다."
-                                );
-                              }
-                              onSecretSaved?.("LINDA_GIT_TOKEN");
-                            } catch (err) {
-                              setError(
-                                err instanceof Error
-                                  ? err.message
-                                  : "LINDA_GIT_TOKEN 등록 실패"
-                              );
-                            } finally {
-                              setSyncingGitToken(false);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-amber-500 disabled:opacity-60 cursor-pointer shrink-0"
-                        >
-                          {syncingGitToken ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : null}
-                          현재 Git 토큰으로 원클릭 등록
-                        </button>
-                      </div>
+                    {isGitTokenMissing ? (
+                      <GitTokenMissingBanner
+                        messagePrefix="Private 저장소 이슈/PR을 읽으려면"
+                        syncing={syncingGitToken}
+                        onSync={handleSyncGitToken}
+                      />
                     ) : null}
                   </div>
                 ) : (
@@ -2283,53 +2240,12 @@ export function TaskEditorDrawer({
                           />
                         </div>
 
-                        {providerKind !== "demo" &&
-                        !secretNames.includes("LINDA_GIT_TOKEN") ? (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
-                            <span>
-                              타 저장소 이슈 생성·GitLab 연동에는{" "}
-                              <code className="font-mono font-semibold">
-                                LINDA_GIT_TOKEN
-                              </code>{" "}
-                              시크릿이 필요합니다.
-                            </span>
-                            <button
-                              type="button"
-                              disabled={syncingGitToken}
-                              onClick={async () => {
-                                setSyncingGitToken(true);
-                                try {
-                                  const res = await fetch(
-                                    "/api/secrets/sync-git-token",
-                                    { method: "POST" }
-                                  );
-                                  if (!res.ok) {
-                                    const data = await res
-                                      .json()
-                                      .catch(() => ({}));
-                                    throw new Error(
-                                      data.error || "토큰 동기화에 실패했습니다."
-                                    );
-                                  }
-                                  onSecretSaved?.("LINDA_GIT_TOKEN");
-                                } catch (err) {
-                                  setError(
-                                    err instanceof Error
-                                      ? err.message
-                                      : "LINDA_GIT_TOKEN 등록 실패"
-                                  );
-                                } finally {
-                                  setSyncingGitToken(false);
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-amber-500 disabled:opacity-60 cursor-pointer shrink-0"
-                            >
-                              {syncingGitToken ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : null}
-                              현재 Git 토큰으로 원클릭 등록
-                            </button>
-                          </div>
+                        {isGitTokenMissing ? (
+                          <GitTokenMissingBanner
+                            messagePrefix="타 저장소 이슈 생성·GitLab 연동에는"
+                            syncing={syncingGitToken}
+                            onSync={handleSyncGitToken}
+                          />
                         ) : null}
                       </div>
                     ) : null}

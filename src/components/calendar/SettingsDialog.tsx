@@ -22,6 +22,7 @@ import {
   STANDARD_SECRETS,
   TIMEZONE_OPTIONS,
 } from "@/lib/constants";
+import { syncGitTokenSecret } from "@/lib/git-token-sync";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import type { RepoDescriptor } from "@/lib/providers/types";
 import type { AiProvider, CustomEndpoint, LindaConfig, LogEntry } from "@/lib/schemas";
@@ -536,16 +537,9 @@ export function SettingsDialog({
                           onClick={async () => {
                             setSyncingGitToken(true);
                             try {
-                              const res = await fetch(
-                                "/api/secrets/sync-git-token",
-                                { method: "POST" }
+                              await syncGitTokenSecret(
+                                "Git 토큰 자동 등록 실패"
                               );
-                              const data = await res.json();
-                              if (!res.ok) {
-                                throw new Error(
-                                  data.error || "Git 토큰 자동 등록 실패"
-                                );
-                              }
                               onSecretNamesChange(
                                 Array.from(
                                   new Set([...secretNames, "LINDA_GIT_TOKEN"])
