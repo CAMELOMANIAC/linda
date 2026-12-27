@@ -625,6 +625,7 @@ export function TaskEditorDrawer({
               modelId: agentModelId.trim() || undefined,
               commentOnLinkedIssue: agentCommentOnLinkedIssue,
               allowRunnerAuth: agentAllowRunnerAuth,
+              ...(editingTask?.codingAgent?.allowExternalContext ? { allowExternalContext: true } : {}),
             }
           : null,
       prompt: {

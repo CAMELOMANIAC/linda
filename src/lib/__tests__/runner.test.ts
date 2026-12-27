@@ -1821,3 +1821,559 @@ describe("runner.mjs end-to-end", () => {
     }
   });
 });
+
+describe("runner.mjs bounded concurrency and early budget stops", () => {
+  const createWorkspace = (baseUrl: string) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-concurrency-test-"));
+    fs.mkdirSync(path.join(dir, ".linda", "tasks"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+    fs.writeFileSync(
+      path.join(dir, ".linda", "config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        runnerVersion: "0.6.0",
+        timezone: "Asia/Seoul",
+        customEndpoints: [
+          { id: "mock-llm", name: "Mock", baseUrl: `${baseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+        ],
+      })
+    );
+    return dir;
+  };
+
+  it("fetches multiple context sources concurrently within cap and preserves exact input order", async () => {
+    const capturedPrompts: string[] = [];
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    const server = http.createServer((req, res) => {
+      const url = req.url || "";
+      if (url === "/v1/chat/completions" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}");
+          const userMsg = parsed?.messages?.find((m: { role: string }) => m.role === "user")?.content || "";
+          capturedPrompts.push(String(userMsg));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ choices: [{ message: { content: "OK" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+        });
+        return;
+      }
+
+      inFlight++;
+      if (inFlight > peakInFlight) peakInFlight = inFlight;
+      const delayMs = url === "/src-1" ? 70 : 35;
+
+      setTimeout(() => {
+        inFlight--;
+        if (url === "/src-1") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end("<html><body>ALPHA_BODY_1</body></html>");
+          return;
+        }
+        if (url === "/src-2.xml") {
+          res.writeHead(200, { "Content-Type": "application/rss+xml" });
+          res.end(`<rss version="2.0"><channel><item><title>BETA_RSS_2</title></item></channel></rss>`);
+          return;
+        }
+        if (url === "/src-3-fail") {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.end("boom");
+          return;
+        }
+        if (url.startsWith("/repos/owner/multi/commits?")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              {
+                sha: "1111111abcdef",
+                commit: { author: { name: "Alice", date: "2026-01-01T00:00:00Z" }, message: "GAMMA_COMMIT_4" },
+              },
+            ])
+          );
+          return;
+        }
+        if (url.startsWith("/repos/owner/multi/issues?")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              {
+                number: 42,
+                title: "DELTA_ISSUE_5",
+                state: "open",
+                user: { login: "bob" },
+                updated_at: "2026-01-01T00:00:00Z",
+                body: "issue body",
+              },
+            ])
+          );
+          return;
+        }
+        if (url === "/src-6") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end("<html><body>EPSILON_BODY_6</body></html>");
+          return;
+        }
+        res.writeHead(404);
+        res.end("not found");
+      }, delayMs);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    const dir = createWorkspace(baseUrl);
+
+    try {
+      fs.writeFileSync(
+        path.join(dir, ".linda", "tasks", "multi-src.json"),
+        JSON.stringify({
+          id: "multi-src",
+          title: "Multi Source",
+          color: "#0ea5e9",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * *" },
+          model: { provider: "custom", modelId: "mock", customEndpointId: "mock-llm", temperature: 0.1, maxTokens: 100, webSearch: false },
+          prompt: { system: "", body: "Summarize all sources" },
+          contextSources: [
+            { type: "url", label: "S1", url: `${baseUrl}/src-1` },
+            { type: "rss", label: "S2", url: `${baseUrl}/src-2.xml`, maxItems: 5 },
+            { type: "url", label: "S3-err", url: `${baseUrl}/src-3-fail` },
+            { type: "git_commits", provider: "github", repo: "owner/multi", sinceHours: 24, maxCommits: 5, includeDiff: false },
+            { type: "git_items", provider: "github", repo: "owner/multi", itemKind: "issues", state: "open", sinceHours: 24, maxItems: 5, includeComments: false },
+            { type: "url", label: "S6", url: `${baseUrl}/src-6` },
+          ],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        })
+      );
+
+      await execFileAsync(
+        process.execPath,
+        [path.join(dir, ".linda", "runner.mjs"), "--task", "multi-src", "--no-git", "--cwd", dir],
+        {
+          env: {
+            ...process.env,
+            LINDA_MOCK_KEY: "secret",
+            LINDA_GITHUB_API_BASE: baseUrl,
+            LINDA_GIT_TOKEN: "token",
+          },
+        }
+      );
+
+      expect(peakInFlight).toBeGreaterThanOrEqual(2);
+      expect(peakInFlight).toBeLessThanOrEqual(4);
+      expect(capturedPrompts).toHaveLength(1);
+      const prompt = capturedPrompts[0];
+
+      const idx1 = prompt.indexOf("ALPHA_BODY_1");
+      const idx2 = prompt.indexOf("BETA_RSS_2");
+      const idx3 = prompt.indexOf('label="S3-err"');
+      const idx4 = prompt.indexOf("GAMMA_COMMIT_4");
+      const idx5 = prompt.indexOf("DELTA_ISSUE_5");
+      const idx6 = prompt.indexOf("EPSILON_BODY_6");
+
+      expect(idx1).toBeGreaterThan(-1);
+      expect(idx2).toBeGreaterThan(idx1);
+      expect(idx3).toBeGreaterThan(idx2);
+      expect(prompt).toContain("HTTP 500 수집 실패");
+      expect(idx4).toBeGreaterThan(idx3);
+      expect(idx5).toBeGreaterThan(idx4);
+      expect(idx6).toBeGreaterThan(idx5);
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("batches GitHub and GitLab git_commits diff fetches and stops once maxDiffChars fills", async () => {
+    const capturedPrompts: string[] = [];
+    let ghDetailCalls = 0;
+    let ghInFlight = 0;
+    let ghPeakInFlight = 0;
+    let glDiffCalls = 0;
+    let glInFlight = 0;
+    let glPeakInFlight = 0;
+
+    const ghCommits = Array.from({ length: 20 }, (_, i) => ({
+      sha: `gh${String(i + 1).padStart(5, "0")}abcdef123456`,
+      commit: {
+        author: { name: `GHDev${i + 1}`, date: `2026-01-01T00:${String(20 - i).padStart(2, "0")}:00Z` },
+        message: `gh commit ${i + 1}`,
+      },
+    }));
+
+    const glCommits = Array.from({ length: 12 }, (_, i) => ({
+      id: `gl${String(i + 1).padStart(5, "0")}abcdef123456`,
+      short_id: `gl${String(i + 1).padStart(5, "0")}`,
+      author_name: `GLDev${i + 1}`,
+      committed_date: `2026-01-01T00:${String(12 - i).padStart(2, "0")}:00Z`,
+      title: `gl commit ${i + 1}`,
+    }));
+
+    const server = http.createServer((req, res) => {
+      const url = req.url || "";
+      if (url === "/v1/chat/completions" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}");
+          const userMsg = parsed?.messages?.find((m: { role: string }) => m.role === "user")?.content || "";
+          capturedPrompts.push(String(userMsg));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ choices: [{ message: { content: "OK" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+        });
+        return;
+      }
+
+      if (url.startsWith("/repos/owner/gh-budget/commits?")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(ghCommits));
+        return;
+      }
+
+      if (url.startsWith("/repos/owner/gh-budget/commits/gh")) {
+        ghDetailCalls++;
+        ghInFlight++;
+        if (ghInFlight > ghPeakInFlight) ghPeakInFlight = ghInFlight;
+        setTimeout(() => {
+          ghInFlight--;
+          const sha = url.split("/commits/")[1];
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              sha,
+              files: [
+                {
+                  filename: `src/${sha.slice(0, 7)}.ts`,
+                  status: "modified",
+                  additions: 10,
+                  deletions: 2,
+                  patch: `+${"a".repeat(2000)}`,
+                },
+              ],
+            })
+          );
+        }, 25);
+        return;
+      }
+
+      if (url.startsWith("/api/v4/projects/group%2Fgl-budget/repository/commits?")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(glCommits));
+        return;
+      }
+
+      if (url.includes("/api/v4/projects/group%2Fgl-budget/repository/commits/gl") && url.endsWith("/diff")) {
+        glDiffCalls++;
+        glInFlight++;
+        if (glInFlight > glPeakInFlight) glPeakInFlight = glInFlight;
+        setTimeout(() => {
+          glInFlight--;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              {
+                new_path: "src/app.ts",
+                old_path: "src/app.ts",
+                diff: `+${"b".repeat(2000)}`,
+              },
+            ])
+          );
+        }, 25);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    const dir = createWorkspace(baseUrl);
+
+    try {
+      fs.writeFileSync(
+        path.join(dir, ".linda", "tasks", "commits-budget.json"),
+        JSON.stringify({
+          id: "commits-budget",
+          title: "Commits Budget",
+          color: "#0ea5e9",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * *" },
+          model: { provider: "custom", modelId: "mock", customEndpointId: "mock-llm", temperature: 0.1, maxTokens: 100, webSearch: false },
+          prompt: { system: "", body: "Audit commits" },
+          contextSources: [
+            {
+              type: "git_commits",
+              provider: "github",
+              repo: "owner/gh-budget",
+              sinceHours: 24,
+              maxCommits: 20,
+              includeDiff: true,
+              maxDiffChars: 6000,
+            },
+            {
+              type: "git_commits",
+              provider: "gitlab",
+              baseUrl,
+              repo: "group/gl-budget",
+              sinceHours: 24,
+              maxCommits: 12,
+              includeDiff: true,
+              maxDiffChars: 6000,
+            },
+          ],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        })
+      );
+
+      await execFileAsync(
+        process.execPath,
+        [path.join(dir, ".linda", "runner.mjs"), "--task", "commits-budget", "--no-git", "--cwd", dir],
+        {
+          env: {
+            ...process.env,
+            LINDA_MOCK_KEY: "secret",
+            LINDA_GITHUB_API_BASE: baseUrl,
+            LINDA_GIT_TOKEN: "token",
+          },
+        }
+      );
+
+      // Early stop: only first batch of 4 commits should be fetched for each provider
+      expect(ghDetailCalls).toBe(4);
+      expect(ghPeakInFlight).toBeGreaterThanOrEqual(2);
+      expect(ghPeakInFlight).toBeLessThanOrEqual(4);
+
+      expect(glDiffCalls).toBe(4);
+      expect(glPeakInFlight).toBeGreaterThanOrEqual(2);
+      expect(glPeakInFlight).toBeLessThanOrEqual(4);
+
+      expect(capturedPrompts).toHaveLength(1);
+      const prompt = capturedPrompts[0];
+
+      // Exact commit order preserved including skipped post-budget commits
+      expect(prompt.indexOf("Commit gh00001 — gh commit 1")).toBeGreaterThan(-1);
+      expect(prompt.indexOf("Commit gh00005 — gh commit 5")).toBeGreaterThan(
+        prompt.indexOf("Commit gh00001 — gh commit 1")
+      );
+      expect(prompt.indexOf("Commit gh00020 — gh commit 20")).toBeGreaterThan(
+        prompt.indexOf("Commit gh00005 — gh commit 5")
+      );
+      expect(prompt.indexOf("Commit gl00001 — gl commit 1")).toBeGreaterThan(
+        prompt.indexOf("Commit gh00020 — gh commit 20")
+      );
+      expect(prompt.indexOf("Commit gl00012 — gl commit 12")).toBeGreaterThan(
+        prompt.indexOf("Commit gl00001 — gl commit 1")
+      );
+      expect(prompt).toContain("(전체 diff 길이 제한 6000자 초과로 생략됨)");
+      expect(prompt).toContain("(참고: 일부 diff는 최대 6000자 제한으로 생략되었습니다)");
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fetches GitLab issues/MRs concurrently and batches GitHub/GitLab item comments with MAX_ITEMS_CHARS stop", async () => {
+    const capturedPrompts: string[] = [];
+    let ghCommentCalls = 0;
+    let ghCommentInFlight = 0;
+    let ghCommentPeak = 0;
+
+    let glListInFlight = 0;
+    let glListPeak = 0;
+    let glNoteCalls = 0;
+    let glNoteInFlight = 0;
+    let glNotePeak = 0;
+
+    const ghIssues = Array.from({ length: 30 }, (_, i) => ({
+      number: i + 1,
+      title: `GH Issue ${i + 1}`,
+      state: "open",
+      user: { login: "alice" },
+      updated_at: `2026-01-01T00:${String(30 - i).padStart(2, "0")}:00Z`,
+      html_url: `https://github.com/owner/items/issues/${i + 1}`,
+      body: "B".repeat(580),
+    }));
+
+    const glIssues = Array.from({ length: 15 }, (_, i) => ({
+      iid: i + 1,
+      title: `GL Issue ${i + 1}`,
+      state: "opened",
+      author: { username: "carol" },
+      updated_at: `2026-01-01T00:${String(30 - i * 2).padStart(2, "0")}:00Z`,
+      web_url: `https://gitlab.example/group/items/-/issues/${i + 1}`,
+      description: "D".repeat(580),
+    }));
+
+    const glMrs = Array.from({ length: 15 }, (_, i) => ({
+      iid: i + 1,
+      title: `GL MR ${i + 1}`,
+      state: "opened",
+      author: { username: "dave" },
+      updated_at: `2026-01-01T00:${String(29 - i * 2).padStart(2, "0")}:00Z`,
+      web_url: `https://gitlab.example/group/items/-/merge_requests/${i + 1}`,
+      description: "M".repeat(580),
+    }));
+
+    const server = http.createServer((req, res) => {
+      const url = req.url || "";
+      if (url === "/v1/chat/completions" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}");
+          const userMsg = parsed?.messages?.find((m: { role: string }) => m.role === "user")?.content || "";
+          capturedPrompts.push(String(userMsg));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ choices: [{ message: { content: "OK" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+        });
+        return;
+      }
+
+      if (url.startsWith("/repos/owner/items/issues?")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(ghIssues));
+        return;
+      }
+
+      if (url.includes("/repos/owner/items/issues/") && url.includes("/comments?")) {
+        ghCommentCalls++;
+        ghCommentInFlight++;
+        if (ghCommentInFlight > ghCommentPeak) ghCommentPeak = ghCommentInFlight;
+        setTimeout(() => {
+          ghCommentInFlight--;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              { user: { login: "rev1" }, body: "C".repeat(280) },
+              { user: { login: "rev2" }, body: "C".repeat(280) },
+              { user: { login: "rev3" }, body: "C".repeat(280) },
+            ])
+          );
+        }, 20);
+        return;
+      }
+
+      if (
+        url.startsWith("/api/v4/projects/group%2Fitems/issues?") ||
+        url.startsWith("/api/v4/projects/group%2Fitems/merge_requests?")
+      ) {
+        glListInFlight++;
+        if (glListInFlight > glListPeak) glListPeak = glListInFlight;
+        setTimeout(() => {
+          glListInFlight--;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(url.includes("/issues?") ? glIssues : glMrs));
+        }, 40);
+        return;
+      }
+
+      if (url.includes("/api/v4/projects/group%2Fitems/") && url.includes("/notes?")) {
+        glNoteCalls++;
+        glNoteInFlight++;
+        if (glNoteInFlight > glNotePeak) glNotePeak = glNoteInFlight;
+        setTimeout(() => {
+          glNoteInFlight--;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              { system: false, author: { username: "rev1" }, body: "N".repeat(280) },
+              { system: false, author: { username: "rev2" }, body: "N".repeat(280) },
+              { system: false, author: { username: "rev3" }, body: "N".repeat(280) },
+            ])
+          );
+        }, 20);
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    const dir = createWorkspace(baseUrl);
+
+    try {
+      fs.writeFileSync(
+        path.join(dir, ".linda", "tasks", "items-budget.json"),
+        JSON.stringify({
+          id: "items-budget",
+          title: "Items Budget",
+          color: "#0ea5e9",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * *" },
+          model: { provider: "custom", modelId: "mock", customEndpointId: "mock-llm", temperature: 0.1, maxTokens: 100, webSearch: false },
+          prompt: { system: "", body: "Triage items" },
+          contextSources: [
+            {
+              type: "git_items",
+              provider: "github",
+              repo: "owner/items",
+              itemKind: "issues",
+              state: "open",
+              sinceHours: 72,
+              maxItems: 30,
+              includeComments: true,
+            },
+            {
+              type: "git_items",
+              provider: "gitlab",
+              baseUrl,
+              repo: "group/items",
+              itemKind: "both",
+              state: "open",
+              sinceHours: 72,
+              maxItems: 30,
+              includeComments: true,
+            },
+          ],
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        })
+      );
+
+      await execFileAsync(
+        process.execPath,
+        [path.join(dir, ".linda", "runner.mjs"), "--task", "items-budget", "--no-git", "--cwd", dir],
+        {
+          env: {
+            ...process.env,
+            LINDA_MOCK_KEY: "secret",
+            LINDA_GITHUB_API_BASE: baseUrl,
+            LINDA_GIT_TOKEN: "token",
+          },
+        }
+      );
+
+      // GitLab issues & merge_requests fetched concurrently
+      expect(glListPeak).toBe(2);
+
+      // GitHub comments batched concurrently and stopped before all 30 items once MAX_ITEMS_CHARS hit
+      expect(ghCommentPeak).toBeGreaterThanOrEqual(2);
+      expect(ghCommentPeak).toBeLessThanOrEqual(4);
+      expect(ghCommentCalls).toBeLessThan(24);
+
+      // GitLab notes batched concurrently and stopped before all 30 items once MAX_ITEMS_CHARS hit
+      expect(glNotePeak).toBeGreaterThanOrEqual(2);
+      expect(glNotePeak).toBeLessThanOrEqual(4);
+      expect(glNoteCalls).toBeLessThan(24);
+
+      expect(capturedPrompts).toHaveLength(1);
+      const prompt = capturedPrompts[0];
+      expect(prompt).toContain("[Issue] #1 — GH Issue 1");
+      expect(prompt).toContain("[Issue] #1 — GL Issue 1");
+      expect(prompt).toContain("[MR] !1 — GL MR 1");
+      expect(prompt).toContain("(참고: 일부 항목은 최대 25000자 제한으로 생략되었습니다)");
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

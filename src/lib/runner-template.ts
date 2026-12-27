@@ -46,6 +46,7 @@ const MAX_CHAIN_DEPTH = 5;
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_URL_CHARS = 15_000;
 const MAX_ITEMS_CHARS = 25_000;
+const CONTEXT_CONCURRENCY = 4;
 const MODEL_PRICING = ${JSON.stringify(MODEL_PRICING_TABLE)};
 const SORTED_PRICING_KEYS = Object.keys(MODEL_PRICING).sort((a, b) => b.length - a.length);
 
@@ -407,6 +408,23 @@ function findLastSuccessfulRunAt(cwd, taskId) {
   return null;
 }
 
+async function mapWithConcurrency(items, concurrency, worker) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Number(concurrency) || 1, items.length));
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function runWorker() {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
+
 async function fetchGitCommitsSource(src, ctx = {}) {
   const provider = src.provider === "gitlab" ? "gitlab" : "github";
   const repo = String(src.repo || "").trim().replace(/^\\/+|\\/+$/g, "");
@@ -468,59 +486,82 @@ async function fetchGitCommitsSource(src, ctx = {}) {
     const chunks = [];
     let usedDiffChars = 0;
     let truncated = false;
+    const targetCommits = commits.slice(0, maxCommits);
 
-    for (const c of commits.slice(0, maxCommits)) {
+    const formatGithubCommitHeader = (c) => {
       const sha = c.sha || "";
       const shortSha = sha.slice(0, 7);
       const author = c.commit?.author?.name || c.author?.login || "unknown";
       const date = c.commit?.author?.date || "";
       const message = String(c.commit?.message || "").split("\\n")[0];
-      const header = \`### Commit \${shortSha} — \${message}\\n- Author: \${author}\\n- Date: \${date}\`;
+      return \`### Commit \${shortSha} — \${message}\\n- Author: \${author}\\n- Date: \${date}\`;
+    };
 
-      if (!includeDiff) {
-        chunks.push(header);
-        continue;
+    if (!includeDiff) {
+      for (const c of targetCommits) {
+        chunks.push(formatGithubCommitHeader(c));
       }
-
-      try {
-        const detailRes = await fetch(\`\${apiBase}/repos/\${repo}/commits/\${encodeURIComponent(sha)}\`, {
-          headers,
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
-        if (!detailRes.ok) {
-          chunks.push(\`\${header}\\n- Diff 조회 실패: HTTP \${detailRes.status}\`);
+    } else {
+      for (let batchStart = 0; batchStart < targetCommits.length; batchStart += CONTEXT_CONCURRENCY) {
+        const batch = targetCommits.slice(batchStart, batchStart + CONTEXT_CONCURRENCY);
+        if (usedDiffChars >= maxDiffChars) {
+          truncated = true;
+          for (const c of batch) {
+            chunks.push(\`\${formatGithubCommitHeader(c)}\\n- (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
+          }
           continue;
         }
-        const detail = await detailRes.json();
-        const files = Array.isArray(detail.files) ? detail.files : [];
-        const fileLines = [];
-        for (const f of files) {
-          const fileMeta = \`- File: \${f.filename} (\${f.status || "modified"}, +\${f.additions ?? 0}/-\${f.deletions ?? 0})\`;
-          if (isSkippableDiffFile(f.filename)) {
-            fileLines.push(\`\${fileMeta}\\n  (lockfile/minified diff 생략)\`);
+
+        const batchResults = await mapWithConcurrency(batch, CONTEXT_CONCURRENCY, async (c) => {
+          const sha = c.sha || "";
+          const header = formatGithubCommitHeader(c);
+          try {
+            const detailRes = await fetch(\`\${apiBase}/repos/\${repo}/commits/\${encodeURIComponent(sha)}\`, {
+              headers,
+              signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+            });
+            if (!detailRes.ok) {
+              return { header, errorLine: \`- Diff 조회 실패: HTTP \${detailRes.status}\` };
+            }
+            const detail = await detailRes.json();
+            return { header, files: Array.isArray(detail.files) ? detail.files : [] };
+          } catch (err) {
+            return { header, errorLine: \`- Diff 조회 오류: \${err?.message || err}\` };
+          }
+        });
+
+        for (const item of batchResults) {
+          if (item.errorLine) {
+            chunks.push(\`\${item.header}\\n\${item.errorLine}\`);
             continue;
           }
-          if (!f.patch) {
-            fileLines.push(fileMeta);
-            continue;
+          const fileLines = [];
+          for (const f of item.files) {
+            const fileMeta = \`- File: \${f.filename} (\${f.status || "modified"}, +\${f.additions ?? 0}/-\${f.deletions ?? 0})\`;
+            if (isSkippableDiffFile(f.filename)) {
+              fileLines.push(\`\${fileMeta}\\n  (lockfile/minified diff 생략)\`);
+              continue;
+            }
+            if (!f.patch) {
+              fileLines.push(fileMeta);
+              continue;
+            }
+            const remaining = maxDiffChars - usedDiffChars;
+            if (remaining <= 0) {
+              truncated = true;
+              fileLines.push(\`\${fileMeta}\\n  (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
+              continue;
+            }
+            let patchText = String(f.patch);
+            if (patchText.length > remaining) {
+              patchText = patchText.slice(0, remaining) + "\\n... (이하 생략됨)";
+              truncated = true;
+            }
+            usedDiffChars += patchText.length;
+            fileLines.push(\`\${fileMeta}\\n\\\`\\\`\\\`diff\\n\${patchText}\\n\\\`\\\`\\\`\`);
           }
-          const remaining = maxDiffChars - usedDiffChars;
-          if (remaining <= 0) {
-            truncated = true;
-            fileLines.push(\`\${fileMeta}\\n  (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
-            continue;
-          }
-          let patchText = String(f.patch);
-          if (patchText.length > remaining) {
-            patchText = patchText.slice(0, remaining) + "\\n... (이하 생략됨)";
-            truncated = true;
-          }
-          usedDiffChars += patchText.length;
-          fileLines.push(\`\${fileMeta}\\n\\\`\\\`\\\`diff\\n\${patchText}\\n\\\`\\\`\\\`\`);
+          chunks.push(\`\${item.header}\\n\${fileLines.join("\\n")}\`);
         }
-        chunks.push(\`\${header}\\n\${fileLines.join("\\n")}\`);
-      } catch (err) {
-        chunks.push(\`\${header}\\n- Diff 조회 오류: \${err?.message || err}\`);
       }
     }
 
@@ -560,60 +601,84 @@ async function fetchGitCommitsSource(src, ctx = {}) {
   const chunks = [];
   let usedDiffChars = 0;
   let truncated = false;
+  const targetCommits = commits.slice(0, maxCommits);
 
-  for (const c of commits.slice(0, maxCommits)) {
+  const formatGitlabCommitHeader = (c) => {
     const sha = c.id || "";
     const shortSha = c.short_id || sha.slice(0, 7);
     const author = c.author_name || "unknown";
     const date = c.committed_date || c.created_at || "";
     const message = String(c.title || c.message || "").split("\\n")[0];
-    const header = \`### Commit \${shortSha} — \${message}\\n- Author: \${author}\\n- Date: \${date}\`;
+    return \`### Commit \${shortSha} — \${message}\\n- Author: \${author}\\n- Date: \${date}\`;
+  };
 
-    if (!includeDiff) {
-      chunks.push(header);
-      continue;
+  if (!includeDiff) {
+    for (const c of targetCommits) {
+      chunks.push(formatGitlabCommitHeader(c));
     }
-
-    try {
-      const diffRes = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/repository/commits/\${encodeURIComponent(sha)}/diff\`, {
-        headers,
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (!diffRes.ok) {
-        chunks.push(\`\${header}\\n- Diff 조회 실패: HTTP \${diffRes.status}\`);
+  } else {
+    for (let batchStart = 0; batchStart < targetCommits.length; batchStart += CONTEXT_CONCURRENCY) {
+      const batch = targetCommits.slice(batchStart, batchStart + CONTEXT_CONCURRENCY);
+      if (usedDiffChars >= maxDiffChars) {
+        truncated = true;
+        for (const c of batch) {
+          chunks.push(\`\${formatGitlabCommitHeader(c)}\\n- (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
+        }
         continue;
       }
-      const diffs = await diffRes.json();
-      const fileLines = [];
-      for (const f of Array.isArray(diffs) ? diffs : []) {
-        const filename = f.new_path || f.old_path || "unknown";
-        const fileStatus = f.new_file ? "added" : f.deleted_file ? "deleted" : f.renamed_file ? "renamed" : "modified";
-        const fileMeta = \`- File: \${filename} (\${fileStatus})\`;
-        if (isSkippableDiffFile(filename)) {
-          fileLines.push(\`\${fileMeta}\\n  (lockfile/minified diff 생략)\`);
+
+      const batchResults = await mapWithConcurrency(batch, CONTEXT_CONCURRENCY, async (c) => {
+        const sha = c.id || "";
+        const header = formatGitlabCommitHeader(c);
+        try {
+          const diffRes = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/repository/commits/\${encodeURIComponent(sha)}/diff\`, {
+            headers,
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          });
+          if (!diffRes.ok) {
+            return { header, errorLine: \`- Diff 조회 실패: HTTP \${diffRes.status}\` };
+          }
+          const diffs = await diffRes.json();
+          return { header, diffs: Array.isArray(diffs) ? diffs : [] };
+        } catch (err) {
+          return { header, errorLine: \`- Diff 조회 오류: \${err?.message || err}\` };
+        }
+      });
+
+      for (const item of batchResults) {
+        if (item.errorLine) {
+          chunks.push(\`\${item.header}\\n\${item.errorLine}\`);
           continue;
         }
-        if (!f.diff) {
-          fileLines.push(fileMeta);
-          continue;
+        const fileLines = [];
+        for (const f of item.diffs) {
+          const filename = f.new_path || f.old_path || "unknown";
+          const fileStatus = f.new_file ? "added" : f.deleted_file ? "deleted" : f.renamed_file ? "renamed" : "modified";
+          const fileMeta = \`- File: \${filename} (\${fileStatus})\`;
+          if (isSkippableDiffFile(filename)) {
+            fileLines.push(\`\${fileMeta}\\n  (lockfile/minified diff 생략)\`);
+            continue;
+          }
+          if (!f.diff) {
+            fileLines.push(fileMeta);
+            continue;
+          }
+          const remaining = maxDiffChars - usedDiffChars;
+          if (remaining <= 0) {
+            truncated = true;
+            fileLines.push(\`\${fileMeta}\\n  (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
+            continue;
+          }
+          let patchText = String(f.diff);
+          if (patchText.length > remaining) {
+            patchText = patchText.slice(0, remaining) + "\\n... (이하 생략됨)";
+            truncated = true;
+          }
+          usedDiffChars += patchText.length;
+          fileLines.push(\`\${fileMeta}\\n\\\`\\\`\\\`diff\\n\${patchText}\\n\\\`\\\`\\\`\`);
         }
-        const remaining = maxDiffChars - usedDiffChars;
-        if (remaining <= 0) {
-          truncated = true;
-          fileLines.push(\`\${fileMeta}\\n  (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
-          continue;
-        }
-        let patchText = String(f.diff);
-        if (patchText.length > remaining) {
-          patchText = patchText.slice(0, remaining) + "\\n... (이하 생략됨)";
-          truncated = true;
-        }
-        usedDiffChars += patchText.length;
-        fileLines.push(\`\${fileMeta}\\n\\\`\\\`\\\`diff\\n\${patchText}\\n\\\`\\\`\\\`\`);
+        chunks.push(\`\${item.header}\\n\${fileLines.join("\\n")}\`);
       }
-      chunks.push(\`\${header}\\n\${fileLines.join("\\n")}\`);
-    } catch (err) {
-      chunks.push(\`\${header}\\n- Diff 조회 오류: \${err?.message || err}\`);
     }
   }
 
@@ -694,7 +759,7 @@ async function fetchGitItemsSource(src, ctx = {}) {
     let usedChars = 0;
     let truncated = false;
 
-    for (const item of filtered) {
+    const prepared = filtered.map((item) => {
       const isPr = Boolean(item?.pull_request);
       const kindTag = isPr ? "PR" : "Issue";
       const author = item.user?.login || "unknown";
@@ -710,36 +775,75 @@ async function fetchGitItemsSource(src, ctx = {}) {
       if (labelNames) lines.push(\`- Labels: \${labelNames}\`);
       if (item.html_url) lines.push(\`- URL: \${item.html_url}\`);
       if (excerpt) lines.push(\`- Body: \${excerpt}\`);
+      return { item, baseBlock: lines.join("\\n") };
+    });
 
-      let block = lines.join("\\n");
-      if (includeComments && usedChars + block.length < MAX_ITEMS_CHARS && item.number) {
-        try {
-          const cRes = await fetch(
-            \`\${apiBase}/repos/\${repo}/issues/\${encodeURIComponent(String(item.number))}/comments?per_page=3&sort=updated&direction=desc\`,
-            { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
-          );
-          if (cRes.ok) {
-            const comments = await cRes.json();
-            if (Array.isArray(comments) && comments.length > 0) {
-              const cLines = comments.slice(0, 3).map((c) => {
-                const cUser = c.user?.login || "unknown";
-                const cBody = String(c.body || "").replace(/\\s+/g, " ").trim().slice(0, 300);
-                return \`  - \${cUser}: \${cBody}\`;
-              });
-              block += "\\n- Recent Comments:\\n" + cLines.join("\\n");
-            }
-          }
-        } catch {
-          // Ignore individual comment fetch errors
+    if (!includeComments) {
+      for (const entry of prepared) {
+        if (usedChars + entry.baseBlock.length > MAX_ITEMS_CHARS) {
+          truncated = true;
+          break;
         }
+        usedChars += entry.baseBlock.length;
+        chunks.push(entry.baseBlock);
       }
+    } else {
+      for (let batchStart = 0; batchStart < prepared.length; batchStart += CONTEXT_CONCURRENCY) {
+        if (usedChars >= MAX_ITEMS_CHARS) {
+          truncated = true;
+          break;
+        }
+        const batch = prepared.slice(batchStart, batchStart + CONTEXT_CONCURRENCY);
+        let projectedChars = usedChars;
+        const shouldFetchComments = batch.map((entry) => {
+          if (projectedChars >= MAX_ITEMS_CHARS || projectedChars + entry.baseBlock.length >= MAX_ITEMS_CHARS) {
+            projectedChars += entry.baseBlock.length;
+            return false;
+          }
+          projectedChars += entry.baseBlock.length;
+          return Boolean(entry.item.number);
+        });
 
-      if (usedChars + block.length > MAX_ITEMS_CHARS) {
-        truncated = true;
-        break;
+        const batchComments = await mapWithConcurrency(batch, CONTEXT_CONCURRENCY, async (entry, idx) => {
+          if (!shouldFetchComments[idx]) return "";
+          try {
+            const cRes = await fetch(
+              \`\${apiBase}/repos/\${repo}/issues/\${encodeURIComponent(String(entry.item.number))}/comments?per_page=3&sort=updated&direction=desc\`,
+              { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+            );
+            if (cRes.ok) {
+              const comments = await cRes.json();
+              if (Array.isArray(comments) && comments.length > 0) {
+                const cLines = comments.slice(0, 3).map((c) => {
+                  const cUser = c.user?.login || "unknown";
+                  const cBody = String(c.body || "").replace(/\\s+/g, " ").trim().slice(0, 300);
+                  return \`  - \${cUser}: \${cBody}\`;
+                });
+                return "\\n- Recent Comments:\\n" + cLines.join("\\n");
+              }
+            }
+          } catch {
+            // Ignore individual comment fetch errors
+          }
+          return "";
+        });
+
+        let budgetExceeded = false;
+        for (let i = 0; i < batch.length; i++) {
+          let block = batch[i].baseBlock;
+          if (usedChars + block.length < MAX_ITEMS_CHARS && batchComments[i]) {
+            block += batchComments[i];
+          }
+          if (usedChars + block.length > MAX_ITEMS_CHARS) {
+            truncated = true;
+            budgetExceeded = true;
+            break;
+          }
+          usedChars += block.length;
+          chunks.push(block);
+        }
+        if (budgetExceeded) break;
       }
-      usedChars += block.length;
-      chunks.push(block);
     }
 
     const truncNote = truncated ? \`\\n\\n(참고: 일부 항목은 최대 \${MAX_ITEMS_CHARS}자 제한으로 생략되었습니다)\` : "";
@@ -762,25 +866,35 @@ async function fetchGitItemsSource(src, ctx = {}) {
   if (itemKind !== "prs") endpoints.push({ kind: "issue", seg: "issues", prefix: "#" });
   if (itemKind !== "issues") endpoints.push({ kind: "mr", seg: "merge_requests", prefix: "!" });
 
-  for (const ep of endpoints) {
-    const q = new URLSearchParams({
-      state: glState,
-      updated_after: sinceIso,
-      order_by: "updated_at",
-      sort: "desc",
-      per_page: String(maxItems),
-    });
-    if (labels) q.set("labels", labels);
-    const res = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/\${ep.seg}?\${q.toString()}\`, {
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (!res.ok) {
-      return \`<external_context type="git_items" provider="gitlab" repo="\${repo}" label="\${label}" status="error">GitLab \${ep.seg} 조회 실패\${formatGitAuthHint("gitlab", res.status)}</external_context>\`;
-    }
-    const items = await res.json();
-    for (const item of Array.isArray(items) ? items : []) {
-      combined.push({ ...item, __kind: ep.kind, __seg: ep.seg, __prefix: ep.prefix });
+  const endpointResults = await Promise.all(
+    endpoints.map(async (ep) => {
+      const q = new URLSearchParams({
+        state: glState,
+        updated_after: sinceIso,
+        order_by: "updated_at",
+        sort: "desc",
+        per_page: String(maxItems),
+      });
+      if (labels) q.set("labels", labels);
+      const res = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/\${ep.seg}?\${q.toString()}\`, {
+        headers,
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          errorXml: \`<external_context type="git_items" provider="gitlab" repo="\${repo}" label="\${label}" status="error">GitLab \${ep.seg} 조회 실패\${formatGitAuthHint("gitlab", res.status)}</external_context>\`,
+        };
+      }
+      const items = await res.json();
+      return { ok: true, ep, items: Array.isArray(items) ? items : [] };
+    })
+  );
+
+  for (const r of endpointResults) {
+    if (!r.ok) return r.errorXml;
+    for (const item of r.items) {
+      combined.push({ ...item, __kind: r.ep.kind, __seg: r.ep.seg, __prefix: r.ep.prefix });
     }
   }
 
@@ -793,7 +907,8 @@ async function fetchGitItemsSource(src, ctx = {}) {
   const chunks = [];
   let usedChars = 0;
   let truncated = false;
-  for (const item of selected) {
+
+  const prepared = selected.map((item) => {
     const kindTag = item.__kind === "mr" ? "MR" : "Issue";
     const author = item.author?.username || item.author?.name || "unknown";
     const labelNames = Array.isArray(item.labels) ? item.labels.filter(Boolean).join(", ") : "";
@@ -806,37 +921,76 @@ async function fetchGitItemsSource(src, ctx = {}) {
     if (labelNames) lines.push(\`- Labels: \${labelNames}\`);
     if (item.web_url) lines.push(\`- URL: \${item.web_url}\`);
     if (excerpt) lines.push(\`- Body: \${excerpt}\`);
-    let block = lines.join("\\n");
+    return { item, baseBlock: lines.join("\\n") };
+  });
 
-    if (includeComments && usedChars + block.length < MAX_ITEMS_CHARS && item.iid) {
-      try {
-        const nRes = await fetch(
-          \`\${glBase}/api/v4/projects/\${encodedRepo}/\${item.__seg}/\${encodeURIComponent(String(item.iid))}/notes?per_page=5&sort=desc\`,
-          { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
-        );
-        if (nRes.ok) {
-          const notes = await nRes.json();
-          const userNotes = (Array.isArray(notes) ? notes : []).filter((n) => !n?.system).slice(0, 3);
-          if (userNotes.length > 0) {
-            const nLines = userNotes.map((n) => {
-              const nUser = n.author?.username || n.author?.name || "unknown";
-              const nBody = String(n.body || "").replace(/\\s+/g, " ").trim().slice(0, 300);
-              return \`  - \${nUser}: \${nBody}\`;
-            });
-            block += "\\n- Recent Comments:\\n" + nLines.join("\\n");
-          }
-        }
-      } catch {
-        // Ignore individual note fetch errors
+  if (!includeComments) {
+    for (const entry of prepared) {
+      if (usedChars + entry.baseBlock.length > MAX_ITEMS_CHARS) {
+        truncated = true;
+        break;
       }
+      usedChars += entry.baseBlock.length;
+      chunks.push(entry.baseBlock);
     }
+  } else {
+    for (let batchStart = 0; batchStart < prepared.length; batchStart += CONTEXT_CONCURRENCY) {
+      if (usedChars >= MAX_ITEMS_CHARS) {
+        truncated = true;
+        break;
+      }
+      const batch = prepared.slice(batchStart, batchStart + CONTEXT_CONCURRENCY);
+      let projectedChars = usedChars;
+      const shouldFetchNotes = batch.map((entry) => {
+        if (projectedChars >= MAX_ITEMS_CHARS || projectedChars + entry.baseBlock.length >= MAX_ITEMS_CHARS) {
+          projectedChars += entry.baseBlock.length;
+          return false;
+        }
+        projectedChars += entry.baseBlock.length;
+        return Boolean(entry.item.iid);
+      });
 
-    if (usedChars + block.length > MAX_ITEMS_CHARS) {
-      truncated = true;
-      break;
+      const batchNotes = await mapWithConcurrency(batch, CONTEXT_CONCURRENCY, async (entry, idx) => {
+        if (!shouldFetchNotes[idx]) return "";
+        try {
+          const nRes = await fetch(
+            \`\${glBase}/api/v4/projects/\${encodedRepo}/\${entry.item.__seg}/\${encodeURIComponent(String(entry.item.iid))}/notes?per_page=5&sort=desc\`,
+            { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+          );
+          if (nRes.ok) {
+            const notes = await nRes.json();
+            const userNotes = (Array.isArray(notes) ? notes : []).filter((n) => !n?.system).slice(0, 3);
+            if (userNotes.length > 0) {
+              const nLines = userNotes.map((n) => {
+                const nUser = n.author?.username || n.author?.name || "unknown";
+                const nBody = String(n.body || "").replace(/\\s+/g, " ").trim().slice(0, 300);
+                return \`  - \${nUser}: \${nBody}\`;
+              });
+              return "\\n- Recent Comments:\\n" + nLines.join("\\n");
+            }
+          }
+        } catch {
+          // Ignore individual note fetch errors
+        }
+        return "";
+      });
+
+      let budgetExceeded = false;
+      for (let i = 0; i < batch.length; i++) {
+        let block = batch[i].baseBlock;
+        if (usedChars + block.length < MAX_ITEMS_CHARS && batchNotes[i]) {
+          block += batchNotes[i];
+        }
+        if (usedChars + block.length > MAX_ITEMS_CHARS) {
+          truncated = true;
+          budgetExceeded = true;
+          break;
+        }
+        usedChars += block.length;
+        chunks.push(block);
+      }
+      if (budgetExceeded) break;
     }
-    usedChars += block.length;
-    chunks.push(block);
   }
 
   const truncNote = truncated ? \`\\n\\n(참고: 일부 항목은 최대 \${MAX_ITEMS_CHARS}자 제한으로 생략되었습니다)\` : "";
@@ -845,29 +999,21 @@ async function fetchGitItemsSource(src, ctx = {}) {
 
 async function fetchContextSources(sources, ctx = {}) {
   if (!Array.isArray(sources) || sources.length === 0) return "";
-  const sections = [];
-
-  for (const src of sources) {
+  const sections = await mapWithConcurrency(sources, CONTEXT_CONCURRENCY, async (src) => {
     if (src.type === "git_commits") {
       try {
-        sections.push(await fetchGitCommitsSource(src, ctx));
+        return await fetchGitCommitsSource(src, ctx);
       } catch (err) {
-        sections.push(
-          \`<external_context type="git_commits" repo="\${src.repo || ""}" status="error">커밋 수집 실패: \${err?.message || err}</external_context>\`
-        );
+        return \`<external_context type="git_commits" repo="\${src.repo || ""}" status="error">커밋 수집 실패: \${err?.message || err}</external_context>\`;
       }
-      continue;
     }
 
     if (src.type === "git_items") {
       try {
-        sections.push(await fetchGitItemsSource(src, ctx));
+        return await fetchGitItemsSource(src, ctx);
       } catch (err) {
-        sections.push(
-          \`<external_context type="git_items" repo="\${src.repo || ""}" status="error">이슈/PR 수집 실패: \${err?.message || err}</external_context>\`
-        );
+        return \`<external_context type="git_items" repo="\${src.repo || ""}" status="error">이슈/PR 수집 실패: \${err?.message || err}</external_context>\`;
       }
-      continue;
     }
 
     const label = src.label || src.url;
@@ -877,8 +1023,7 @@ async function fetchContextSources(sources, ctx = {}) {
         headers: { "User-Agent": "Linda-Runner/0.1 (+https://github.com)" },
       });
       if (!res.ok) {
-        sections.push(\`<external_context type="\${src.type}" label="\${label}" url="\${src.url}" status="error">HTTP \${res.status} 수집 실패</external_context>\`);
-        continue;
+        return \`<external_context type="\${src.type}" label="\${label}" url="\${src.url}" status="error">HTTP \${res.status} 수집 실패</external_context>\`;
       }
       const rawText = await res.text();
       if (src.type === "rss") {
@@ -892,21 +1037,14 @@ async function fetchContextSources(sources, ctx = {}) {
             return parts.join("\\n");
           })
           .join("\\n");
-        sections.push(
-          \`<external_context type="rss" label="\${label}" url="\${src.url}">\\n\${formatted || "(항목 없음)"}\\n</external_context>\`
-        );
-      } else {
-        const text = stripHtml(rawText).slice(0, MAX_URL_CHARS);
-        sections.push(
-          \`<external_context type="url" label="\${label}" url="\${src.url}">\\n\${text}\\n</external_context>\`
-        );
+        return \`<external_context type="rss" label="\${label}" url="\${src.url}">\\n\${formatted || "(항목 없음)"}\\n</external_context>\`;
       }
+      const text = stripHtml(rawText).slice(0, MAX_URL_CHARS);
+      return \`<external_context type="url" label="\${label}" url="\${src.url}">\\n\${text}\\n</external_context>\`;
     } catch (err) {
-      sections.push(
-        \`<external_context type="\${src.type}" label="\${label}" url="\${src.url}" status="error">수집 실패: \${err?.message || err}</external_context>\`
-      );
+      return \`<external_context type="\${src.type}" label="\${label}" url="\${src.url}" status="error">수집 실패: \${err?.message || err}</external_context>\`;
     }
-  }
+  });
 
   return sections.join("\\n\\n");
 }
@@ -2383,6 +2521,42 @@ function findBinaryOnPath(binaryName) {
   }
 }
 
+const SAFE_SUBPROCESS_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "NODE_ENV",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "USER",
+  "SHELL",
+  "TERM",
+  "NO_COLOR",
+];
+
+function buildSanitizedSubprocessEnv({ llmSecretKey = null, extraEnv = {} } = {}) {
+  const env = {};
+  for (const key of SAFE_SUBPROCESS_ENV_KEYS) {
+    if (process.env[key] !== undefined) {
+      env[key] = process.env[key];
+    }
+  }
+  if (llmSecretKey && process.env[llmSecretKey] !== undefined) {
+    env[llmSecretKey] = process.env[llmSecretKey];
+  }
+  for (const [k, v] of Object.entries(extraEnv || {})) {
+    if (v !== undefined) env[k] = String(v);
+  }
+  return env;
+}
+
 function resolveCodingAgentCommand(cli, cfg, prompt) {
   const customCmd = process.env.LINDA_CODING_AGENT_CMD?.trim();
   if (customCmd) {
@@ -2400,12 +2574,24 @@ function resolveCodingAgentCommand(cli, cfg, prompt) {
   const modelId = cfg.modelId ? String(cfg.modelId).trim() : "";
 
   if (cli === "codex") {
-    const args = ["exec", "--full-auto", ...(modelId ? ["--model", modelId] : []), prompt];
+    const args = [
+      "exec",
+      "--sandbox",
+      "workspace-write",
+      ...(modelId ? ["--model", modelId] : []),
+      prompt,
+    ];
     if (findBinaryOnPath("codex")) return { cmd: "codex", args, extraEnv: {} };
     return { cmd: "npx", args: ["-y", "@openai/codex", ...args], extraEnv: {} };
   }
   if (cli === "gemini") {
-    const args = ["-p", prompt, "--yolo", ...(modelId ? ["-m", modelId] : [])];
+    const args = [
+      "-p",
+      prompt,
+      "--approval-mode",
+      "auto_edit",
+      ...(modelId ? ["-m", modelId] : []),
+    ];
     if (findBinaryOnPath("gemini")) return { cmd: "gemini", args, extraEnv: {} };
     return { cmd: "npx", args: ["-y", "@google/gemini-cli", ...args], extraEnv: {} };
   }
@@ -2413,7 +2599,8 @@ function resolveCodingAgentCommand(cli, cfg, prompt) {
   const args = [
     "-p",
     prompt,
-    "--dangerously-skip-permissions",
+    "--allowedTools",
+    "Read,Edit,Write,Glob,Grep",
     "--max-turns",
     maxTurns,
     ...(modelId ? ["--model", modelId] : []),
@@ -2422,21 +2609,33 @@ function resolveCodingAgentCommand(cli, cfg, prompt) {
   return { cmd: "npx", args: ["-y", "@anthropic-ai/claude-code", ...args], extraEnv: {} };
 }
 
-function buildCloneUrl(provider, targetRepo, apiBase, token) {
+function stripUrlCredentials(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      parsed.username = "";
+      parsed.password = "";
+      return parsed.toString().replace(/\\/+$/, "");
+    }
+  } catch {
+    // Keep original if not a standard URL
+  }
+  return String(rawUrl || "").replace(/\\/+$/, "");
+}
+
+function buildCloneUrl(provider, targetRepo, apiBase) {
   const overrideBase = process.env.LINDA_GIT_CLONE_BASE_URL?.trim();
   if (overrideBase) {
     if (overrideBase.startsWith("file://") || overrideBase.startsWith("/")) {
       const normalizedBase = overrideBase.replace(/\\/+$/, "");
       return normalizedBase.endsWith(".git") ? normalizedBase : \`\${normalizedBase}/\${targetRepo}.git\`;
     }
-    return \`\${overrideBase.replace(/\\/+$/, "")}/\${targetRepo}.git\`;
+    const cleanBase = stripUrlCredentials(overrideBase);
+    return cleanBase.endsWith(".git") ? cleanBase : \`\${cleanBase}/\${targetRepo}.git\`;
   }
   if (provider === "github") {
-    return token
-      ? \`https://x-access-token:\${encodeURIComponent(token)}@github.com/\${targetRepo}.git\`
-      : \`https://github.com/\${targetRepo}.git\`;
+    return \`https://github.com/\${targetRepo}.git\`;
   }
-  const trusted = parseTrustedGitLabOrigin();
   let parsed;
   try {
     parsed = new URL(apiBase);
@@ -2449,11 +2648,48 @@ function buildCloneUrl(provider, targetRepo, apiBase, token) {
   if (parsed.username || parsed.password) {
     throw new Error("보안 정책상 GitLab 저장소 URL에 인증 정보를 포함할 수 없습니다.");
   }
-  const safeToken = parsed.origin === trusted.origin ? token : "";
   const basePath = parsed.pathname.replace(/\\/+$/, "");
-  return safeToken
-    ? \`https://oauth2:\${encodeURIComponent(safeToken)}@\${parsed.host}\${basePath}/\${targetRepo}.git\`
-    : \`https://\${parsed.host}\${basePath}/\${targetRepo}.git\`;
+  return \`https://\${parsed.host}\${basePath}/\${targetRepo}.git\`;
+}
+
+function buildGitHttpAuthArgs(provider, cloneUrl, token) {
+  if (!token || !/^https?:\\/\\//i.test(String(cloneUrl || ""))) {
+    return { args: [], secretValue: null };
+  }
+  if (provider === "gitlab" && !process.env.LINDA_GIT_CLONE_BASE_URL?.trim()) {
+    let parsed;
+    try {
+      parsed = new URL(cloneUrl);
+    } catch {
+      return { args: [], secretValue: null };
+    }
+    if (parsed.protocol !== "https:") {
+      return { args: [], secretValue: null };
+    }
+    const trusted = parseTrustedGitLabOrigin();
+    if (parsed.origin !== trusted.origin) {
+      return { args: [], secretValue: null };
+    }
+  }
+  const username = provider === "github" ? "x-access-token" : "oauth2";
+  const basic = Buffer.from(\`\${username}:\${token}\`, "utf8").toString("base64");
+  return {
+    args: ["-c", \`http.extraHeader=Authorization: Basic \${basic}\`],
+    secretValue: basic,
+  };
+}
+
+function assertNoTokenInGitConfig(repoDir, token) {
+  if (!token) return;
+  const gitConfigPath = path.join(repoDir, ".git", "config");
+  if (!fs.existsSync(gitConfigPath)) return;
+  const content = fs.readFileSync(gitConfigPath, "utf8");
+  const encoded = encodeURIComponent(token);
+  if (content.includes(token) || (encoded && content.includes(encoded))) {
+    throw new Error(
+      "보안 가드레일: .git/config에 평문 Git 토큰이 남아 있어 코딩 에이전트 실행을 중단합니다."
+    );
+  }
 }
 
 function sanitizeBranchSegment(raw) {
@@ -2494,7 +2730,9 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
   }
 
   const { provider, apiBase, token } = resolveGitBaseAndToken(cfg.provider, cfg.baseUrl);
-  const cloneUrl = buildCloneUrl(provider, targetRepo, apiBase, token);
+  const cloneUrl = buildCloneUrl(provider, targetRepo, apiBase);
+  const gitAuth = buildGitHttpAuthArgs(provider, cloneUrl, token);
+  const allSecretValues = gitAuth.secretValue ? [...secretValues, gitAuth.secretValue] : secretValues;
   const timeoutMinutes = Math.max(5, Math.min(45, Number(cfg.timeoutMinutes) || 15));
   const linkedIssue = chainContext?.linkedIssue || null;
 
@@ -2505,15 +2743,16 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-agent-"));
   const repoDir = path.join(workDir, "repo");
   try {
-    const cloneRes = spawnSync("git", ["clone", "--depth", "50", cloneUrl, repoDir], {
+    const cloneRes = spawnSync("git", [...gitAuth.args, "clone", "--depth", "50", cloneUrl, repoDir], {
       encoding: "utf8",
       timeout: 120_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     });
     if (cloneRes.status !== 0) {
       throw new Error(
         maskSecrets(
           \`저장소 clone 실패 (\${targetRepo}): \${cloneRes.stderr || cloneRes.stdout || "알 수 없는 오류"}\`,
-          secretValues
+          allSecretValues
         )
       );
     }
@@ -2555,7 +2794,13 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
     spawnSync("git", ["config", "user.name", "Linda Coding Agent"], { cwd: repoDir });
     spawnSync("git", ["config", "user.email", "linda-bot@users.noreply.github.com"], { cwd: repoDir });
 
+    assertNoTokenInGitConfig(repoDir, token);
+
     const { cmd, args, extraEnv } = resolveCodingAgentCommand(cli, cfg, fullPrompt);
+    const agentEnv = buildSanitizedSubprocessEnv({
+      llmSecretKey: cfg.allowRunnerAuth ? null : secretKeyName,
+      extraEnv,
+    });
     console.log(\`[Linda] 코딩 에이전트 실행 시작: \${cli} (\${targetRepo}, 제한 \${timeoutMinutes}분)\`);
     const agentRes = spawnSync(cmd, args, {
       cwd: repoDir,
@@ -2563,7 +2808,7 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
       timeout: timeoutMinutes * 60 * 1000,
       killSignal: "SIGTERM",
       maxBuffer: 10 * 1024 * 1024,
-      env: { ...process.env, ...extraEnv },
+      env: agentEnv,
     });
 
     const combinedOutput = maskSecrets(
@@ -2613,6 +2858,7 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
         encoding: "utf8",
         timeout: 5 * 60 * 1000,
         maxBuffer: 5 * 1024 * 1024,
+        env: buildSanitizedSubprocessEnv(),
       });
       const testOut = maskSecrets(
         \`\${testRes.stdout || ""}\\n\${testRes.stderr || ""}\`.trim().slice(-2000),
@@ -2669,14 +2915,15 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
     const activeBranch = (activeBranchRes.stdout || "").trim();
     assertSafeTargetBranch(activeBranch, baseBranch);
 
-    const pushRes = spawnSync("git", ["push", "-u", "origin", activeBranch], {
+    const pushRes = spawnSync("git", [...gitAuth.args, "push", "-u", "origin", activeBranch], {
       cwd: repoDir,
       encoding: "utf8",
       timeout: 120_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     });
     if (pushRes.status !== 0) {
       throw new Error(
-        maskSecrets(\`브랜치 푸시 실패 (\${activeBranch}): \${pushRes.stderr || pushRes.stdout || ""}\`, secretValues)
+        maskSecrets(\`브랜치 푸시 실패 (\${activeBranch}): \${pushRes.stderr || pushRes.stdout || ""}\`, allSecretValues)
       );
     }
 
@@ -3066,10 +3313,20 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
   try {
     const mentionResult = resolveMentions(cwd, task.prompt?.body || "", allTasks, task.mentionOptions);
     resolvedMentions = mentionResult.resolvedMentions;
-    const contextBlock = await fetchContextSources(task.contextSources || [], {
-      cwd,
-      taskId: task.id,
-    });
+    const hasExternalContextSources =
+      Array.isArray(task.contextSources) && task.contextSources.length > 0;
+    const allowExternalContext = Boolean(task.codingAgent?.allowExternalContext);
+    let contextBlock = "";
+    if (taskKind === "coding_agent" && hasExternalContextSources && !allowExternalContext) {
+      console.warn(
+        \`[Linda] 보안 가드레일: 코딩 에이전트 작업(\${task.id})의 외부 컨텍스트 소스(\${task.contextSources.length}개)는 allowExternalContext가 비활성화되어 있어 프롬프트에 포함하지 않습니다.\`
+      );
+    } else {
+      contextBlock = await fetchContextSources(task.contextSources || [], {
+        cwd,
+        taskId: task.id,
+      });
+    }
     const userPrompt = contextBlock
       ? \`\${mentionResult.promptBody}\\n\\n---\\n참고 외부 컨텍스트:\\n\${contextBlock}\`
       : mentionResult.promptBody;

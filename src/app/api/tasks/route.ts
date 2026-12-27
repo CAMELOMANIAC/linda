@@ -1,13 +1,11 @@
 import { NextResponse } from "next/server";
-import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "@/lib/constants";
+import { LATEST_RUNNER_VERSION } from "@/lib/constants";
 import { createProviderFromSession } from "@/lib/providers/factory";
 import {
-  LindaConfigSchema,
-  LindaTaskSchema,
-  slugifyTaskId,
-  type LindaConfig,
-  type LindaTask,
-} from "@/lib/schemas";
+  loadAllTasks,
+  readWorkspaceConfig,
+} from "@/lib/providers/workspace-store";
+import { LindaTaskSchema, slugifyTaskId } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
 import {
   assertSafeTaskAutomationUrls,
@@ -21,40 +19,12 @@ export async function GET() {
   }
   try {
     const provider = createProviderFromSession(session);
-    const [configFile, loadedTasks] = await Promise.all([
-      provider.readFile(session.repo, ".linda/config.json"),
+    const [config, loadedTasks] = await Promise.all([
+      readWorkspaceConfig(provider, session.repo),
       provider.listTasks
         ? provider.listTasks(session.repo)
-        : (async () => {
-            const taskPaths = await provider.listFiles(
-              session.repo!,
-              ".linda/tasks"
-            );
-            const jsonPaths = taskPaths.filter((p) => p.endsWith(".json"));
-            const files = await Promise.all(
-              jsonPaths.map((p) => provider.readFile(session.repo!, p))
-            );
-            const parsedTasks: LindaTask[] = [];
-            for (const file of files) {
-              if (!file) continue;
-              try {
-                parsedTasks.push(LindaTaskSchema.parse(JSON.parse(file.content)));
-              } catch {
-                // Skip invalid task JSON rather than failing entire workspace load
-              }
-            }
-            return parsedTasks;
-          })(),
+        : loadAllTasks(provider, session.repo),
     ]);
-
-    let config: LindaConfig = DEFAULT_CONFIG;
-    if (configFile) {
-      try {
-        config = LindaConfigSchema.parse(JSON.parse(configFile.content));
-      } catch {
-        config = DEFAULT_CONFIG;
-      }
-    }
 
     const tasks = [...loadedTasks];
     tasks.sort((a, b) => a.createdAt.localeCompare(b.createdAt));

@@ -11,7 +11,6 @@ import {
   mergeGitAttributes,
 } from "../runner-template";
 import {
-  LindaConfigSchema,
   LindaTaskSchema,
   type LindaConfig,
   type LindaTask,
@@ -22,6 +21,11 @@ import type {
   RepoDescriptor,
   SchedulerProvider,
 } from "./types";
+import {
+  hasRemainingBatchUsage,
+  loadAllTasks,
+  readWorkspaceConfig,
+} from "./workspace-store";
 
 const GITHUB_API = "https://api.github.com";
 const GITHUB_GRAPHQL_API = "https://api.github.com/graphql";
@@ -707,16 +711,6 @@ export class GitHubActionsProvider implements SchedulerProvider {
     }
   }
 
-  private async readConfig(repo: RepoDescriptor): Promise<LindaConfig> {
-    const file = await this.readFile(repo, ".linda/config.json");
-    if (!file) return DEFAULT_CONFIG;
-    try {
-      return LindaConfigSchema.parse(JSON.parse(file.content));
-    } catch {
-      return DEFAULT_CONFIG;
-    }
-  }
-
   async setWorkflowEnabled(
     repo: RepoDescriptor,
     workflowFile: string,
@@ -809,53 +803,8 @@ export class GitHubActionsProvider implements SchedulerProvider {
       if (err instanceof GraphQLAuthError) {
         throw err;
       }
-      return await this.loadAllTasksViaRest(repo);
+      return await loadAllTasks(this, repo);
     }
-  }
-
-  private async loadAllTasksViaRest(repo: RepoDescriptor): Promise<LindaTask[]> {
-    const taskFiles = (await this.listFiles(repo, ".linda/tasks")).filter((p) =>
-      p.endsWith(".json")
-    );
-    const contents = await Promise.all(
-      taskFiles.map((p) => this.readFile(repo, p))
-    );
-    const tasks: LindaTask[] = [];
-    for (const file of contents) {
-      if (!file) continue;
-      try {
-        const parsed = LindaTaskSchema.safeParse(JSON.parse(file.content));
-        if (parsed.success) {
-          tasks.push(parsed.data);
-        }
-      } catch {
-        // Ignore invalid task JSON
-      }
-    }
-    return tasks;
-  }
-
-  private async loadAllTasks(repo: RepoDescriptor): Promise<LindaTask[]> {
-    return this.listTasks(repo);
-  }
-
-  private async hasRemainingBatchUsage(
-    repo: RepoDescriptor,
-    excludeTaskId?: string,
-    getTasks?: () => Promise<LindaTask[]>
-  ): Promise<boolean> {
-    const pendingFiles = await this.listFiles(repo, ".linda/pending-batches");
-    if (pendingFiles.some((p) => p.endsWith(".json"))) {
-      return true;
-    }
-    const tasks = getTasks ? await getTasks() : await this.loadAllTasks(repo);
-    return tasks.some(
-      (t) =>
-        (!excludeTaskId || t.id !== excludeTaskId) &&
-        t.model.executionMode === "batch" &&
-        t.enabled &&
-        t.status === "active"
-    );
   }
 
   async upsertTask(
@@ -902,7 +851,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
     let cachedAllTasksPromise: Promise<LindaTask[]> | null = null;
     const getAllTasks = (): Promise<LindaTask[]> => {
       if (!cachedAllTasksPromise) {
-        cachedAllTasksPromise = this.loadAllTasks(repo).then((existingTasks) => [
+        cachedAllTasksPromise = this.listTasks(repo).then((existingTasks) => [
           ...existingTasks.filter((t) => t.id !== task.id),
           task,
         ]);
@@ -926,7 +875,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
 
     const shouldPrefetchCollector = isActiveBatch || webhookChanged;
     const [config, existingWorkflow] = await Promise.all([
-      this.readConfig(repo),
+      readWorkspaceConfig(this, repo),
       prevTask ? this.readFile(repo, wfPath) : Promise.resolve(null),
       shouldPrefetchCollector ? getExistingCollector() : Promise.resolve(null),
     ]);
@@ -973,11 +922,10 @@ export class GitHubActionsProvider implements SchedulerProvider {
         collectorTouched = true;
       }
     } else if (wasBatch) {
-      const hasOtherBatch = await this.hasRemainingBatchUsage(
-        repo,
-        task.id,
-        getAllTasks
-      );
+      const hasOtherBatch = await hasRemainingBatchUsage(this, repo, {
+        excludeTaskId: task.id,
+        getTasks: getAllTasks,
+      });
       if (!hasOtherBatch) {
         if (task.model.executionMode !== "batch") {
           const existingCollector = await getExistingCollector();
@@ -1085,7 +1033,10 @@ export class GitHubActionsProvider implements SchedulerProvider {
       changes.push({ path: wfPath, content: null });
     }
     if (task.model.executionMode === "batch") {
-      const hasOtherBatch = await this.hasRemainingBatchUsage(repo, task.id);
+      const hasOtherBatch = await hasRemainingBatchUsage(this, repo, {
+        excludeTaskId: task.id,
+        getTasks: () => this.listTasks(repo),
+      });
       if (!hasOtherBatch) {
         const collectorPath = ".github/workflows/linda-batch-collector.yml";
         const existingCollector = await this.readFile(repo, collectorPath);
@@ -1120,7 +1071,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
     const existingWf = await this.readFile(repo, wfPath);
     let restored = false;
     if (!existingWf) {
-      const config = await this.readConfig(repo);
+      const config = await readWorkspaceConfig(this, repo);
       const workflowYaml = generateGitHubWorkflowYaml(task, config);
       await this.commitChanges(
         repo,
@@ -1150,7 +1101,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
           throw err;
         }
         if (!restored) {
-          const config = await this.readConfig(repo);
+          const config = await readWorkspaceConfig(this, repo);
           const workflowYaml = generateGitHubWorkflowYaml(task, config);
           await this.commitChanges(
             repo,
@@ -1195,7 +1146,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
     const existing = await this.readFile(repo, wfPath);
     let restored = false;
     if (!existing) {
-      const config = await this.readConfig(repo);
+      const config = await readWorkspaceConfig(this, repo);
       await this.commitChanges(
         repo,
         "chore(linda): add batch collector workflow",
@@ -1223,7 +1174,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
           await this.setWorkflowEnabled(repo, wfFile, true).catch(() => {});
         }
         if (!restored) {
-          const config = await this.readConfig(repo);
+          const config = await readWorkspaceConfig(this, repo);
           await this.commitChanges(
             repo,
             "chore(linda): restore batch collector workflow",

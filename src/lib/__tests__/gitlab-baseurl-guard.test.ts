@@ -66,6 +66,7 @@ function loadRunnerHelpers(envOverrides: Record<string, string | undefined>, fet
   }
   const sandbox: Record<string, unknown> = {
     process: { ...process, env: sandboxEnv },
+    Buffer,
     URL,
     AbortSignal,
     console,
@@ -80,6 +81,7 @@ function loadRunnerHelpers(envOverrides: Record<string, string | undefined>, fet
     `${stripped}
     exportsObj.resolveGitBaseAndToken = resolveGitBaseAndToken;
     exportsObj.buildCloneUrl = buildCloneUrl;
+    exportsObj.buildGitHttpAuthArgs = buildGitHttpAuthArgs;
     exportsObj.postLinkedIssueComment = postLinkedIssueComment;
     `,
     sandbox
@@ -92,9 +94,13 @@ function loadRunnerHelpers(envOverrides: Record<string, string | undefined>, fet
     buildCloneUrl: (
       provider: string,
       targetRepo: string,
-      apiBase: string,
-      token: string
+      apiBase: string
     ) => string;
+    buildGitHttpAuthArgs: (
+      provider: string,
+      cloneUrl: string,
+      token: string
+    ) => { args: string[]; secretValue: string | null };
     postLinkedIssueComment: (
       linkedIssue: { provider: string; repo: string; number: number },
       body: string,
@@ -336,40 +342,59 @@ describe("GitLab automation baseUrl HTTPS & trusted origin guardrails", () => {
       ).toThrow(/오리진/);
     });
 
-    it("enforces HTTPS and refuses to embed token on mismatched origin in buildCloneUrl", () => {
+    it("enforces HTTPS in buildCloneUrl and refuses to attach auth headers on mismatched origin in buildGitHttpAuthArgs", () => {
       const helpers = loadRunnerHelpers({
         LINDA_GITLAB_BASE_URL: "https://gitlab.example.test",
         LINDA_GIT_CLONE_BASE_URL: undefined,
       });
 
-      expect(
-        helpers.buildCloneUrl(
-          "gitlab",
-          "acme/app",
-          "https://gitlab.example.test:443/",
-          "dummy_marker_token_905f2fa"
-        )
-      ).toBe("https://oauth2:dummy_marker_token_905f2fa@gitlab.example.test/acme/app.git");
+      const trustedCloneUrl = helpers.buildCloneUrl(
+        "gitlab",
+        "acme/app",
+        "https://gitlab.example.test:443/"
+      );
+      expect(trustedCloneUrl).toBe("https://gitlab.example.test/acme/app.git");
 
-      // Mismatched HTTPS origin must not receive token
+      const trustedAuth = helpers.buildGitHttpAuthArgs(
+        "gitlab",
+        trustedCloneUrl,
+        "dummy_marker_token_905f2fa"
+      );
+      const expectedBasic = Buffer.from(
+        "oauth2:dummy_marker_token_905f2fa",
+        "utf8"
+      ).toString("base64");
+      expect(trustedAuth.args).toEqual([
+        "-c",
+        `http.extraHeader=Authorization: Basic ${expectedBasic}`,
+      ]);
+      expect(trustedAuth.secretValue).toBe(expectedBasic);
+
+      // Mismatched HTTPS origin must not receive Authorization header
       const untrustedCloneUrl = helpers.buildCloneUrl(
         "gitlab",
         "acme/app",
-        "https://evil.example.test",
-        "dummy_marker_token_905f2fa"
+        "https://evil.example.test"
       );
       expect(untrustedCloneUrl).toBe("https://evil.example.test/acme/app.git");
-      expect(untrustedCloneUrl).not.toContain("dummy_marker_token_905f2fa");
+      const untrustedAuth = helpers.buildGitHttpAuthArgs(
+        "gitlab",
+        untrustedCloneUrl,
+        "dummy_marker_token_905f2fa"
+      );
+      expect(untrustedAuth).toEqual({ args: [], secretValue: null });
 
-      // Cleartext http:// must be rejected
+      // Cleartext http:// must be rejected by buildCloneUrl and refused by buildGitHttpAuthArgs
       expect(() =>
-        helpers.buildCloneUrl(
+        helpers.buildCloneUrl("gitlab", "acme/app", "http://127.0.0.1:8080")
+      ).toThrow(/https:\/\//);
+      expect(
+        helpers.buildGitHttpAuthArgs(
           "gitlab",
-          "acme/app",
-          "http://127.0.0.1:8080",
+          "http://127.0.0.1:8080/acme/app.git",
           "dummy_marker_token_905f2fa"
         )
-      ).toThrow(/https:\/\//);
+      ).toEqual({ args: [], secretValue: null });
     });
 
     it("never sends PRIVATE-TOKEN from postLinkedIssueComment on untrusted or http:// baseUrl", async () => {

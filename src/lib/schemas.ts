@@ -183,6 +183,7 @@ export const CodingAgentConfigSchema = z.object({
   modelId: z.string().max(120).optional(),
   commentOnLinkedIssue: z.boolean().default(true),
   allowRunnerAuth: z.boolean().default(false),
+  allowExternalContext: z.boolean().optional(),
 });
 export type CodingAgentConfig = z.infer<typeof CodingAgentConfigSchema>;
 
@@ -251,6 +252,18 @@ export const LindaTaskSchema = z
         code: z.ZodIssueCode.custom,
         path: ["model", "executionMode"],
         message: "코딩 에이전트 작업은 실시간(realtime) 실행만 지원합니다.",
+      });
+    }
+    if (
+      val.kind === "coding_agent" &&
+      val.contextSources.length > 0 &&
+      !val.codingAgent?.allowExternalContext
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["contextSources"],
+        message:
+          "코딩 에이전트 작업에 외부 컨텍스트 소스를 연결하려면 allowExternalContext 옵션을 명시적으로 활성화해야 합니다.",
       });
     }
   });
