@@ -11,6 +11,7 @@ import {
   generateGitLabCiYaml,
   generateRunnerScript,
   mergeGitAttributes,
+  mergeGitIgnore,
 } from "@/lib/runner-template";
 import type { LindaTask } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
@@ -23,18 +24,27 @@ export async function POST() {
   try {
     const provider = createProviderFromSession(session);
     const collectorPath = ".github/workflows/linda-batch-collector.yml";
-    const [config, existingGitAttrs, pendingPaths, existingCollector, githubTasks] =
-      await Promise.all([
-        readWorkspaceConfig(provider, session.repo),
-        provider.readFile(session.repo, ".gitattributes"),
-        provider.listFiles(session.repo, ".linda/pending-batches"),
-        provider.kind === "github"
-          ? provider.readFile(session.repo, collectorPath)
-          : Promise.resolve(null),
-        provider.kind === "github"
-          ? loadAllTasks(provider, session.repo)
-          : Promise.resolve([] as LindaTask[]),
-      ]);
+    const [
+      config,
+      existingGitAttrs,
+      existingGitIgnore,
+      pendingPaths,
+      existingCollector,
+      githubTasks,
+    ] = await Promise.all([
+      readWorkspaceConfig(provider, session.repo),
+      provider.readFile(session.repo, ".gitattributes"),
+      provider.kind === "gitlab"
+        ? provider.readFile(session.repo, ".gitignore")
+        : Promise.resolve(null),
+      provider.listFiles(session.repo, ".linda/pending-batches"),
+      provider.kind === "github"
+        ? provider.readFile(session.repo, collectorPath)
+        : Promise.resolve(null),
+      provider.kind === "github"
+        ? loadAllTasks(provider, session.repo)
+        : Promise.resolve([] as LindaTask[]),
+    ]);
 
     const updatedConfig = { ...config, runnerVersion: LATEST_RUNNER_VERSION };
     const changes: Array<{ path: string; content: string | null }> = [
@@ -82,6 +92,10 @@ export async function POST() {
         });
       }
     } else if (provider.kind === "gitlab") {
+      const nextGitIgnore = mergeGitIgnore(existingGitIgnore?.content);
+      if (!existingGitIgnore || existingGitIgnore.content !== nextGitIgnore) {
+        changes.push({ path: ".gitignore", content: nextGitIgnore });
+      }
       changes.push({
         path: ".gitlab-ci.yml",
         content: generateGitLabCiYaml(updatedConfig),
