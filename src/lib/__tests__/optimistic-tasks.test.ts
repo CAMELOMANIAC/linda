@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  TaskMutationQueue,
   applyOptimisticCreate,
   applyOptimisticDelete,
   applyOptimisticUpdate,
@@ -332,5 +333,606 @@ describe("background refresh protection against overwriting in-flight mutations"
     const merged = mergeServerTasksWithPending([optimisticNew], pending);
     expect(merged).toHaveLength(1);
     expect(merged[0].id).toBe("new-task-1234");
+  });
+});
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("TaskMutationQueue", () => {
+  it("executes queued mutations strictly sequentially in FIFO order", async () => {
+    const events: string[] = [];
+    let activeCount = 0;
+    let maxActive = 0;
+
+    const d1 = createDeferred<LindaTask>();
+    const d2 = createDeferred<LindaTask>();
+    const d3 = createDeferred<void>();
+
+    const t1 = makeTask({ id: "t1", title: "Task 1" });
+    const t2 = makeTask({ id: "t2", title: "Task 2" });
+    const t3 = makeTask({ id: "t3", title: "Task 3" });
+
+    const queue = new TaskMutationQueue({
+      coalesceWindowMs: 0,
+      executor: {
+        createTask: async (payload) => {
+          activeCount += 1;
+          maxActive = Math.max(maxActive, activeCount);
+          events.push(`start:create:${payload.id}`);
+          const res = await d1.promise;
+          events.push(`end:create:${payload.id}`);
+          activeCount -= 1;
+          return res;
+        },
+        updateTask: async (taskId) => {
+          activeCount += 1;
+          maxActive = Math.max(maxActive, activeCount);
+          events.push(`start:update:${taskId}`);
+          const res = await d2.promise;
+          events.push(`end:update:${taskId}`);
+          activeCount -= 1;
+          return res;
+        },
+        deleteTask: async (taskId) => {
+          activeCount += 1;
+          maxActive = Math.max(maxActive, activeCount);
+          events.push(`start:delete:${taskId}`);
+          await d3.promise;
+          events.push(`end:delete:${taskId}`);
+          activeCount -= 1;
+        },
+      },
+    });
+
+    const p1 = queue.enqueueCreate({
+      optimisticId: "t1",
+      payload: t1,
+      optimisticTask: t1,
+    });
+    const p2 = queue.enqueueUpdate({
+      taskId: "t2",
+      payload: { ...t2, title: "Task 2 Updated" },
+      optimisticTask: { ...t2, title: "Task 2 Updated" },
+      previousTask: t2,
+    });
+    const p3 = queue.enqueueDelete({
+      taskId: "t3",
+      previousTask: t3,
+      originalIndex: 2,
+    });
+
+    // Only the first mutation should have started
+    expect(events).toEqual(["start:create:t1"]);
+    // Pending map and syncingTaskIds reflect both in-flight AND queued mutations
+    expect(Array.from(queue.getSyncingTaskIds()).sort()).toEqual(["t1", "t2"]);
+    expect(queue.getPendingMutations().has("t3")).toBe(true);
+
+    d1.resolve(t1);
+    await p1;
+    expect(events).toEqual(["start:create:t1", "end:create:t1", "start:update:t2"]);
+
+    d2.resolve({ ...t2, title: "Task 2 Updated" });
+    await p2;
+    expect(events).toEqual([
+      "start:create:t1",
+      "end:create:t1",
+      "start:update:t2",
+      "end:update:t2",
+      "start:delete:t3",
+    ]);
+
+    d3.resolve();
+    await p3;
+    await queue.whenIdle();
+
+    expect(maxActive).toBe(1);
+    expect(events).toEqual([
+      "start:create:t1",
+      "end:create:t1",
+      "start:update:t2",
+      "end:update:t2",
+      "start:delete:t3",
+      "end:delete:t3",
+    ]);
+    expect(queue.getPendingMutations().size).toBe(0);
+  });
+
+  it("coalesces rapid consecutive updates/toggles/reschedules within debounce window and preserves pre-burst rollback snapshot", async () => {
+    vi.useFakeTimers();
+    try {
+      const original = makeTask({
+        id: "t1",
+        title: "Original",
+        enabled: true,
+        status: "active",
+      });
+      const step1 = { ...original, enabled: false, status: "paused" as const };
+      const step2 = {
+        ...step1,
+        trigger: { ...step1.trigger, cron: "0 10 * * 1-5" },
+      };
+      const step3 = { ...step2, title: "Final Title" };
+
+      const updateCalls: Array<{ taskId: string; payload: Partial<LindaTask> }> = [];
+      const failedRollbacks: Array<{ taskId: string; previousTask: LindaTask }> = [];
+
+      const queue = new TaskMutationQueue({
+        coalesceWindowMs: 300,
+        executor: {
+          createTask: async () => {
+            throw new Error("unexpected create");
+          },
+          updateTask: async (taskId, payload) => {
+            updateCalls.push({ taskId, payload });
+            throw new Error("Git commit failed");
+          },
+          deleteTask: async () => {
+            throw new Error("unexpected delete");
+          },
+        },
+        callbacks: {
+          onUpdateFailed: (taskId, previousTask) => {
+            failedRollbacks.push({ taskId, previousTask });
+          },
+        },
+      });
+
+      const p1 = queue.enqueueUpdate({
+        taskId: "t1",
+        payload: step1,
+        optimisticTask: step1,
+        previousTask: original,
+      });
+      vi.advanceTimersByTime(100);
+      const p2 = queue.enqueueUpdate({
+        taskId: "t1",
+        payload: step2,
+        optimisticTask: step2,
+        previousTask: step1,
+      });
+      vi.advanceTimersByTime(100);
+      const p3 = queue.enqueueUpdate({
+        taskId: "t1",
+        payload: step3,
+        optimisticTask: step3,
+        previousTask: step2,
+      });
+
+      // Still inside debounce window — nothing dispatched yet, but pending state shows latest optimistic task
+      expect(updateCalls).toHaveLength(0);
+      const merged = mergeServerTasksWithPending(
+        [original],
+        queue.getPendingMutations()
+      );
+      expect(merged[0].title).toBe("Final Title");
+      expect(queue.getSyncingTaskIds().has("t1")).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(300);
+      await Promise.all([p1, p2, p3]);
+      await queue.whenIdle();
+
+      // Only a single PUT was sent with the final coalesced state
+      expect(updateCalls).toHaveLength(1);
+      expect(updateCalls[0].taskId).toBe("t1");
+      expect(updateCalls[0].payload.title).toBe("Final Title");
+      expect(updateCalls[0].payload.enabled).toBe(false);
+      expect(updateCalls[0].payload.trigger?.cron).toBe("0 10 * * 1-5");
+
+      // Rollback snapshot is the pre-burst `original` task, not step2
+      expect(failedRollbacks).toHaveLength(1);
+      expect(failedRollbacks[0].previousTask).toEqual(original);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("coalesces updates arriving while an earlier update is in-flight and updates rollback snapshot to last server-confirmed state", async () => {
+    const s0 = makeTask({ id: "t1", title: "S0" });
+    const s1 = { ...s0, title: "S1" };
+    const s1Server = { ...s1, updatedAt: "2026-04-10T10:00:01.000Z" };
+    const s2 = { ...s1, title: "S2" };
+    const s3 = { ...s2, title: "S3" };
+
+    const d1 = createDeferred<LindaTask>();
+    const updatePayloads: string[] = [];
+    const resolvedEvents: Array<{ title: string; hasFollowUp: boolean }> = [];
+    const failedRollbacks: LindaTask[] = [];
+
+    const queue = new TaskMutationQueue({
+      coalesceWindowMs: 0,
+      executor: {
+        createTask: async () => {
+          throw new Error("unexpected");
+        },
+        updateTask: async (_taskId, payload) => {
+          updatePayloads.push(String(payload.title));
+          if (updatePayloads.length === 1) {
+            return d1.promise;
+          }
+          throw new Error("second update failed");
+        },
+        deleteTask: async () => {
+          throw new Error("unexpected");
+        },
+      },
+      callbacks: {
+        onUpdateResolved: (_id, serverTask, { hasFollowUp }) => {
+          resolvedEvents.push({ title: serverTask.title, hasFollowUp });
+        },
+        onUpdateFailed: (_id, previousTask, _err, { hasFollowUp }) => {
+          if (!hasFollowUp) {
+            failedRollbacks.push(previousTask);
+          }
+        },
+      },
+    });
+
+    const p1 = queue.enqueueUpdate({
+      taskId: "t1",
+      payload: s1,
+      optimisticTask: s1,
+      previousTask: s0,
+    });
+    // While S1 is in-flight, enqueue S2 and S3 -> should coalesce into one follow-up PUT for S3
+    const p2 = queue.enqueueUpdate({
+      taskId: "t1",
+      payload: s2,
+      optimisticTask: s2,
+      previousTask: s1,
+    });
+    const p3 = queue.enqueueUpdate({
+      taskId: "t1",
+      payload: s3,
+      optimisticTask: s3,
+      previousTask: s2,
+    });
+
+    expect(updatePayloads).toEqual(["S1"]);
+    d1.resolve(s1Server);
+
+    await Promise.all([p1, p2, p3]);
+    await queue.whenIdle();
+
+    expect(updatePayloads).toEqual(["S1", "S3"]);
+    expect(resolvedEvents).toEqual([{ title: "S1", hasFollowUp: true }]);
+    // Second PUT failed -> rolls back to last server-confirmed state (s1Server)
+    expect(failedRollbacks).toEqual([s1Server]);
+  });
+
+  it("folds update into a queued create before dispatch so only one POST is sent", async () => {
+    const blocker = createDeferred<void>();
+    const blockerTask = makeTask({ id: "blocker" });
+    const createdOptimistic = makeTask({ id: "new-task-1", title: "Draft" });
+    const updatedOptimistic = { ...createdOptimistic, title: "Edited Before Send" };
+
+    const createCalls: Array<Partial<LindaTask> & { id: string }> = [];
+    const updateCalls: string[] = [];
+
+    const queue = new TaskMutationQueue({
+      coalesceWindowMs: 0,
+      executor: {
+        createTask: async (payload) => {
+          createCalls.push(payload);
+          return makeTask({ ...createdOptimistic, ...payload, id: payload.id });
+        },
+        updateTask: async (taskId) => {
+          updateCalls.push(taskId);
+          return updatedOptimistic;
+        },
+        deleteTask: async () => {
+          await blocker.promise;
+        },
+      },
+    });
+
+    // Block the queue with another mutation so create stays queued
+    const pBlock = queue.enqueueDelete({
+      taskId: "blocker",
+      previousTask: blockerTask,
+      originalIndex: 0,
+    });
+    const pCreate = queue.enqueueCreate({
+      optimisticId: "new-task-1",
+      payload: createdOptimistic,
+      optimisticTask: createdOptimistic,
+    });
+    const pUpdate = queue.enqueueUpdate({
+      taskId: "new-task-1",
+      payload: updatedOptimistic,
+      optimisticTask: updatedOptimistic,
+      previousTask: createdOptimistic,
+    });
+
+    blocker.resolve();
+    await Promise.all([pBlock, pCreate, pUpdate]);
+    await queue.whenIdle();
+
+    expect(createCalls).toHaveLength(1);
+    expect(createCalls[0].title).toBe("Edited Before Send");
+    expect(updateCalls).toHaveLength(0);
+  });
+
+  it("waits for in-flight create to resolve suffixed server ID before sending follow-up update", async () => {
+    const createGate = createDeferred<LindaTask>();
+    const optimistic = makeTask({ id: "draft-1234", title: "Draft" });
+    const serverCreated = makeTask({
+      ...optimistic,
+      id: "draft-1234-2",
+      createdAt: "2026-04-10T11:00:00.000Z",
+    });
+    const edited = { ...optimistic, title: "Edited While Creating" };
+
+    const updateCalls: Array<{ taskId: string; payload: Partial<LindaTask> }> = [];
+    const createResolvedArgs: Array<{
+      optimisticId: string;
+      serverId: string;
+      hasFollowUp: boolean;
+      followUpId?: string;
+    }> = [];
+
+    const queue = new TaskMutationQueue({
+      coalesceWindowMs: 0,
+      executor: {
+        createTask: async () => createGate.promise,
+        updateTask: async (taskId, payload) => {
+          updateCalls.push({ taskId, payload });
+          return makeTask({ ...serverCreated, ...payload, id: taskId });
+        },
+        deleteTask: async () => {},
+      },
+      callbacks: {
+        onCreateResolved: (optimisticId, serverTask, opts) => {
+          createResolvedArgs.push({
+            optimisticId,
+            serverId: serverTask.id,
+            hasFollowUp: opts.hasFollowUp,
+            followUpId: opts.followUpTask?.id,
+          });
+        },
+      },
+    });
+
+    const pCreate = queue.enqueueCreate({
+      optimisticId: "draft-1234",
+      payload: optimistic,
+      optimisticTask: optimistic,
+    });
+    // Create is now in-flight; enqueue update targeting optimisticId
+    const pUpdate = queue.enqueueUpdate({
+      taskId: "draft-1234",
+      payload: edited,
+      optimisticTask: edited,
+      previousTask: optimistic,
+    });
+
+    expect(updateCalls).toHaveLength(0);
+    createGate.resolve(serverCreated);
+
+    await Promise.all([pCreate, pUpdate]);
+    await queue.whenIdle();
+
+    expect(createResolvedArgs).toEqual([
+      {
+        optimisticId: "draft-1234",
+        serverId: "draft-1234-2",
+        hasFollowUp: true,
+        followUpId: "draft-1234-2",
+      },
+    ]);
+    expect(updateCalls).toHaveLength(1);
+    expect(updateCalls[0].taskId).toBe("draft-1234-2");
+    expect(updateCalls[0].payload.id).toBe("draft-1234-2");
+    expect(updateCalls[0].payload.title).toBe("Edited While Creating");
+    expect(queue.resolveTaskId("draft-1234")).toBe("draft-1234-2");
+  });
+
+  it("cancels queued create + delete locally with zero API calls when create has not been dispatched", async () => {
+    const blocker = createDeferred<void>();
+    const blockerTask = makeTask({ id: "blocker" });
+    const optimistic = makeTask({ id: "ephemeral-1", title: "Temp" });
+
+    const createCalls = vi.fn();
+    const deleteCalls: string[] = [];
+    const localCancels: string[] = [];
+
+    const queue = new TaskMutationQueue({
+      coalesceWindowMs: 0,
+      executor: {
+        createTask: async () => {
+          createCalls();
+          return optimistic;
+        },
+        updateTask: async () => optimistic,
+        deleteTask: async (taskId) => {
+          deleteCalls.push(taskId);
+          if (taskId === "blocker") {
+            await blocker.promise;
+          }
+        },
+      },
+      callbacks: {
+        onLocalCancel: (optimisticId) => {
+          localCancels.push(optimisticId);
+        },
+      },
+    });
+
+    const pBlock = queue.enqueueDelete({
+      taskId: "blocker",
+      previousTask: blockerTask,
+      originalIndex: 0,
+    });
+    const pCreate = queue.enqueueCreate({
+      optimisticId: "ephemeral-1",
+      payload: optimistic,
+      optimisticTask: optimistic,
+    });
+    const pDelete = queue.enqueueDelete({
+      taskId: "ephemeral-1",
+      previousTask: optimistic,
+      originalIndex: 1,
+    });
+
+    expect(localCancels).toEqual(["ephemeral-1"]);
+    expect(queue.getPendingMutations().has("ephemeral-1")).toBe(false);
+
+    blocker.resolve();
+    await Promise.all([pBlock, pCreate, pDelete]);
+    await queue.whenIdle();
+
+    expect(createCalls).not.toHaveBeenCalled();
+    expect(deleteCalls).toEqual(["blocker"]);
+  });
+
+  it("waits for in-flight create to resolve suffixed server ID and dispatches DELETE against resolved ID", async () => {
+    const createGate = createDeferred<LindaTask>();
+    const optimistic = makeTask({ id: "temp-create-1", title: "Temp" });
+    const serverCreated = makeTask({ ...optimistic, id: "temp-create-1-srv" });
+    const deletedIds: string[] = [];
+
+    const queue = new TaskMutationQueue({
+      coalesceWindowMs: 0,
+      executor: {
+        createTask: async () => createGate.promise,
+        updateTask: async () => serverCreated,
+        deleteTask: async (taskId) => {
+          deletedIds.push(taskId);
+        },
+      },
+    });
+
+    const pCreate = queue.enqueueCreate({
+      optimisticId: "temp-create-1",
+      payload: optimistic,
+      optimisticTask: optimistic,
+    });
+    const pDelete = queue.enqueueDelete({
+      taskId: "temp-create-1",
+      previousTask: optimistic,
+      originalIndex: 0,
+    });
+
+    // Pending state hides the deleted task from background refreshes
+    const mergedWhileInFlight = mergeServerTasksWithPending(
+      [optimistic],
+      queue.getPendingMutations()
+    );
+    expect(mergedWhileInFlight).toHaveLength(0);
+
+    createGate.resolve(serverCreated);
+    await Promise.all([pCreate, pDelete]);
+    await queue.whenIdle();
+
+    expect(deletedIds).toEqual(["temp-create-1-srv"]);
+  });
+
+  it("drops queued updates when delete arrives and preserves pre-burst previousTask on DELETE failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const original = makeTask({ id: "t1", title: "Server Confirmed" });
+      const edited = { ...original, title: "Optimistic Edit" };
+
+      const updateCalls = vi.fn();
+      const deleteCalls: string[] = [];
+      const deleteRollbacks: Array<{ previousTask: LindaTask; index: number }> = [];
+
+      const queue = new TaskMutationQueue({
+        coalesceWindowMs: 300,
+        executor: {
+          createTask: async () => original,
+          updateTask: async () => {
+            updateCalls();
+            return edited;
+          },
+          deleteTask: async (taskId) => {
+            deleteCalls.push(taskId);
+            throw new Error("DELETE failed");
+          },
+        },
+        callbacks: {
+          onDeleteFailed: (_taskId, previousTask, originalIndex) => {
+            deleteRollbacks.push({ previousTask, index: originalIndex });
+          },
+        },
+      });
+
+      const pUpdate = queue.enqueueUpdate({
+        taskId: "t1",
+        payload: edited,
+        optimisticTask: edited,
+        previousTask: original,
+      });
+
+      // Delete arrives while update is still waiting in debounce window
+      const pDelete = queue.enqueueDelete({
+        taskId: "t1",
+        previousTask: edited,
+        originalIndex: 1,
+      });
+
+      await Promise.all([pUpdate, pDelete]);
+      await queue.whenIdle();
+
+      expect(updateCalls).not.toHaveBeenCalled();
+      expect(deleteCalls).toEqual(["t1"]);
+      // Rollback restores pre-burst `original`, not the unsaved `edited` state
+      expect(deleteRollbacks).toEqual([{ previousTask: original, index: 1 }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops queued follow-up update/delete when in-flight create fails", async () => {
+    const createGate = createDeferred<LindaTask>();
+    const optimistic = makeTask({ id: "fail-create-1", title: "Will Fail" });
+    const edited = { ...optimistic, title: "Follow Up" };
+
+    const updateCalls = vi.fn();
+    const createFailedIds: string[] = [];
+
+    const queue = new TaskMutationQueue({
+      coalesceWindowMs: 0,
+      executor: {
+        createTask: async () => createGate.promise,
+        updateTask: async () => {
+          updateCalls();
+          return edited;
+        },
+        deleteTask: async () => {},
+      },
+      callbacks: {
+        onCreateFailed: (optimisticId) => {
+          createFailedIds.push(optimisticId);
+        },
+      },
+    });
+
+    const pCreate = queue.enqueueCreate({
+      optimisticId: "fail-create-1",
+      payload: optimistic,
+      optimisticTask: optimistic,
+    });
+    const pUpdate = queue.enqueueUpdate({
+      taskId: "fail-create-1",
+      payload: edited,
+      optimisticTask: edited,
+      previousTask: optimistic,
+    });
+
+    createGate.reject(new Error("Create failed"));
+    await Promise.all([pCreate, pUpdate]);
+    await queue.whenIdle();
+
+    expect(updateCalls).not.toHaveBeenCalled();
+    expect(createFailedIds).toEqual(["fail-create-1"]);
+    expect(queue.getPendingMutations().size).toBe(0);
   });
 });
