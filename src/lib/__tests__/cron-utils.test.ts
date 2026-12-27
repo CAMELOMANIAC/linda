@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildZonedDate,
   describeSchedule,
@@ -178,5 +178,141 @@ describe("cron-utils", () => {
     expect(buildZonedDate("2026-12-26", 11, 30, "America/New_York").toISOString()).toBe(
       "2026-12-26T16:30:00.000Z"
     );
+  });
+
+  it("preserves exact parity across DST transitions, midnight boundaries, empty strings, and invalid timezones", () => {
+    // Midnight boundary in Asia/Seoul (2026-12-26T15:00:00Z == 2026-12-27 00:00 KST)
+    const kstMidnight = new Date("2026-12-26T15:00:00Z");
+    expect(getZonedDateKey(kstMidnight, "Asia/Seoul")).toBe("2026-12-27");
+    expect(getZonedMinutesOfDay(kstMidnight, "Asia/Seoul")).toBe(0);
+    expect(formatTimeInTimezone(kstMidnight, "Asia/Seoul")).toBe("00:00");
+
+    // America/New_York DST transitions in 2026:
+    // Spring forward: 2026-03-08 02:00 EST -> 03:00 EDT (UTC-5 -> UTC-4)
+    expect(
+      getTimezoneOffsetMinutes("America/New_York", new Date("2026-03-08T06:30:00Z"))
+    ).toBe(-300);
+    expect(
+      getTimezoneOffsetMinutes("America/New_York", new Date("2026-03-08T07:30:00Z"))
+    ).toBe(-240);
+    expect(buildZonedDate("2026-03-08", 3, 30, "America/New_York").toISOString()).toBe(
+      "2026-03-08T07:30:00.000Z"
+    );
+    expect(formatTimeInTimezone(new Date("2026-03-08T07:30:00Z"), "America/New_York")).toBe(
+      "03:30"
+    );
+    expect(getZonedMinutesOfDay(new Date("2026-03-08T07:30:00Z"), "America/New_York")).toBe(
+      3 * 60 + 30
+    );
+
+    // Fall back: 2026-11-01 02:00 EDT -> 01:00 EST (UTC-4 -> UTC-5)
+    expect(
+      getTimezoneOffsetMinutes("America/New_York", new Date("2026-11-01T05:30:00Z"))
+    ).toBe(-240);
+    expect(
+      getTimezoneOffsetMinutes("America/New_York", new Date("2026-11-01T06:30:00Z"))
+    ).toBe(-300);
+    expect(buildZonedDate("2026-11-01", 3, 30, "America/New_York").toISOString()).toBe(
+      "2026-11-01T08:30:00.000Z"
+    );
+    expect(getZonedDateKey(new Date("2026-07-15T13:00:00Z"), "America/New_York")).toBe(
+      "2026-07-15"
+    );
+    expect(formatTimeInTimezone(new Date("2026-07-15T13:00:00Z"), "America/New_York")).toBe(
+      "09:00"
+    );
+
+    // Empty, whitespace, and invalid timezone strings fall back to Asia/Seoul
+    const instant = new Date("2026-12-26T16:30:00Z");
+    for (const fallbackTz of ["", "   ", "Invalid/Timezone"]) {
+      expect(getZonedDateKey(instant, fallbackTz)).toBe("2026-12-27");
+      expect(getZonedMinutesOfDay(instant, fallbackTz)).toBe(90);
+      expect(formatTimeInTimezone(instant, fallbackTz)).toBe("01:30");
+      expect(buildZonedDate("2026-12-27", 1, 30, fallbackTz).toISOString()).toBe(
+        "2026-12-26T16:30:00.000Z"
+      );
+    }
+
+    // Invalid timezone returns 0 offset; invalid Date does not poison valid timezone cache
+    expect(getTimezoneOffsetMinutes("Invalid/Timezone", instant)).toBe(0);
+    expect(getTimezoneOffsetMinutes("Asia/Seoul", new Date("invalid"))).toBe(0);
+    expect(getTimezoneOffsetMinutes("Asia/Seoul", instant)).toBe(540);
+  });
+
+  it("caches Intl.DateTimeFormat instances per timezone and bounds cache size", () => {
+    const OriginalDateTimeFormat = Intl.DateTimeFormat;
+    const spy = vi
+      .spyOn(Intl, "DateTimeFormat")
+      .mockImplementation(
+        ((...args: ConstructorParameters<typeof Intl.DateTimeFormat>) =>
+          new OriginalDateTimeFormat(...args)) as unknown as typeof Intl.DateTimeFormat
+      );
+    try {
+      const instant = new Date("2026-12-26T16:30:00Z");
+      const freshTz = "Europe/London";
+
+      // First zoned-parts call constructs at most one en-CA formatter
+      expect(getZonedDateKey(instant, freshTz)).toBe("2026-12-26");
+      const callsAfterFirstZoned = spy.mock.calls.length;
+      expect(callsAfterFirstZoned).toBe(1);
+
+      // Repeated calls across zoned-parts helpers reuse the cached formatter
+      for (let i = 0; i < 20; i++) {
+        expect(getZonedDateKey(instant, freshTz)).toBe("2026-12-26");
+        expect(getZonedMinutesOfDay(instant, freshTz)).toBe(16 * 60 + 30);
+        expect(formatTimeInTimezone(instant, freshTz)).toBe("16:30");
+      }
+      expect(spy.mock.calls.length).toBe(callsAfterFirstZoned);
+
+      // First buildZonedDate constructs at most one en-US shortOffset formatter
+      expect(buildZonedDate("2026-12-26", 16, 30, freshTz).toISOString()).toBe(
+        "2026-12-26T16:30:00.000Z"
+      );
+      const callsAfterFirstBuild = spy.mock.calls.length;
+      expect(callsAfterFirstBuild).toBe(2);
+
+      // Repeated buildZonedDate calls construct zero new formatters
+      for (let i = 0; i < 20; i++) {
+        expect(buildZonedDate("2026-12-26", 16, 30, freshTz).toISOString()).toBe(
+          "2026-12-26T16:30:00.000Z"
+        );
+      }
+      expect(spy.mock.calls.length).toBe(callsAfterFirstBuild);
+
+      // Repeated calls with an invalid timezone do not reconstruct formatters on every call
+      spy.mockClear();
+      const invalidTz = "Invalid/Cached_Negative_Test";
+      expect(getZonedDateKey(instant, invalidTz)).toBe("2026-12-27");
+      const callsAfterFirstInvalid = spy.mock.calls.length;
+      expect(callsAfterFirstInvalid).toBeLessThanOrEqual(2);
+      for (let i = 0; i < 20; i++) {
+        expect(getZonedDateKey(instant, invalidTz)).toBe("2026-12-27");
+        expect(getZonedMinutesOfDay(instant, invalidTz)).toBe(90);
+        expect(formatTimeInTimezone(instant, invalidTz)).toBe("01:30");
+        expect(buildZonedDate("2026-12-27", 1, 30, invalidTz).toISOString()).toBe(
+          "2026-12-26T16:30:00.000Z"
+        );
+        expect(getTimezoneOffsetMinutes(invalidTz, instant)).toBe(0);
+      }
+      expect(spy.mock.calls.length).toBe(callsAfterFirstInvalid);
+
+      // Bounded cache eviction: exceeding 64 distinct valid timezones evicts the oldest entry
+      const allZones = Intl.supportedValuesOf("timeZone").slice(0, 70);
+      const firstZone = allZones[0];
+      for (const tz of allZones) {
+        getZonedDateKey(instant, tz);
+      }
+      spy.mockClear();
+      // firstZone was evicted after 64 newer entries were inserted
+      getZonedDateKey(instant, firstZone);
+      expect(spy.mock.calls.length).toBe(1);
+
+      // Bounded negative cache: many distinct invalid timezones stay safe and fall back to Asia/Seoul
+      for (let i = 0; i < 80; i++) {
+        expect(getZonedDateKey(instant, `Invalid/Zone_${i}`)).toBe("2026-12-27");
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

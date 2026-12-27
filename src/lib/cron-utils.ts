@@ -8,6 +8,70 @@ import {
 } from "./schemas";
 
 const DOW_LABELS = ["일", "월", "화", "수", "목", "금", "토"];
+const DEFAULT_TIMEZONE = "Asia/Seoul";
+const MAX_FORMATTER_CACHE_SIZE = 64;
+
+const WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+const zonedPartsFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const shortOffsetFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const invalidTimezoneCache = new Set<string>();
+
+function setBoundedMapEntry<K, V>(cache: Map<K, V>, key: K, value: V): void {
+  if (!cache.has(key) && cache.size >= MAX_FORMATTER_CACHE_SIZE) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+}
+
+function addBoundedSetEntry<T>(cache: Set<T>, value: T): void {
+  if (!cache.has(value) && cache.size >= MAX_FORMATTER_CACHE_SIZE) {
+    const oldestValue = cache.values().next().value;
+    if (oldestValue !== undefined) {
+      cache.delete(oldestValue);
+    }
+  }
+  cache.add(value);
+}
+
+function getShortOffsetFormatter(timezone: string): Intl.DateTimeFormat {
+  const cached = shortOffsetFormatterCache.get(timezone);
+  if (cached) return cached;
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    timeZoneName: "shortOffset",
+  });
+  setBoundedMapEntry(shortOffsetFormatterCache, timezone, formatter);
+  return formatter;
+}
+
+function getZonedPartsFormatter(timezone: string): Intl.DateTimeFormat {
+  const cached = zonedPartsFormatterCache.get(timezone);
+  if (cached) return cached;
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    weekday: "short",
+    hour12: false,
+  });
+  setBoundedMapEntry(zonedPartsFormatterCache, timezone, formatter);
+  return formatter;
+}
 
 /**
  * Returns the UTC offset in minutes for an IANA timezone at refDate.
@@ -17,11 +81,17 @@ export function getTimezoneOffsetMinutes(
   timezone: string,
   refDate: Date = new Date()
 ): number {
+  if (invalidTimezoneCache.has(timezone)) {
+    return 0;
+  }
+  let formatter: Intl.DateTimeFormat;
   try {
-    const formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone,
-      timeZoneName: "shortOffset",
-    });
+    formatter = getShortOffsetFormatter(timezone);
+  } catch {
+    addBoundedSetEntry(invalidTimezoneCache, timezone);
+    return 0;
+  }
+  try {
     const part = formatter
       .formatToParts(refDate)
       .find((p) => p.type === "timeZoneName")?.value;
@@ -41,30 +111,12 @@ export function getTimezoneOffsetMinutes(
 }
 
 function getZonedParts(date: Date, timezone: string) {
-  const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    weekday: "short",
-    hour12: false,
-  });
+  const formatter = getZonedPartsFormatter(timezone);
   const parts = formatter.formatToParts(date);
   const map: Record<string, string> = {};
   for (const p of parts) {
     map[p.type] = p.value;
   }
-  const weekdayMap: Record<string, number> = {
-    Sun: 0,
-    Mon: 1,
-    Tue: 2,
-    Wed: 3,
-    Thu: 4,
-    Fri: 5,
-    Sat: 6,
-  };
   let hour = parseInt(map.hour ?? "0", 10);
   if (hour === 24) hour = 0;
   return {
@@ -73,17 +125,31 @@ function getZonedParts(date: Date, timezone: string) {
     day: parseInt(map.day ?? "1", 10),
     hour,
     minute: parseInt(map.minute ?? "0", 10),
-    dow: weekdayMap[map.weekday ?? "Sun"] ?? 0,
+    dow: WEEKDAY_MAP[map.weekday ?? "Sun"] ?? 0,
   };
 }
 
-function safeTimezone(timezone?: string): string {
-  const tz = timezone?.trim() || "Asia/Seoul";
+function safeTimezone(
+  timezone?: string,
+  preferredCache: "zonedParts" | "shortOffset" = "zonedParts"
+): string {
+  const tz = timezone?.trim() || DEFAULT_TIMEZONE;
+  if (zonedPartsFormatterCache.has(tz) || shortOffsetFormatterCache.has(tz)) {
+    return tz;
+  }
+  if (invalidTimezoneCache.has(tz)) {
+    return DEFAULT_TIMEZONE;
+  }
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    if (preferredCache === "shortOffset") {
+      getShortOffsetFormatter(tz);
+    } else {
+      getZonedPartsFormatter(tz);
+    }
     return tz;
   } catch {
-    return "Asia/Seoul";
+    addBoundedSetEntry(invalidTimezoneCache, tz);
+    return DEFAULT_TIMEZONE;
   }
 }
 
@@ -124,7 +190,7 @@ export function buildZonedDate(
   minute: number,
   timezone: string
 ): Date {
-  const tz = safeTimezone(timezone);
+  const tz = safeTimezone(timezone, "shortOffset");
   const match = dateKey.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!match) {
     throw new Error(`Invalid date key: ${dateKey}`);
