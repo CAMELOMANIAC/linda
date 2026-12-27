@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { format } from "date-fns";
 import {
   AlertTriangle,
@@ -26,6 +26,12 @@ import {
   TASK_COLORS,
 } from "@/lib/constants";
 import { tzCronToUtcCron } from "@/lib/cron-utils";
+import {
+  hasOpenModalDialog,
+  resolveTaskDrawerEscapeAction,
+  serializeTaskDraftSnapshot,
+  type TaskDraftSnapshotInput,
+} from "@/lib/drawer-guards";
 import {
   getRequiredSecretForCodingAgent,
   getRequiredSecretForTaskModel,
@@ -179,209 +185,280 @@ export function TaskEditorDrawer({
   const [deleting, setDeleting] = useState(false);
   const [running, setRunning] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
+  const [initialSnapshot, setInitialSnapshot] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Sync form state when opened
   useEffect(() => {
-    if (!open) return;
-    setError(null);
     setConfirmDelete(false);
+    setShowDiscardConfirm(false);
     setMentionQuery(null);
+    setMentionRange(null);
+
+    if (!open) {
+      setInitialSnapshot(null);
+      return;
+    }
+    setError(null);
+
+    const defaultGitProvider: "github" | "gitlab" =
+      providerKind === "gitlab" ? "gitlab" : "github";
+
+    let initialDraft: TaskDraftSnapshotInput;
 
     if (editingTask) {
-      setTitle(editingTask.title);
-      setTaskKind(editingTask.kind === "coding_agent" ? "coding_agent" : "ai");
-      setColor(editingTask.color);
-      setEnabled(editingTask.enabled);
-      setDurationMinutes(editingTask.trigger.durationMinutes || 30);
-
       const issueAct = editingTask.postActions?.find(
         (a): a is CreateIssuePostAction => a.type === "create_issue"
       );
-      if (issueAct) {
-        setCreateIssueEnabled(issueAct.enabled !== false);
-        setShowPostAction(true);
-        setIssueProvider(issueAct.provider);
-        setIssueRepo(issueAct.repo);
-        setIssueManualRepo(false);
-        setIssueLabelsText((issueAct.labels || []).join(", "));
-        setIssueTitlePrefix(issueAct.titlePrefix || "");
-        setIssueDupStrategy(issueAct.duplicateStrategy || "skip");
-        setIssueSkipMarker(issueAct.skipMarker ?? "<!-- linda:no-issue -->");
-        setIssueRunOnStatus(issueAct.runOnStatus || "success");
-      } else {
-        setCreateIssueEnabled(false);
-        setShowPostAction(false);
-        setIssueProvider(providerKind === "gitlab" ? "gitlab" : "github");
-        setIssueRepo("");
-        setIssueManualRepo(false);
-        setIssueLabelsText("");
-        setIssueTitlePrefix("");
-        setIssueDupStrategy("skip");
-        setIssueSkipMarker("<!-- linda:no-issue -->");
-        setIssueRunOnStatus("success");
-      }
-
-      if (editingTask.codingAgent) {
-        const ca = editingTask.codingAgent;
-        setAgentCli(ca.cli);
-        setAgentProvider(ca.provider);
-        setAgentRepo(ca.targetRepo);
-        setAgentManualRepo(false);
-        setAgentBaseBranch(ca.baseBranch || "");
-        setAgentBranchPrefix(ca.branchPrefix || "linda/");
-        setAgentDraftPr(ca.draftPr !== false);
-        setAgentTestCommand(ca.testCommand || "");
-        setAgentMaxTurns(ca.maxTurns || 15);
-        setAgentTimeoutMinutes(ca.timeoutMinutes || 15);
-        setAgentModelId(ca.modelId || "");
-        setAgentCommentOnLinkedIssue(ca.commentOnLinkedIssue !== false);
-        setAgentAllowRunnerAuth(Boolean(ca.allowRunnerAuth));
-      } else {
-        setAgentCli("claude");
-        setAgentProvider(providerKind === "gitlab" ? "gitlab" : "github");
-        setAgentRepo("");
-        setAgentManualRepo(false);
-        setAgentBaseBranch("");
-        setAgentBranchPrefix("linda/");
-        setAgentDraftPr(true);
-        setAgentTestCommand("");
-        setAgentMaxTurns(15);
-        setAgentTimeoutMinutes(15);
-        setAgentModelId("");
-        setAgentCommentOnLinkedIssue(true);
-        setAgentAllowRunnerAuth(false);
-      }
-      setProvider(editingTask.model.provider);
-      setModelId(editingTask.model.modelId);
-      setCustomEndpointId(editingTask.model.customEndpointId);
-      setManualModelId(
+      const ca = editingTask.codingAgent;
+      const nextManualModelId =
         editingTask.model.provider !== "custom" &&
-          !MODEL_CATALOG.some(
-            (m) =>
-              m.provider === editingTask.model.provider &&
-              m.modelId === editingTask.model.modelId
-          )
-      );
-      setWebSearch(editingTask.model.webSearch);
-      setExecutionMode(
+        !MODEL_CATALOG.some(
+          (m) =>
+            m.provider === editingTask.model.provider &&
+            m.modelId === editingTask.model.modelId
+        );
+      const nextExecutionMode: ExecutionMode =
         editingTask.model.provider === "custom"
           ? "realtime"
-          : editingTask.model.executionMode || "realtime"
-      );
-      setTemperature(editingTask.model.temperature);
-      setMaxTokens(editingTask.model.maxTokens);
-      setSystemPrompt(editingTask.prompt.system || "");
-      setShowSystem(Boolean(editingTask.prompt.system));
-      setPromptBody(editingTask.prompt.body);
-      setSources(editingTask.contextSources || []);
-      setManualRepoIndexes({});
-      setNotifyEnabled(editingTask.notifications?.enabled ?? true);
+          : editingTask.model.executionMode || "realtime";
+
+      let nextTriggerTab: "recurring" | "once" | "after_task" = "recurring";
+      let nextSchedulePreset: "daily" | "weekdays" | "weekly" | "monthly" | "custom" =
+        "weekdays";
+      let nextTimeStr = "09:00";
+      let nextSelectedDays = ["1", "2", "3", "4", "5"];
+      let nextMonthlyDay = 1;
+      let nextCustomCron = "0 9 * * 1-5";
+      let nextOneTimeStr = "";
+      let nextParentTaskId = "";
+      let nextRunOnParentStatus: "success" | "failure" | "always" = "success";
 
       if (editingTask.trigger.type === "after_task") {
-        setTriggerTab("after_task");
-        setParentTaskId(editingTask.trigger.parentTaskId || "");
-        setRunOnParentStatus(editingTask.trigger.runOnParentStatus || "success");
+        nextTriggerTab = "after_task";
+        nextParentTaskId = editingTask.trigger.parentTaskId || "";
+        nextRunOnParentStatus =
+          editingTask.trigger.runOnParentStatus || "success";
       } else if (editingTask.trigger.mode === "once") {
-        setTriggerTab("once");
+        nextTriggerTab = "once";
         if (editingTask.trigger.oneTimeAt) {
           const dt = new Date(editingTask.trigger.oneTimeAt);
-          setOneTimeStr(
-            Number.isNaN(dt.getTime()) ? "" : format(dt, "yyyy-MM-dd'T'HH:mm")
-          );
+          nextOneTimeStr = Number.isNaN(dt.getTime())
+            ? ""
+            : format(dt, "yyyy-MM-dd'T'HH:mm");
         }
       } else {
-        setTriggerTab("recurring");
+        nextTriggerTab = "recurring";
         const cron = (editingTask.trigger.cron || "0 9 * * 1-5").trim();
-        setCustomCron(cron);
+        nextCustomCron = cron;
         const parts = cron.split(/\s+/);
-        if (parts.length === 5 && /^\d{1,2}$/.test(parts[0]) && /^\d{1,2}$/.test(parts[1])) {
-          setTimeStr(`${parts[1].padStart(2, "0")}:${parts[0].padStart(2, "0")}`);
+        if (
+          parts.length === 5 &&
+          /^\d{1,2}$/.test(parts[0]) &&
+          /^\d{1,2}$/.test(parts[1])
+        ) {
+          nextTimeStr = `${parts[1].padStart(2, "0")}:${parts[0].padStart(2, "0")}`;
           const [, , dom, month, dow] = parts;
           if (dom === "*" && month === "*" && dow === "*") {
-            setSchedulePreset("daily");
+            nextSchedulePreset = "daily";
           } else if (dom === "*" && month === "*" && dow === "1-5") {
-            setSchedulePreset("weekdays");
-            setSelectedDays(["1", "2", "3", "4", "5"]);
-          } else if (dom === "*" && month === "*" && /^[0-7](,[0-7])*$/.test(dow)) {
-            setSchedulePreset("weekly");
-            setSelectedDays(dow.split(",").map((d) => (d === "7" ? "0" : d)));
+            nextSchedulePreset = "weekdays";
+            nextSelectedDays = ["1", "2", "3", "4", "5"];
+          } else if (
+            dom === "*" &&
+            month === "*" &&
+            /^[0-7](,[0-7])*$/.test(dow)
+          ) {
+            nextSchedulePreset = "weekly";
+            nextSelectedDays = dow
+              .split(",")
+              .map((d) => (d === "7" ? "0" : d));
           } else if (/^\d{1,2}$/.test(dom) && month === "*" && dow === "*") {
-            setSchedulePreset("monthly");
-            setMonthlyDay(parseInt(dom, 10));
+            nextSchedulePreset = "monthly";
+            nextMonthlyDay = parseInt(dom, 10);
           } else {
-            setSchedulePreset("custom");
+            nextSchedulePreset = "custom";
           }
         } else {
-          setSchedulePreset("custom");
+          nextSchedulePreset = "custom";
         }
       }
+
+      initialDraft = {
+        title: editingTask.title,
+        taskKind: editingTask.kind === "coding_agent" ? "coding_agent" : "ai",
+        color: editingTask.color,
+        enabled: editingTask.enabled,
+        triggerTab: nextTriggerTab,
+        schedulePreset: nextSchedulePreset,
+        timeStr: nextTimeStr,
+        selectedDays: nextSelectedDays,
+        monthlyDay: nextMonthlyDay,
+        customCron: nextCustomCron,
+        oneTimeStr: nextOneTimeStr,
+        durationMinutes: editingTask.trigger.durationMinutes || 30,
+        parentTaskId: nextParentTaskId,
+        runOnParentStatus: nextRunOnParentStatus,
+        provider: editingTask.model.provider,
+        modelId: editingTask.model.modelId,
+        customEndpointId: editingTask.model.customEndpointId,
+        manualModelId: nextManualModelId,
+        executionMode: nextExecutionMode,
+        webSearch: editingTask.model.webSearch,
+        temperature: editingTask.model.temperature,
+        maxTokens: editingTask.model.maxTokens,
+        systemPrompt: editingTask.prompt.system || "",
+        promptBody: editingTask.prompt.body,
+        sources: editingTask.contextSources || [],
+        notifyEnabled: editingTask.notifications?.enabled ?? true,
+        createIssueEnabled: issueAct ? issueAct.enabled !== false : false,
+        issueProvider: issueAct ? issueAct.provider : defaultGitProvider,
+        issueRepo: issueAct ? issueAct.repo : "",
+        issueLabelsText: issueAct ? (issueAct.labels || []).join(", ") : "",
+        issueTitlePrefix: issueAct ? issueAct.titlePrefix || "" : "",
+        issueDupStrategy: issueAct ? issueAct.duplicateStrategy || "skip" : "skip",
+        issueSkipMarker: issueAct
+          ? issueAct.skipMarker ?? "<!-- linda:no-issue -->"
+          : "<!-- linda:no-issue -->",
+        issueRunOnStatus: issueAct ? issueAct.runOnStatus || "success" : "success",
+        agentCli: ca ? ca.cli : "claude",
+        agentProvider: ca ? ca.provider : defaultGitProvider,
+        agentRepo: ca ? ca.targetRepo : "",
+        agentBaseBranch: ca ? ca.baseBranch || "" : "",
+        agentBranchPrefix: ca ? ca.branchPrefix || "linda/" : "linda/",
+        agentDraftPr: ca ? ca.draftPr !== false : true,
+        agentTestCommand: ca ? ca.testCommand || "" : "",
+        agentMaxTurns: ca ? ca.maxTurns || 15 : 15,
+        agentTimeoutMinutes: ca ? ca.timeoutMinutes || 15 : 15,
+        agentModelId: ca ? ca.modelId || "" : "",
+        agentCommentOnLinkedIssue: ca ? ca.commentOnLinkedIssue !== false : true,
+        agentAllowRunnerAuth: ca ? Boolean(ca.allowRunnerAuth) : false,
+      };
+
+      setShowPostAction(Boolean(issueAct));
+      setShowSystem(Boolean(editingTask.prompt.system));
     } else {
       const slot = initialSlotDate || new Date();
-      setTitle("");
-      setTaskKind("ai");
-      setColor(TASK_COLORS[Math.floor(Math.random() * TASK_COLORS.length)].value);
-      setCreateIssueEnabled(false);
-      setShowPostAction(false);
-      setIssueProvider(providerKind === "gitlab" ? "gitlab" : "github");
-      setIssueRepo("");
-      setIssueManualRepo(false);
-      setIssueLabelsText("");
-      setIssueTitlePrefix("");
-      setIssueDupStrategy("skip");
-      setIssueSkipMarker("<!-- linda:no-issue -->");
-      setIssueRunOnStatus("success");
-      setAgentCli("claude");
-      setAgentProvider(providerKind === "gitlab" ? "gitlab" : "github");
-      setAgentRepo("");
-      setAgentManualRepo(false);
-      setAgentBaseBranch("");
-      setAgentBranchPrefix("linda/");
-      setAgentDraftPr(true);
-      setAgentTestCommand("");
-      setAgentMaxTurns(15);
-      setAgentTimeoutMinutes(15);
-      setAgentModelId("");
-      setAgentCommentOnLinkedIssue(true);
-      setAgentAllowRunnerAuth(false);
-      setEnabled(true);
-      setTriggerTab("recurring");
-      setSchedulePreset("weekdays");
-      setTimeStr(format(slot, "HH:mm"));
-      setSelectedDays(["1", "2", "3", "4", "5"]);
-      setMonthlyDay(slot.getDate());
-      setCustomCron(`${slot.getMinutes()} ${slot.getHours()} * * 1-5`);
-      setOneTimeStr(format(slot, "yyyy-MM-dd'T'HH:mm"));
-      setDurationMinutes(30);
-      setParentTaskId(allTasks[0]?.id || "");
-      setRunOnParentStatus("success");
-      setProvider(config.defaultModel.provider);
-      setModelId(config.defaultModel.modelId);
-      setCustomEndpointId(
+      const randomColor =
+        TASK_COLORS[Math.floor(Math.random() * TASK_COLORS.length)].value;
+      const defaultCustomEndpointId =
         config.defaultModel.provider === "custom"
           ? config.customEndpoints?.[config.customEndpoints.length - 1]?.id ||
-              null
-          : null
-      );
-      setManualModelId(
+            null
+          : null;
+      const defaultManualModelId =
         config.defaultModel.provider !== "custom" &&
-          !MODEL_CATALOG.some(
-            (m) =>
-              m.provider === config.defaultModel.provider &&
-              m.modelId === config.defaultModel.modelId
-          )
-      );
-      setWebSearch(false);
-      setExecutionMode("realtime");
-      setTemperature(0.4);
-      setMaxTokens(8192);
-      setSystemPrompt("");
+        !MODEL_CATALOG.some(
+          (m) =>
+            m.provider === config.defaultModel.provider &&
+            m.modelId === config.defaultModel.modelId
+        );
+
+      initialDraft = {
+        title: "",
+        taskKind: "ai",
+        color: randomColor,
+        enabled: true,
+        triggerTab: "recurring",
+        schedulePreset: "weekdays",
+        timeStr: format(slot, "HH:mm"),
+        selectedDays: ["1", "2", "3", "4", "5"],
+        monthlyDay: slot.getDate(),
+        customCron: `${slot.getMinutes()} ${slot.getHours()} * * 1-5`,
+        oneTimeStr: format(slot, "yyyy-MM-dd'T'HH:mm"),
+        durationMinutes: 30,
+        parentTaskId: allTasks[0]?.id || "",
+        runOnParentStatus: "success",
+        provider: config.defaultModel.provider,
+        modelId: config.defaultModel.modelId,
+        customEndpointId: defaultCustomEndpointId,
+        manualModelId: defaultManualModelId,
+        executionMode: "realtime",
+        webSearch: false,
+        temperature: 0.4,
+        maxTokens: 8192,
+        systemPrompt: "",
+        promptBody: "",
+        sources: [],
+        notifyEnabled: true,
+        createIssueEnabled: false,
+        issueProvider: defaultGitProvider,
+        issueRepo: "",
+        issueLabelsText: "",
+        issueTitlePrefix: "",
+        issueDupStrategy: "skip",
+        issueSkipMarker: "<!-- linda:no-issue -->",
+        issueRunOnStatus: "success",
+        agentCli: "claude",
+        agentProvider: defaultGitProvider,
+        agentRepo: "",
+        agentBaseBranch: "",
+        agentBranchPrefix: "linda/",
+        agentDraftPr: true,
+        agentTestCommand: "",
+        agentMaxTurns: 15,
+        agentTimeoutMinutes: 15,
+        agentModelId: "",
+        agentCommentOnLinkedIssue: true,
+        agentAllowRunnerAuth: false,
+      };
+
+      setShowPostAction(false);
       setShowSystem(false);
-      setPromptBody("");
-      setSources([]);
-      setManualRepoIndexes({});
-      setNotifyEnabled(true);
     }
+
+    setTitle(initialDraft.title);
+    setTaskKind(initialDraft.taskKind);
+    setColor(initialDraft.color);
+    setEnabled(initialDraft.enabled);
+    setTriggerTab(initialDraft.triggerTab);
+    setSchedulePreset(initialDraft.schedulePreset);
+    setTimeStr(initialDraft.timeStr);
+    setSelectedDays(initialDraft.selectedDays);
+    setMonthlyDay(initialDraft.monthlyDay);
+    setCustomCron(initialDraft.customCron);
+    setOneTimeStr(initialDraft.oneTimeStr);
+    setDurationMinutes(initialDraft.durationMinutes);
+    setParentTaskId(initialDraft.parentTaskId);
+    setRunOnParentStatus(initialDraft.runOnParentStatus);
+    setProvider(initialDraft.provider);
+    setModelId(initialDraft.modelId);
+    setCustomEndpointId(initialDraft.customEndpointId);
+    setManualModelId(initialDraft.manualModelId);
+    setExecutionMode(initialDraft.executionMode);
+    setWebSearch(initialDraft.webSearch);
+    setTemperature(initialDraft.temperature);
+    setMaxTokens(initialDraft.maxTokens);
+    setSystemPrompt(initialDraft.systemPrompt);
+    setPromptBody(initialDraft.promptBody);
+    setSources(initialDraft.sources);
+    setManualRepoIndexes({});
+    setNotifyEnabled(initialDraft.notifyEnabled);
+    setCreateIssueEnabled(initialDraft.createIssueEnabled);
+    setIssueProvider(initialDraft.issueProvider);
+    setIssueRepo(initialDraft.issueRepo);
+    setIssueManualRepo(false);
+    setIssueLabelsText(initialDraft.issueLabelsText);
+    setIssueTitlePrefix(initialDraft.issueTitlePrefix);
+    setIssueDupStrategy(initialDraft.issueDupStrategy);
+    setIssueSkipMarker(initialDraft.issueSkipMarker);
+    setIssueRunOnStatus(initialDraft.issueRunOnStatus);
+    setAgentCli(initialDraft.agentCli);
+    setAgentProvider(initialDraft.agentProvider);
+    setAgentRepo(initialDraft.agentRepo);
+    setAgentManualRepo(false);
+    setAgentBaseBranch(initialDraft.agentBaseBranch);
+    setAgentBranchPrefix(initialDraft.agentBranchPrefix);
+    setAgentDraftPr(initialDraft.agentDraftPr);
+    setAgentTestCommand(initialDraft.agentTestCommand);
+    setAgentMaxTurns(initialDraft.agentMaxTurns);
+    setAgentTimeoutMinutes(initialDraft.agentTimeoutMinutes);
+    setAgentModelId(initialDraft.agentModelId);
+    setAgentCommentOnLinkedIssue(initialDraft.agentCommentOnLinkedIssue);
+    setAgentAllowRunnerAuth(initialDraft.agentAllowRunnerAuth);
+
+    setInitialSnapshot(serializeTaskDraftSnapshot(initialDraft));
   }, [
     open,
     editingTask,
@@ -408,15 +485,162 @@ export function TaskEditorDrawer({
       .finally(() => setLoadingRepos(false));
   }, [open, sources, repos.length, taskKind, createIssueEnabled]);
 
-  // Escape key closes drawer
+  const currentSnapshot = useMemo(
+    () =>
+      serializeTaskDraftSnapshot({
+        title,
+        taskKind,
+        color,
+        enabled,
+        triggerTab,
+        schedulePreset,
+        timeStr,
+        selectedDays,
+        monthlyDay,
+        customCron,
+        oneTimeStr,
+        durationMinutes,
+        parentTaskId,
+        runOnParentStatus,
+        provider,
+        modelId,
+        customEndpointId,
+        manualModelId,
+        executionMode,
+        webSearch,
+        temperature,
+        maxTokens,
+        systemPrompt,
+        promptBody,
+        sources,
+        notifyEnabled,
+        createIssueEnabled,
+        issueProvider,
+        issueRepo,
+        issueLabelsText,
+        issueTitlePrefix,
+        issueDupStrategy,
+        issueSkipMarker,
+        issueRunOnStatus,
+        agentCli,
+        agentProvider,
+        agentRepo,
+        agentBaseBranch,
+        agentBranchPrefix,
+        agentDraftPr,
+        agentTestCommand,
+        agentMaxTurns,
+        agentTimeoutMinutes,
+        agentModelId,
+        agentCommentOnLinkedIssue,
+        agentAllowRunnerAuth,
+      }),
+    [
+      title,
+      taskKind,
+      color,
+      enabled,
+      triggerTab,
+      schedulePreset,
+      timeStr,
+      selectedDays,
+      monthlyDay,
+      customCron,
+      oneTimeStr,
+      durationMinutes,
+      parentTaskId,
+      runOnParentStatus,
+      provider,
+      modelId,
+      customEndpointId,
+      manualModelId,
+      executionMode,
+      webSearch,
+      temperature,
+      maxTokens,
+      systemPrompt,
+      promptBody,
+      sources,
+      notifyEnabled,
+      createIssueEnabled,
+      issueProvider,
+      issueRepo,
+      issueLabelsText,
+      issueTitlePrefix,
+      issueDupStrategy,
+      issueSkipMarker,
+      issueRunOnStatus,
+      agentCli,
+      agentProvider,
+      agentRepo,
+      agentBaseBranch,
+      agentBranchPrefix,
+      agentDraftPr,
+      agentTestCommand,
+      agentMaxTurns,
+      agentTimeoutMinutes,
+      agentModelId,
+      agentCommentOnLinkedIssue,
+      agentAllowRunnerAuth,
+    ]
+  );
+
+  const isDirty = initialSnapshot !== null && currentSnapshot !== initialSnapshot;
+
+  useEffect(() => {
+    if (!isDirty) setShowDiscardConfirm(false);
+  }, [isDirty]);
+
+  const requestClose = useCallback(() => {
+    if (isDirty) {
+      setShowDiscardConfirm(true);
+      return;
+    }
+    setShowDiscardConfirm(false);
+    onClose();
+  }, [isDirty, onClose]);
+
+  const availableParentTasks = useMemo(
+    () => allTasks.filter((t) => t.id !== editingTask?.id),
+    [allTasks, editingTask]
+  );
+
+  const mentionCandidates = useMemo(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    return availableParentTasks.filter(
+      (t) =>
+        t.id.toLowerCase().includes(q) || t.title.toLowerCase().includes(q)
+    );
+  }, [mentionQuery, availableParentTasks]);
+
+  const isMentionPopoverOpen =
+    mentionQuery !== null && mentionCandidates.length > 0;
+
+  // Scoped Escape key handling: ignore when a top-layer <dialog open> is active,
+  // dismiss @mention popover first, then guard dirty drafts before closing.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape") return;
+      const action = resolveTaskDrawerEscapeAction({
+        defaultPrevented: e.defaultPrevented,
+        hasOpenDialog: hasOpenModalDialog(),
+        isMentionOpen: isMentionPopoverOpen,
+      });
+      if (action === "ignore") return;
+      if (action === "dismiss_mention") {
+        e.preventDefault();
+        setMentionQuery(null);
+        setMentionRange(null);
+        return;
+      }
+      e.preventDefault();
+      requestClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, isMentionPopoverOpen, requestClose]);
 
   const computedCron = useMemo(() => {
     if (schedulePreset === "custom") return customCron.trim();
@@ -438,20 +662,6 @@ export function TaskEditorDrawer({
       return null;
     }
   }, [triggerTab, computedCron, config.timezone]);
-
-  const availableParentTasks = useMemo(
-    () => allTasks.filter((t) => t.id !== editingTask?.id),
-    [allTasks, editingTask]
-  );
-
-  const mentionCandidates = useMemo(() => {
-    if (mentionQuery === null) return [];
-    const q = mentionQuery.toLowerCase();
-    return availableParentTasks.filter(
-      (t) =>
-        t.id.toLowerCase().includes(q) || t.title.toLowerCase().includes(q)
-    );
-  }, [mentionQuery, availableParentTasks]);
 
   const requiredSecretName = useMemo(
     () =>
@@ -709,14 +919,20 @@ export function TaskEditorDrawer({
   return (
     <div className="fixed inset-0 z-40 flex justify-end">
       <div
+        aria-hidden="true"
         className="absolute inset-0 bg-black/35 backdrop-blur-[1px]"
-        onClick={onClose}
+        onClick={requestClose}
       />
-      <aside className="relative z-10 flex h-full w-full max-w-xl flex-col border-l linda-border linda-panel shadow-2xl animate-drawer-in">
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="linda-task-editor-title"
+        className="relative z-10 flex h-full w-full max-w-xl flex-col border-l linda-border linda-panel shadow-2xl animate-drawer-in"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b linda-border px-5 py-4">
           <div>
-            <h2 className="text-base font-semibold">
+            <h2 id="linda-task-editor-title" className="text-base font-semibold">
               {editingTask ? "작업 편집" : "새 AI 작업 예약"}
             </h2>
             {editingTask ? (
@@ -727,13 +943,45 @@ export function TaskEditorDrawer({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             aria-label="작업 편집기 닫기"
             className="rounded-lg p-1.5 linda-muted hover:bg-[var(--surface-elevated)] cursor-pointer"
           >
             <X className="h-4.5 w-4.5" />
           </button>
         </div>
+
+        {/* Inline Unsaved Changes Discard Guard */}
+        {showDiscardConfirm && isDirty ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-500/10 px-5 py-2.5 text-amber-800 dark:text-amber-300"
+          >
+            <div className="flex items-center gap-2 text-xs font-medium">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>저장하지 않은 변경 사항이 있습니다.</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowDiscardConfirm(false)}
+                className="rounded-md border linda-border linda-panel px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
+              >
+                계속 편집
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDiscardConfirm(false);
+                  onClose();
+                }}
+                className="rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-500 cursor-pointer"
+              >
+                변경 버리기
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {/* Form Body */}
         <form
@@ -2363,25 +2611,35 @@ export function TaskEditorDrawer({
             <div className="flex items-center gap-2">
               {editingTask ? (
                 confirmDelete ? (
-                  <button
-                    type="button"
-                    disabled={deleting}
-                    onClick={async () => {
-                      setDeleting(true);
-                      try {
-                        await onDelete(editingTask);
-                        onClose();
-                      } finally {
-                        setDeleting(false);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-2 text-xs font-medium text-white hover:bg-rose-500 cursor-pointer"
-                  >
-                    {deleting ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : null}
-                    삭제 확인
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={deleting}
+                      onClick={async () => {
+                        setDeleting(true);
+                        try {
+                          await onDelete(editingTask);
+                          onClose();
+                        } finally {
+                          setDeleting(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-2 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
+                    >
+                      {deleting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : null}
+                      삭제 확인
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => setConfirmDelete(false)}
+                      className="rounded-lg border linda-border linda-panel px-3 py-2 text-xs font-medium linda-secondary hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
+                    >
+                      취소
+                    </button>
+                  </div>
                 ) : (
                   <button
                     type="button"
