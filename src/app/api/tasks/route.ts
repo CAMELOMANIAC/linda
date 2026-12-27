@@ -17,9 +17,30 @@ export async function GET() {
   }
   try {
     const provider = createProviderFromSession(session);
-    const [configFile, taskPaths] = await Promise.all([
+    const [configFile, loadedTasks] = await Promise.all([
       provider.readFile(session.repo, ".linda/config.json"),
-      provider.listFiles(session.repo, ".linda/tasks"),
+      provider.listTasks
+        ? provider.listTasks(session.repo)
+        : (async () => {
+            const taskPaths = await provider.listFiles(
+              session.repo!,
+              ".linda/tasks"
+            );
+            const jsonPaths = taskPaths.filter((p) => p.endsWith(".json"));
+            const files = await Promise.all(
+              jsonPaths.map((p) => provider.readFile(session.repo!, p))
+            );
+            const parsedTasks: LindaTask[] = [];
+            for (const file of files) {
+              if (!file) continue;
+              try {
+                parsedTasks.push(LindaTaskSchema.parse(JSON.parse(file.content)));
+              } catch {
+                // Skip invalid task JSON rather than failing entire workspace load
+              }
+            }
+            return parsedTasks;
+          })(),
     ]);
 
     let config: LindaConfig = DEFAULT_CONFIG;
@@ -31,21 +52,7 @@ export async function GET() {
       }
     }
 
-    const jsonPaths = taskPaths.filter((p) => p.endsWith(".json"));
-    const files = await Promise.all(
-      jsonPaths.map((p) => provider.readFile(session.repo!, p))
-    );
-
-    const tasks: LindaTask[] = [];
-    for (const file of files) {
-      if (!file) continue;
-      try {
-        tasks.push(LindaTaskSchema.parse(JSON.parse(file.content)));
-      } catch {
-        // Skip invalid task JSON rather than failing entire workspace load
-      }
-    }
-
+    const tasks = [...loadedTasks];
     tasks.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
     return NextResponse.json({

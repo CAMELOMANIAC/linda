@@ -13,6 +13,7 @@ export interface RepoDescriptor {
 export interface FileChange {
   path: string;
   content: string | null; // null = delete
+  exists?: boolean; // optional hint to avoid redundant existence checks
 }
 
 export interface ActiveRunStatus {
@@ -45,6 +46,7 @@ export interface SchedulerProvider {
   ): Promise<{ commitSha: string }>;
 
   // Task Schedule Sync (Create / Update / Delete)
+  listTasks?(repo: RepoDescriptor): Promise<LindaTask[]>;
   upsertTask(
     repo: RepoDescriptor,
     task: LindaTask,

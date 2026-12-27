@@ -368,7 +368,10 @@ export class GitLabCIProvider implements SchedulerProvider {
     const existence = await Promise.all(
       changes.map(async (c) => ({
         change: c,
-        exists: (await this.readFile(repo, c.path)) !== null,
+        exists:
+          c.exists !== undefined
+            ? c.exists
+            : (await this.readFile(repo, c.path)) !== null,
       }))
     );
 
@@ -543,7 +546,11 @@ export class GitLabCIProvider implements SchedulerProvider {
       await this.ensureBatchCollectorSchedule(repo, config, {
         createIfMissing: true,
       }).catch(() => {});
-    } else if (prevTask?.model.executionMode === "batch") {
+    } else if (
+      prevTask?.model.executionMode === "batch" &&
+      ((prevTask.enabled && prevTask.status === "active") ||
+        nextTask.model.executionMode !== "batch")
+    ) {
       const hasOtherBatch = await this.hasRemainingBatchUsage(repo, nextTask.id);
       if (!hasOtherBatch) {
         await this.ensureBatchCollectorSchedule(repo, config, {
@@ -562,6 +569,7 @@ export class GitLabCIProvider implements SchedulerProvider {
         {
           path: `.linda/tasks/${nextTask.id}.json`,
           content: JSON.stringify(nextTask, null, 2) + "\n",
+          ...(prevTask ? { exists: true } : {}),
         },
       ]
     );
@@ -676,7 +684,7 @@ export class GitLabCIProvider implements SchedulerProvider {
       }
     }
     await this.commitChanges(repo, `chore(linda): delete task ${task.id}`, [
-      { path: `.linda/tasks/${task.id}.json`, content: null },
+      { path: `.linda/tasks/${task.id}.json`, content: null, exists: true },
     ]);
   }
 

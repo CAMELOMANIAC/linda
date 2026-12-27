@@ -24,7 +24,95 @@ import type {
 } from "./types";
 
 const GITHUB_API = "https://api.github.com";
+const GITHUB_GRAPHQL_API = "https://api.github.com/graphql";
 const COMMIT_MAX_RETRIES = 2;
+
+const GET_BRANCH_HEAD_OID_QUERY = `
+query GetBranchHeadOid($owner: String!, $name: String!, $qualifiedName: String!) {
+  repository(owner: $owner, name: $name) {
+    ref(qualifiedName: $qualifiedName) {
+      target {
+        oid
+      }
+    }
+  }
+}
+`;
+
+const CREATE_COMMIT_ON_BRANCH_MUTATION = `
+mutation CreateCommitOnBranch($input: CreateCommitOnBranchInput!) {
+  createCommitOnBranch(input: $input) {
+    commit {
+      oid
+    }
+  }
+}
+`;
+
+const LIST_TASK_FILES_QUERY = `
+query ListTaskFiles($owner: String!, $name: String!, $expression: String!) {
+  repository(owner: $owner, name: $name) {
+    object(expression: $expression) {
+      ... on Tree {
+        entries {
+          name
+          type
+          object {
+            ... on Blob {
+              text
+              isTruncated
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+interface GraphQLErrorItem {
+  type?: string;
+  message?: string;
+}
+
+class GraphQLAuthError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "GraphQLAuthError";
+    this.status = status;
+  }
+}
+
+class GraphQLRefConflictError extends Error {
+  status: number;
+  constructor(message: string, status = 409) {
+    super(message);
+    this.name = "GraphQLRefConflictError";
+    this.status = status;
+  }
+}
+
+function isGraphQLRefConflict(errors: GraphQLErrorItem[]): boolean {
+  return errors.some((e) => {
+    const msg = e.message || "";
+    const type = (e.type || "").toUpperCase();
+    if (type === "CONFLICT") return true;
+    return /expected\s*head|expectedHeadOid|expected branch to point|head oid|fast[- ]?forward|ref(?:erence)?.*conflict|conflict.*ref|stale|non-fast-forward|moved/i.test(
+      msg
+    );
+  });
+}
+
+function splitCommitMessage(message: string): { headline: string; body?: string } {
+  const idx = message.indexOf("\n");
+  if (idx === -1) {
+    return { headline: message };
+  }
+  const headline = message.slice(0, idx).trim() || message.trim();
+  const body = message.slice(idx + 1).trim();
+  return body ? { headline, body } : { headline };
+}
 
 function defaultCommitRetryDelay(attempt: number): Promise<void> {
   const delayMs = 100 * (attempt + 1) + Math.floor(Math.random() * 100);
@@ -74,6 +162,73 @@ export class GitHubActionsProvider implements SchedulerProvider {
       throw err;
     }
     return { status: res.status, data: json as T, headers: res.headers };
+  }
+
+  private splitOwnerName(repo: RepoDescriptor): { owner: string; name: string } {
+    if (repo.owner && repo.name) {
+      return { owner: repo.owner, name: repo.name };
+    }
+    const [owner = "", name = ""] = repo.fullName.split("/");
+    return { owner, name };
+  }
+
+  private async graphql<T>(
+    query: string,
+    variables: Record<string, unknown>
+  ): Promise<{ data?: T; errors?: GraphQLErrorItem[]; status: number }> {
+    const res = await fetch(GITHUB_GRAPHQL_API, {
+      method: "POST",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${this.accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ query, variables }),
+      cache: "no-store",
+    });
+
+    const text = await res.text();
+    let json: { data?: T; errors?: GraphQLErrorItem[]; message?: string } | undefined;
+    try {
+      json = text ? JSON.parse(text) : undefined;
+    } catch {
+      json = undefined;
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      const msg = json?.message || text || `HTTP ${res.status}`;
+      throw new GraphQLAuthError(
+        res.status,
+        `GitHub GraphQL API ${res.status}: ${msg}`
+      );
+    }
+
+    if (res.status === 409 || res.status === 422) {
+      const msg = json?.message || text || `HTTP ${res.status}`;
+      throw new GraphQLRefConflictError(
+        `GitHub GraphQL API ${res.status}: ${msg}`,
+        res.status
+      );
+    }
+
+    if (!res.ok) {
+      const msg = json?.message || text || `HTTP ${res.status}`;
+      const err = new Error(`GitHub GraphQL API ${res.status}: ${msg}`) as Error & {
+        status?: number;
+      };
+      err.status = res.status;
+      throw err;
+    }
+
+    if (!json || typeof json !== "object") {
+      throw new Error("GitHub GraphQL API returned invalid JSON payload");
+    }
+
+    return {
+      status: res.status,
+      data: json.data,
+      errors: json.errors,
+    };
   }
 
   private parseNextLinkPath(linkHeader: string | null): string | null {
@@ -314,7 +469,124 @@ export class GitHubActionsProvider implements SchedulerProvider {
     }
   }
 
-  async commitChanges(
+  private async commitChangesViaGraphQL(
+    repo: RepoDescriptor,
+    message: string,
+    changes: FileChange[]
+  ): Promise<{ commitSha: string }> {
+    const branch = repo.defaultBranch || "main";
+    const { owner, name } = this.splitOwnerName(repo);
+    const qualifiedName = `refs/heads/${branch}`;
+
+    const additions: Array<{ path: string; contents: string }> = [];
+    const deletions: Array<{ path: string }> = [];
+
+    for (const change of changes) {
+      if (change.content === null) {
+        deletions.push({ path: change.path });
+      } else {
+        additions.push({
+          path: change.path,
+          contents: Buffer.from(change.content, "utf8").toString("base64"),
+        });
+      }
+    }
+
+    const fileChanges: {
+      additions?: Array<{ path: string; contents: string }>;
+      deletions?: Array<{ path: string }>;
+    } = {};
+    if (additions.length > 0) fileChanges.additions = additions;
+    if (deletions.length > 0) fileChanges.deletions = deletions;
+
+    const commitMessage = splitCommitMessage(message);
+
+    for (let attempt = 0; attempt <= COMMIT_MAX_RETRIES; attempt++) {
+      const headRes = await this.graphql<{
+        repository?: {
+          ref?: {
+            target?: {
+              oid?: string;
+            } | null;
+          } | null;
+        } | null;
+      }>(GET_BRANCH_HEAD_OID_QUERY, { owner, name, qualifiedName });
+
+      if (headRes.errors && headRes.errors.length > 0) {
+        const errMsg = headRes.errors
+          .map((e) => e.message)
+          .filter(Boolean)
+          .join("; ");
+        throw new Error(
+          `GitHub GraphQL head lookup failed: ${errMsg || "unknown error"}`
+        );
+      }
+
+      const expectedHeadOid = headRes.data?.repository?.ref?.target?.oid;
+      if (!expectedHeadOid) {
+        throw new Error("GitHub GraphQL head lookup returned no target OID");
+      }
+
+      try {
+        const mutationRes = await this.graphql<{
+          createCommitOnBranch?: {
+            commit?: {
+              oid?: string;
+            } | null;
+          } | null;
+        }>(CREATE_COMMIT_ON_BRANCH_MUTATION, {
+          input: {
+            branch: {
+              repositoryNameWithOwner: repo.fullName,
+              branchName: branch,
+            },
+            message: commitMessage,
+            fileChanges,
+            expectedHeadOid,
+          },
+        });
+
+        if (mutationRes.errors && mutationRes.errors.length > 0) {
+          const errMsg = mutationRes.errors
+            .map((e) => e.message)
+            .filter(Boolean)
+            .join("; ");
+          if (isGraphQLRefConflict(mutationRes.errors)) {
+            throw new GraphQLRefConflictError(
+              `GitHub GraphQL conflict: ${errMsg || "expectedHeadOid mismatch"}`
+            );
+          }
+          throw new Error(
+            `GitHub GraphQL commit failed: ${errMsg || "unknown error"}`
+          );
+        }
+
+        const commitOid = mutationRes.data?.createCommitOnBranch?.commit?.oid;
+        if (!commitOid) {
+          throw new Error(
+            "GitHub GraphQL createCommitOnBranch returned no commit OID"
+          );
+        }
+        return { commitSha: commitOid };
+      } catch (err) {
+        if (err instanceof GraphQLAuthError) {
+          throw err;
+        }
+        if (err instanceof GraphQLRefConflictError) {
+          if (attempt >= COMMIT_MAX_RETRIES) {
+            throw err;
+          }
+          await this.retryDelayFn(attempt);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new Error("GitHub GraphQL commit retry loop exited unexpectedly");
+  }
+
+  private async commitChangesViaRest(
     repo: RepoDescriptor,
     message: string,
     changes: FileChange[]
@@ -413,6 +685,28 @@ export class GitHubActionsProvider implements SchedulerProvider {
     throw new Error("GitHub commit retry loop exited unexpectedly");
   }
 
+  async commitChanges(
+    repo: RepoDescriptor,
+    message: string,
+    changes: FileChange[]
+  ): Promise<{ commitSha: string }> {
+    if (changes.length === 0) {
+      return { commitSha: "noop" };
+    }
+
+    try {
+      return await this.commitChangesViaGraphQL(repo, message, changes);
+    } catch (err) {
+      if (
+        err instanceof GraphQLAuthError ||
+        err instanceof GraphQLRefConflictError
+      ) {
+        throw err;
+      }
+      return await this.commitChangesViaRest(repo, message, changes);
+    }
+  }
+
   private async readConfig(repo: RepoDescriptor): Promise<LindaConfig> {
     const file = await this.readFile(repo, ".linda/config.json");
     if (!file) return DEFAULT_CONFIG;
@@ -437,7 +731,89 @@ export class GitHubActionsProvider implements SchedulerProvider {
     );
   }
 
-  private async loadAllTasks(repo: RepoDescriptor): Promise<LindaTask[]> {
+  async listTasks(repo: RepoDescriptor): Promise<LindaTask[]> {
+    const branch = repo.defaultBranch || "main";
+    const { owner, name } = this.splitOwnerName(repo);
+
+    try {
+      const res = await this.graphql<{
+        repository?: {
+          object?: {
+            entries?: Array<{
+              name: string;
+              type: string;
+              object?: {
+                text?: string | null;
+                isTruncated?: boolean | null;
+              } | null;
+            }> | null;
+          } | null;
+        } | null;
+      }>(LIST_TASK_FILES_QUERY, {
+        owner,
+        name,
+        expression: `${branch}:.linda/tasks`,
+      });
+
+      if (res.errors && res.errors.length > 0) {
+        throw new Error(
+          res.errors.map((e) => e.message).filter(Boolean).join("; ") ||
+            "GraphQL listTasks error"
+        );
+      }
+
+      if (!res.data || !res.data.repository) {
+        throw new Error("GraphQL listTasks returned no repository data");
+      }
+
+      const treeObj = res.data.repository.object;
+      if (!treeObj) {
+        return [];
+      }
+      if (!Array.isArray(treeObj.entries)) {
+        throw new Error("GraphQL listTasks returned unexpected tree object");
+      }
+
+      const jsonEntries = treeObj.entries.filter(
+        (entry) => entry.type === "blob" && entry.name.endsWith(".json")
+      );
+
+      const rawContents = await Promise.all(
+        jsonEntries.map(async (entry) => {
+          const blob = entry.object;
+          if (blob && typeof blob.text === "string" && !blob.isTruncated) {
+            return blob.text;
+          }
+          const fallbackFile = await this.readFile(
+            repo,
+            `.linda/tasks/${entry.name}`
+          );
+          return fallbackFile?.content ?? null;
+        })
+      );
+
+      const tasks: LindaTask[] = [];
+      for (const raw of rawContents) {
+        if (raw === null) continue;
+        try {
+          const parsed = LindaTaskSchema.safeParse(JSON.parse(raw));
+          if (parsed.success) {
+            tasks.push(parsed.data);
+          }
+        } catch {
+          // Ignore invalid task JSON
+        }
+      }
+      return tasks;
+    } catch (err) {
+      if (err instanceof GraphQLAuthError) {
+        throw err;
+      }
+      return await this.loadAllTasksViaRest(repo);
+    }
+  }
+
+  private async loadAllTasksViaRest(repo: RepoDescriptor): Promise<LindaTask[]> {
     const taskFiles = (await this.listFiles(repo, ".linda/tasks")).filter((p) =>
       p.endsWith(".json")
     );
@@ -459,15 +835,20 @@ export class GitHubActionsProvider implements SchedulerProvider {
     return tasks;
   }
 
+  private async loadAllTasks(repo: RepoDescriptor): Promise<LindaTask[]> {
+    return this.listTasks(repo);
+  }
+
   private async hasRemainingBatchUsage(
     repo: RepoDescriptor,
-    excludeTaskId?: string
+    excludeTaskId?: string,
+    getTasks?: () => Promise<LindaTask[]>
   ): Promise<boolean> {
     const pendingFiles = await this.listFiles(repo, ".linda/pending-batches");
     if (pendingFiles.some((p) => p.endsWith(".json"))) {
       return true;
     }
-    const tasks = await this.loadAllTasks(repo);
+    const tasks = getTasks ? await getTasks() : await this.loadAllTasks(repo);
     return tasks.some(
       (t) =>
         (!excludeTaskId || t.id !== excludeTaskId) &&
@@ -482,62 +863,15 @@ export class GitHubActionsProvider implements SchedulerProvider {
     task: LindaTask,
     prevTask?: LindaTask
   ): Promise<LindaTask> {
-    const [config, existingTasks] = await Promise.all([
-      this.readConfig(repo),
-      this.loadAllTasks(repo),
-    ]);
-    const allTasks = [
-      ...existingTasks.filter((t) => t.id !== task.id),
-      task,
-    ];
-    const tasksById = new Map<string, LindaTask>(allTasks.map((t) => [t.id, t]));
-    const workflowYaml = generateGitHubWorkflowYaml(task, config, allTasks);
+    const wfPath = `.github/workflows/linda-${task.id}.yml`;
     const collectorPath = ".github/workflows/linda-batch-collector.yml";
     const collectorFile = "linda-batch-collector.yml";
-    const changes: FileChange[] = [
-      {
-        path: `.linda/tasks/${task.id}.json`,
-        content: JSON.stringify(task, null, 2) + "\n",
-      },
-      {
-        path: `.github/workflows/linda-${task.id}.yml`,
-        content: workflowYaml,
-      },
-    ];
 
-    let createdCollector = false;
-    let disableCollectorAfterCommit = false;
-    let collectorTouched = false;
-
-    if (
+    const isActiveBatch =
       task.model.executionMode === "batch" &&
       task.enabled &&
-      task.status === "active"
-    ) {
-      const existingCollector = await this.readFile(repo, collectorPath);
-      if (!existingCollector) {
-        changes.push({
-          path: collectorPath,
-          content: generateGitHubBatchCollectorYaml(config, allTasks),
-        });
-        createdCollector = true;
-        collectorTouched = true;
-      }
-    } else if (prevTask?.model.executionMode === "batch") {
-      const hasOtherBatch = await this.hasRemainingBatchUsage(repo, task.id);
-      if (!hasOtherBatch) {
-        if (task.model.executionMode !== "batch") {
-          const existingCollector = await this.readFile(repo, collectorPath);
-          if (existingCollector) {
-            changes.push({ path: collectorPath, content: null });
-            collectorTouched = true;
-          }
-        } else {
-          disableCollectorAfterCommit = true;
-        }
-      }
-    }
-
+      task.status === "active";
+    const wasBatch = prevTask?.model.executionMode === "batch";
     const webhookChanged =
       prevTask?.notifications?.overrideWebhookSecretName !==
       task.notifications?.overrideWebhookSecretName;
@@ -564,7 +898,102 @@ export class GitHubActionsProvider implements SchedulerProvider {
       (prevTask?.trigger.type === "after_task" &&
         prevTask.trigger.parentTaskId !== task.trigger.parentTaskId);
 
+    // Memoize task list and collector reads so neither is fetched more than once
+    let cachedAllTasksPromise: Promise<LindaTask[]> | null = null;
+    const getAllTasks = (): Promise<LindaTask[]> => {
+      if (!cachedAllTasksPromise) {
+        cachedAllTasksPromise = this.loadAllTasks(repo).then((existingTasks) => [
+          ...existingTasks.filter((t) => t.id !== task.id),
+          task,
+        ]);
+      }
+      return cachedAllTasksPromise;
+    };
+
+    let cachedCollectorPromise: Promise<{
+      content: string;
+      sha?: string;
+    } | null> | null = null;
+    const getExistingCollector = (): Promise<{
+      content: string;
+      sha?: string;
+    } | null> => {
+      if (!cachedCollectorPromise) {
+        cachedCollectorPromise = this.readFile(repo, collectorPath);
+      }
+      return cachedCollectorPromise;
+    };
+
+    const shouldPrefetchCollector = isActiveBatch || webhookChanged;
+    const [config, existingWorkflow] = await Promise.all([
+      this.readConfig(repo),
+      prevTask ? this.readFile(repo, wfPath) : Promise.resolve(null),
+      shouldPrefetchCollector ? getExistingCollector() : Promise.resolve(null),
+    ]);
+
+    const changes: FileChange[] = [
+      {
+        path: `.linda/tasks/${task.id}.json`,
+        content: JSON.stringify(task, null, 2) + "\n",
+      },
+    ];
+
+    // Diff-based skip for workflow YAML; avoid loadAllTasks when no descendant overrides exist
+    const standaloneWorkflowYaml = generateGitHubWorkflowYaml(task, config);
+    if (prevTask && existingWorkflow) {
+      const standalonePrevYaml = generateGitHubWorkflowYaml(prevTask, config);
+      if (existingWorkflow.content === standalonePrevYaml) {
+        if (standaloneWorkflowYaml !== existingWorkflow.content) {
+          changes.push({ path: wfPath, content: standaloneWorkflowYaml });
+        }
+      } else if (existingWorkflow.content !== standaloneWorkflowYaml) {
+        const allTasks = await getAllTasks();
+        const workflowYaml = generateGitHubWorkflowYaml(task, config, allTasks);
+        if (workflowYaml !== existingWorkflow.content) {
+          changes.push({ path: wfPath, content: workflowYaml });
+        }
+      }
+    } else {
+      changes.push({ path: wfPath, content: standaloneWorkflowYaml });
+    }
+
+    let createdCollector = false;
+    let disableCollectorAfterCommit = false;
+    let collectorTouched = false;
+
+    if (isActiveBatch) {
+      const existingCollector = await getExistingCollector();
+      if (!existingCollector) {
+        const allTasks = await getAllTasks();
+        changes.push({
+          path: collectorPath,
+          content: generateGitHubBatchCollectorYaml(config, allTasks),
+        });
+        createdCollector = true;
+        collectorTouched = true;
+      }
+    } else if (wasBatch) {
+      const hasOtherBatch = await this.hasRemainingBatchUsage(
+        repo,
+        task.id,
+        getAllTasks
+      );
+      if (!hasOtherBatch) {
+        if (task.model.executionMode !== "batch") {
+          const existingCollector = await getExistingCollector();
+          if (existingCollector) {
+            changes.push({ path: collectorPath, content: null });
+            collectorTouched = true;
+          }
+        } else {
+          disableCollectorAfterCommit = true;
+        }
+      }
+    }
+
     if (shouldSyncAncestors) {
+      const allTasks = await getAllTasks();
+      const tasksById = new Map<string, LindaTask>(allTasks.map((t) => [t.id, t]));
       const visited = new Set<string>([task.id]);
       const queue: string[] = [];
       if (task.trigger.type === "after_task" && task.trigger.parentTaskId) {
@@ -576,16 +1005,14 @@ export class GitHubActionsProvider implements SchedulerProvider {
       ) {
         queue.push(prevTask.trigger.parentTaskId);
       }
+      const ancestorTasks: LindaTask[] = [];
       while (queue.length > 0) {
         const parentId = queue.shift()!;
         if (visited.has(parentId)) continue;
         visited.add(parentId);
         const parentTask = tasksById.get(parentId);
         if (!parentTask) continue;
-        changes.push({
-          path: `.github/workflows/linda-${parentTask.id}.yml`,
-          content: generateGitHubWorkflowYaml(parentTask, config, allTasks),
-        });
+        ancestorTasks.push(parentTask);
         if (
           parentTask.trigger.type === "after_task" &&
           parentTask.trigger.parentTaskId
@@ -593,15 +1020,40 @@ export class GitHubActionsProvider implements SchedulerProvider {
           queue.push(parentTask.trigger.parentTaskId);
         }
       }
+
+      if (ancestorTasks.length > 0) {
+        const existingAncestors = await Promise.all(
+          ancestorTasks.map((p) =>
+            this.readFile(repo, `.github/workflows/linda-${p.id}.yml`)
+          )
+        );
+        for (let i = 0; i < ancestorTasks.length; i++) {
+          const parentTask = ancestorTasks[i];
+          const nextYaml = generateGitHubWorkflowYaml(parentTask, config, allTasks);
+          if (existingAncestors[i]?.content !== nextYaml) {
+            changes.push({
+              path: `.github/workflows/linda-${parentTask.id}.yml`,
+              content: nextYaml,
+            });
+          }
+        }
+      }
     }
 
-    if (!collectorTouched && (hasOverrideWebhook || webhookChanged)) {
-      const existingCollector = await this.readFile(repo, collectorPath);
+    if (!collectorTouched && webhookChanged) {
+      const existingCollector = await getExistingCollector();
       if (existingCollector) {
-        changes.push({
-          path: collectorPath,
-          content: generateGitHubBatchCollectorYaml(config, allTasks),
-        });
+        const allTasks = await getAllTasks();
+        const nextCollectorYaml = generateGitHubBatchCollectorYaml(
+          config,
+          allTasks
+        );
+        if (existingCollector.content !== nextCollectorYaml) {
+          changes.push({
+            path: collectorPath,
+            content: nextCollectorYaml,
+          });
+        }
       }
     }
 
