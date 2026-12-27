@@ -30,7 +30,8 @@ import {
   Sparkles,
 } from "lucide-react";
 import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "@/lib/constants";
-import { rescheduleTaskCron } from "@/lib/cron-utils";
+import { buildChainGraph, getConnectedChain } from "@/lib/chain-utils";
+import { getZonedDateKey, rescheduleTaskCron } from "@/lib/cron-utils";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import {
   computeOnboardingProgress,
@@ -69,9 +70,15 @@ import { MonthGrid } from "./MonthGrid";
 import { OutputViewerDrawer } from "./OutputViewerDrawer";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
+import { TaskDetailView } from "./TaskDetailView";
 import { TaskEditorDrawer } from "./TaskEditorDrawer";
+import { TaskPreviewDrawer } from "./TaskPreviewDrawer";
 import { WeekTimeGrid } from "./WeekTimeGrid";
-import type { CalendarViewMode, ToastItem } from "./types";
+import type {
+  CalendarViewMode,
+  SelectedCalendarItem,
+  ToastItem,
+} from "./types";
 
 interface LindaAppProps {
   initialSession: PublicSession;
@@ -122,7 +129,11 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const mutationQueueRef = useRef<TaskMutationQueue | null>(null);
   const logsRequestIdRef = useRef(0);
 
-  // Overlays
+  // Overlays & Hybrid A+C Selection State
+  const [showChaining, setShowChaining] = useState(true);
+  const [selectedCalendarItem, setSelectedCalendarItem] =
+    useState<SelectedCalendarItem | null>(null);
+  const [focusedDetailOpen, setFocusedDetailOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<LindaTask | null>(null);
   const [initialSlotDate, setInitialSlotDate] = useState<Date | null>(null);
@@ -707,6 +718,69 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     [logs]
   );
 
+  const chainGraph = useMemo(() => buildChainGraph(tasks), [tasks]);
+
+  const activeChain = useMemo(
+    () => getConnectedChain(selectedCalendarItem?.taskId ?? null, tasks),
+    [selectedCalendarItem?.taskId, tasks]
+  );
+
+  const selectedTask = useMemo(
+    () =>
+      selectedCalendarItem
+        ? tasks.find((t) => t.id === selectedCalendarItem.taskId) || null
+        : null,
+    [selectedCalendarItem, tasks]
+  );
+
+  const handleSelectCalendarItem = useCallback((item: SelectedCalendarItem) => {
+    setSelectedCalendarItem(item);
+  }, []);
+
+  const handleSelectChainTask = useCallback(
+    (taskId: string) => {
+      const dateKey = selectedCalendarItem?.dateKey || null;
+      const matchedLog =
+        logs
+          .filter((l) => l.taskId === taskId)
+          .sort(
+            (a, b) =>
+              new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
+          )
+          .find((l) => !dateKey || l.startedAt.startsWith(dateKey)) || null;
+      setSelectedCalendarItem({
+        taskId,
+        log: matchedLog,
+        dateKey,
+      });
+    },
+    [logs, selectedCalendarItem?.dateKey]
+  );
+
+  const handleSelectDetailTaskAndLog = useCallback(
+    (taskId: string, log?: LogEntry | null, dateKey?: string | null) => {
+      setSelectedCalendarItem({
+        taskId,
+        log: log ?? null,
+        dateKey: dateKey ?? selectedCalendarItem?.dateKey ?? null,
+      });
+    },
+    [selectedCalendarItem?.dateKey]
+  );
+
+  const calendarChainEdges = useMemo(() => {
+    if (!showChaining) return [];
+    if (activeChain.hasChain) return activeChain.edges;
+    return chainGraph.allEdges;
+  }, [showChaining, activeChain, chainGraph.allEdges]);
+
+  const calendarActiveChainNodeIds = useMemo(() => {
+    if (!showChaining || !activeChain.hasChain) return undefined;
+    return activeChain.nodeIds;
+  }, [showChaining, activeChain]);
+
+  const calendarSubtleChainMode = showChaining && !activeChain.hasChain;
+
   const budgetAlert = useMemo(() => {
     const limit = config.budget?.monthlyLimitUsd;
     if (typeof limit !== "number" || limit <= 0) return null;
@@ -846,6 +920,25 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {/* Chaining connector visibility toggle */}
+          {!focusedDetailOpen && viewMode !== "agenda" ? (
+            <button
+              type="button"
+              data-testid="toggle-chaining-btn"
+              aria-pressed={showChaining}
+              onClick={() => setShowChaining((v) => !v)}
+              title="작업 체이닝 연결선 표시 전환"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition cursor-pointer shrink-0 ${
+                showChaining
+                  ? "border-indigo-500/60 bg-indigo-500/12 text-indigo-600 dark:text-indigo-300"
+                  : "linda-border linda-panel linda-secondary hover:bg-[var(--surface-elevated)]"
+              }`}
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              <span>체이닝 표시</span>
+            </button>
+          ) : null}
+
           {/* View switcher */}
           <div className="hidden sm:flex items-center rounded-lg border linda-border linda-elevated p-0.5">
             {(
@@ -858,9 +951,12 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               <button
                 key={val}
                 type="button"
-                onClick={() => setViewMode(val)}
+                onClick={() => {
+                  setFocusedDetailOpen(false);
+                  setViewMode(val);
+                }}
                 className={`rounded-md px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
-                  viewMode === val
+                  !focusedDetailOpen && viewMode === val
                     ? "linda-panel shadow-sm text-[var(--text-primary)]"
                     : "linda-muted hover:text-[var(--text-primary)]"
                 }`}
@@ -1049,96 +1145,157 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       ) : null}
 
       {/* Main Content */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        <Sidebar
+      {focusedDetailOpen && selectedCalendarItem ? (
+        <TaskDetailView
+          task={selectedTask}
+          selectedLog={selectedCalendarItem.log || null}
           selectedDate={selectedDate}
+          timezone={config.timezone}
+          allTasks={tasks}
+          allLogs={logs}
+          onBackToCalendar={() => setFocusedDetailOpen(false)}
           onSelectDate={setSelectedDate}
-          tasks={tasks}
-          syncingTaskIds={syncingTaskIds}
-          logs={logs}
-          pendingBatches={pendingBatches}
-          collectingBatches={collectingBatches}
-          onCollectBatches={handleCollectBatches}
-          isDemo={isDemo}
-          onboardingProgress={onboardingProgress}
-          showChecklist={!loading && !checklistDismissed && !onboardingProgress.allCoreDone}
-          onOpenWizard={handleOpenWizard}
-          onDismissChecklist={handleDismissChecklist}
+          onSelectTaskAndLog={handleSelectDetailTaskAndLog}
+          onRunNow={async (taskId) => {
+            await handleRunNow(taskId).catch(() => {});
+          }}
           onEditTask={(task) => {
             setEditingTask(task);
             setInitialSlotDate(null);
             setEditorOpen(true);
           }}
-          onToggleTask={handleToggleTask}
-          onOpenOutput={setViewingLog}
         />
+      ) : (
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <Sidebar
+            selectedDate={selectedDate}
+            onSelectDate={setSelectedDate}
+            tasks={tasks}
+            syncingTaskIds={syncingTaskIds}
+            logs={logs}
+            pendingBatches={pendingBatches}
+            collectingBatches={collectingBatches}
+            onCollectBatches={handleCollectBatches}
+            isDemo={isDemo}
+            onboardingProgress={onboardingProgress}
+            showChecklist={!loading && !checklistDismissed && !onboardingProgress.allCoreDone}
+            onOpenWizard={handleOpenWizard}
+            onDismissChecklist={handleDismissChecklist}
+            onEditTask={(task) => {
+              setEditingTask(task);
+              setInitialSlotDate(null);
+              setEditorOpen(true);
+            }}
+            onToggleTask={handleToggleTask}
+            onOpenOutput={(log) => {
+              const dt = new Date(log.startedAt);
+              const dateKey = Number.isNaN(dt.getTime())
+                ? null
+                : getZonedDateKey(dt, config.timezone || "Asia/Seoul");
+              setSelectedCalendarItem({
+                taskId: log.taskId,
+                log,
+                dateKey,
+              });
+            }}
+          />
 
-        {loading ? (
-          <div className="flex flex-1 items-center justify-center gap-2 text-sm linda-muted">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            Git 저장소에서 캘린더를 불러오는 중...
-          </div>
-        ) : viewMode === "agenda" ? (
-          <AgendaView
-            selectedDate={selectedDate}
-            timezone={config.timezone}
-            tasks={tasks}
-            syncingTaskIds={syncingTaskIds}
-            logs={logs}
-            onEditTask={(task) => {
-              setEditingTask(task);
-              setInitialSlotDate(null);
-              setEditorOpen(true);
-            }}
-            onOpenOutput={setViewingLog}
-          />
-        ) : viewMode === "month" ? (
-          <MonthGrid
-            selectedDate={selectedDate}
-            timezone={config.timezone}
-            tasks={tasks}
-            syncingTaskIds={syncingTaskIds}
-            logs={logs}
-            activeRuns={activeRuns}
-            onSelectDayToWeek={(dt) => {
-              setSelectedDate(dt);
-              setViewMode("week");
-            }}
-            onAddTaskOnDate={(dt) => {
-              setEditingTask(null);
-              setInitialSlotDate(dt);
-              setEditorOpen(true);
-            }}
-            onEditTask={(task) => {
-              setEditingTask(task);
-              setInitialSlotDate(null);
-              setEditorOpen(true);
-            }}
-            onOpenOutput={setViewingLog}
-          />
-        ) : (
-          <WeekTimeGrid
-            selectedDate={selectedDate}
-            timezone={config.timezone}
-            tasks={tasks}
-            syncingTaskIds={syncingTaskIds}
-            logs={logs}
-            activeRuns={activeRuns}
-            onSlotClick={(dt) => {
-              setEditingTask(null);
-              setInitialSlotDate(dt);
-              setEditorOpen(true);
-            }}
-            onEditTask={(task) => {
-              setEditingTask(task);
-              setInitialSlotDate(null);
-              setEditorOpen(true);
-            }}
-            onOpenOutput={setViewingLog}
-            onRescheduleTask={handleRescheduleTask}
-          />
-        )}
-      </div>
+          {loading ? (
+            <div className="flex flex-1 items-center justify-center gap-2 text-sm linda-muted">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Git 저장소에서 캘린더를 불러오는 중...
+            </div>
+          ) : viewMode === "agenda" ? (
+            <AgendaView
+              selectedDate={selectedDate}
+              timezone={config.timezone}
+              tasks={tasks}
+              syncingTaskIds={syncingTaskIds}
+              logs={logs}
+              onEditTask={(task) => {
+                setEditingTask(task);
+                setInitialSlotDate(null);
+                setEditorOpen(true);
+              }}
+              onOpenOutput={setViewingLog}
+            />
+          ) : viewMode === "month" ? (
+            <MonthGrid
+              selectedDate={selectedDate}
+              timezone={config.timezone}
+              tasks={tasks}
+              syncingTaskIds={syncingTaskIds}
+              logs={logs}
+              activeRuns={activeRuns}
+              showChaining={showChaining}
+              selectedTaskId={selectedCalendarItem?.taskId ?? null}
+              selectedDateKey={selectedCalendarItem?.dateKey ?? null}
+              activeChainTaskIds={calendarActiveChainNodeIds}
+              chainEdges={calendarChainEdges}
+              subtleChainMode={calendarSubtleChainMode}
+              layoutVersion={selectedCalendarItem ? "preview-open" : "preview-closed"}
+              onSelectDayToWeek={(dt) => {
+                setSelectedDate(dt);
+                setViewMode("week");
+              }}
+              onAddTaskOnDate={(dt) => {
+                setEditingTask(null);
+                setInitialSlotDate(dt);
+                setEditorOpen(true);
+              }}
+              onSelectCalendarItem={handleSelectCalendarItem}
+            />
+          ) : (
+            <WeekTimeGrid
+              selectedDate={selectedDate}
+              timezone={config.timezone}
+              tasks={tasks}
+              syncingTaskIds={syncingTaskIds}
+              logs={logs}
+              activeRuns={activeRuns}
+              showChaining={showChaining}
+              selectedTaskId={selectedCalendarItem?.taskId ?? null}
+              selectedDateKey={selectedCalendarItem?.dateKey ?? null}
+              activeChainTaskIds={calendarActiveChainNodeIds}
+              chainEdges={calendarChainEdges}
+              subtleChainMode={calendarSubtleChainMode}
+              layoutVersion={selectedCalendarItem ? "preview-open" : "preview-closed"}
+              onSlotClick={(dt) => {
+                setEditingTask(null);
+                setInitialSlotDate(dt);
+                setEditorOpen(true);
+              }}
+              onSelectCalendarItem={handleSelectCalendarItem}
+              onRescheduleTask={handleRescheduleTask}
+            />
+          )}
+
+          {selectedCalendarItem && !loading ? (
+            <TaskPreviewDrawer
+              task={selectedTask}
+              selectedLog={selectedCalendarItem.log || null}
+              allTasks={tasks}
+              allLogs={logs}
+              dateKey={selectedCalendarItem.dateKey}
+              isSyncing={
+                selectedTask ? syncingTaskIds.has(selectedTask.id) : false
+              }
+              onClose={() => setSelectedCalendarItem(null)}
+              onSelectChainTask={handleSelectChainTask}
+              onOpenFullDetail={() => setFocusedDetailOpen(true)}
+              onRunNow={async (taskId) => {
+                await handleRunNow(taskId).catch(() => {});
+              }}
+              onEditTask={(task) => {
+                setEditingTask(task);
+                setInitialSlotDate(null);
+                setEditorOpen(true);
+              }}
+              onDeleteTask={handleDeleteTask}
+            />
+          ) : null}
+        </div>
+      )}
 
       {/* Drawers & Modals */}
       <TaskEditorDrawer

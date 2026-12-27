@@ -14,6 +14,12 @@ export interface LogsResponse {
 
 export type CalendarViewMode = "week" | "month" | "agenda";
 
+export interface SelectedCalendarItem {
+  taskId: string;
+  log?: LogEntry | null;
+  dateKey?: string | null;
+}
+
 export interface ToastItem {
   id: string;
   tone: "success" | "error" | "info";
