@@ -23,9 +23,14 @@ export async function PUT(
       session.repo,
       `.linda/tasks/${id}.json`
     );
-    const prevTask = existingFile
-      ? LindaTaskSchema.safeParse(JSON.parse(existingFile.content)).data
-      : undefined;
+    let prevTask = undefined;
+    if (existingFile) {
+      try {
+        prevTask = LindaTaskSchema.safeParse(JSON.parse(existingFile.content)).data;
+      } catch {
+        prevTask = undefined;
+      }
+    }
 
     const candidate = {
       ...raw,

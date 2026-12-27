@@ -18,12 +18,42 @@ export async function POST() {
   }
   try {
     const provider = createProviderFromSession(session);
-    const [configFile, existingGitAttrs, pendingPaths, taskPaths] =
+    const collectorPath = ".github/workflows/linda-batch-collector.yml";
+    const [configFile, existingGitAttrs, pendingPaths, existingCollector, githubTasks] =
       await Promise.all([
         provider.readFile(session.repo, ".linda/config.json"),
         provider.readFile(session.repo, ".gitattributes"),
         provider.listFiles(session.repo, ".linda/pending-batches"),
-        provider.listFiles(session.repo, ".linda/tasks"),
+        provider.kind === "github"
+          ? provider.readFile(session.repo, collectorPath)
+          : Promise.resolve(null),
+        provider.kind === "github"
+          ? provider.listTasks
+            ? provider.listTasks(session.repo)
+            : (async () => {
+                const taskPaths = await provider.listFiles(
+                  session.repo!,
+                  ".linda/tasks"
+                );
+                const jsonTaskPaths = taskPaths.filter((p) => p.endsWith(".json"));
+                const taskFiles = await Promise.all(
+                  jsonTaskPaths.map((p) => provider.readFile(session.repo!, p))
+                );
+                const loaded: LindaTask[] = [];
+                for (const tf of taskFiles) {
+                  if (!tf) continue;
+                  try {
+                    const parsed = LindaTaskSchema.safeParse(JSON.parse(tf.content));
+                    if (parsed.success) {
+                      loaded.push(parsed.data);
+                    }
+                  } catch {
+                    // Ignore invalid task JSON
+                  }
+                }
+                return loaded;
+              })()
+          : Promise.resolve([] as LindaTask[]),
       ]);
 
     let config = DEFAULT_CONFIG;
@@ -50,22 +80,7 @@ export async function POST() {
     }
 
     if (provider.kind === "github") {
-      const jsonTaskPaths = taskPaths.filter((p) => p.endsWith(".json"));
-      const taskFiles = await Promise.all(
-        jsonTaskPaths.map((p) => provider.readFile(session.repo!, p))
-      );
-      const allTasks: LindaTask[] = [];
-      for (const tf of taskFiles) {
-        if (!tf) continue;
-        try {
-          const parsed = LindaTaskSchema.safeParse(JSON.parse(tf.content));
-          if (parsed.success) {
-            allTasks.push(parsed.data);
-          }
-        } catch {
-          // Ignore invalid task JSON
-        }
-      }
+      const allTasks = githubTasks;
 
       const hasBatchUsage =
         pendingPaths.some((p) => p.endsWith(".json")) ||
@@ -78,16 +93,17 @@ export async function POST() {
         });
       }
 
-      const collectorPath = ".github/workflows/linda-batch-collector.yml";
-      const existingCollector = await provider.readFile(
-        session.repo,
-        collectorPath
-      );
       if (hasBatchUsage) {
-        changes.push({
-          path: collectorPath,
-          content: generateGitHubBatchCollectorYaml(updatedConfig, allTasks),
-        });
+        const nextCollectorYaml = generateGitHubBatchCollectorYaml(
+          updatedConfig,
+          allTasks
+        );
+        if (!existingCollector || existingCollector.content !== nextCollectorYaml) {
+          changes.push({
+            path: collectorPath,
+            content: nextCollectorYaml,
+          });
+        }
       } else if (existingCollector) {
         changes.push({
           path: collectorPath,

@@ -34,29 +34,39 @@ export async function PUT(request: Request) {
     let syncedWorkflowCount = 0;
 
     if (provider.kind === "github") {
-      const [existingCollector, taskPaths] = await Promise.all([
+      const [existingCollector, allTasks] = await Promise.all([
         provider.readFile(
           session.repo,
           ".github/workflows/linda-batch-collector.yml"
         ),
-        provider.listFiles(session.repo, ".linda/tasks"),
+        provider.listTasks
+          ? provider.listTasks(session.repo)
+          : (async () => {
+              const taskPaths = await provider.listFiles(
+                session.repo!,
+                ".linda/tasks"
+              );
+              const jsonTaskPaths = taskPaths.filter((p) => p.endsWith(".json"));
+              const taskFiles = await Promise.all(
+                jsonTaskPaths.map((p) => provider.readFile(session.repo!, p))
+              );
+              const loaded: LindaTask[] = [];
+              for (const tf of taskFiles) {
+                if (!tf) continue;
+                try {
+                  const parsedTask = LindaTaskSchema.safeParse(
+                    JSON.parse(tf.content)
+                  );
+                  if (parsedTask.success) {
+                    loaded.push(parsedTask.data);
+                  }
+                } catch {
+                  // Ignore invalid task JSON
+                }
+              }
+              return loaded;
+            })(),
       ]);
-      const jsonTaskPaths = taskPaths.filter((p) => p.endsWith(".json"));
-      const taskFiles = await Promise.all(
-        jsonTaskPaths.map((p) => provider.readFile(session.repo!, p))
-      );
-      const allTasks: LindaTask[] = [];
-      for (const tf of taskFiles) {
-        if (!tf) continue;
-        try {
-          const parsedTask = LindaTaskSchema.safeParse(JSON.parse(tf.content));
-          if (parsedTask.success) {
-            allTasks.push(parsedTask.data);
-          }
-        } catch {
-          // Ignore invalid task JSON
-        }
-      }
 
       for (const task of allTasks) {
         changes.push({
@@ -67,11 +77,17 @@ export async function PUT(request: Request) {
       }
 
       if (existingCollector) {
-        changes.push({
-          path: ".github/workflows/linda-batch-collector.yml",
-          content: generateGitHubBatchCollectorYaml(parsed.data, allTasks),
-        });
-        syncedWorkflowCount++;
+        const nextCollectorYaml = generateGitHubBatchCollectorYaml(
+          parsed.data,
+          allTasks
+        );
+        if (existingCollector.content !== nextCollectorYaml) {
+          changes.push({
+            path: ".github/workflows/linda-batch-collector.yml",
+            content: nextCollectorYaml,
+          });
+          syncedWorkflowCount++;
+        }
       }
     } else if (provider.kind === "gitlab") {
       changes.push({
