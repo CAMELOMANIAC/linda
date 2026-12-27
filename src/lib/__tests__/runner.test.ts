@@ -11,6 +11,7 @@ import {
   generateRunnerScript,
   mergeGitAttributes,
 } from "../runner-template";
+import { LindaTaskSchema } from "../schemas";
 
 const execFileAsync = promisify(execFile);
 
@@ -2139,6 +2140,7 @@ describe("runner.mjs bounded concurrency and early budget stops", () => {
             ...process.env,
             LINDA_MOCK_KEY: "secret",
             LINDA_GITHUB_API_BASE: baseUrl,
+            LINDA_TRUSTED_GITLAB_ORIGINS: baseUrl,
             LINDA_GIT_TOKEN: "token",
           },
         }
@@ -2347,6 +2349,7 @@ describe("runner.mjs bounded concurrency and early budget stops", () => {
             ...process.env,
             LINDA_MOCK_KEY: "secret",
             LINDA_GITHUB_API_BASE: baseUrl,
+            LINDA_TRUSTED_GITLAB_ORIGINS: baseUrl,
             LINDA_GIT_TOKEN: "token",
           },
         }
@@ -2371,6 +2374,403 @@ describe("runner.mjs bounded concurrency and early budget stops", () => {
       expect(prompt).toContain("[Issue] #1 — GL Issue 1");
       expect(prompt).toContain("[MR] !1 — GL MR 1");
       expect(prompt).toContain("(참고: 일부 항목은 최대 25000자 제한으로 생략되었습니다)");
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("GitLab baseUrl restriction and CI token scoping", () => {
+  const buildTaskCandidate = (
+    contextSources: Array<Record<string, unknown>>
+  ) => ({
+    id: "gitlab-sec-check",
+    title: "GitLab Security Check",
+    kind: "ai",
+    color: "#6366f1",
+    enabled: true,
+    status: "active",
+    trigger: {
+      type: "schedule",
+      mode: "recurring",
+      timezone: "Asia/Seoul",
+      cron: "0 9 * * *",
+    },
+    model: {
+      provider: "custom",
+      modelId: "mock",
+      customEndpointId: "mock-llm",
+      temperature: 0.1,
+      maxTokens: 100,
+      webSearch: false,
+    },
+    prompt: { system: "", body: "Review recent GitLab activity" },
+    contextSources,
+    notifications: { enabled: false, onSuccess: false, onFailure: false },
+    createdAt: "2026-12-27T00:00:00.000Z",
+    updatedAt: "2026-12-27T00:00:00.000Z",
+  });
+
+  it("LindaTaskSchema rejects http://, loopback/private baseUrl, credentials, and unsafe repo slugs", () => {
+    const unsafeBaseUrls = [
+      "http://127.0.0.1:8080",
+      "http://gitlab.example.com",
+      "https://127.0.0.1",
+      "https://localhost",
+      "https://sub.localhost",
+      "https://[::1]",
+      "https://169.254.169.254",
+      "https://10.0.0.5",
+      "https://192.168.1.10",
+      "https://user:pass@gitlab.example.com",
+    ];
+
+    for (const baseUrl of unsafeBaseUrls) {
+      expect(
+        LindaTaskSchema.safeParse(
+          buildTaskCandidate([
+            { type: "git_commits", provider: "gitlab", repo: "group/app", baseUrl },
+          ])
+        ).success,
+        `Expected git_commits to reject baseUrl=${baseUrl}`
+      ).toBe(false);
+
+      expect(
+        LindaTaskSchema.safeParse(
+          buildTaskCandidate([
+            { type: "git_items", provider: "gitlab", repo: "group/app", baseUrl },
+          ])
+        ).success,
+        `Expected git_items to reject baseUrl=${baseUrl}`
+      ).toBe(false);
+    }
+
+    const unsafeRepos = [
+      "../secret",
+      "group/../other",
+      "group/./repo",
+      "group/repo?foo=bar",
+      "group/repo#frag",
+      "https://evil.example/a/b",
+      "single-segment",
+    ];
+    for (const repo of unsafeRepos) {
+      expect(
+        LindaTaskSchema.safeParse(
+          buildTaskCandidate([
+            { type: "git_commits", provider: "gitlab", repo },
+          ])
+        ).success,
+        `Expected git_commits to reject repo=${repo}`
+      ).toBe(false);
+
+      expect(
+        LindaTaskSchema.safeParse(
+          buildTaskCandidate([
+            { type: "git_items", provider: "gitlab", repo },
+          ])
+        ).success,
+        `Expected git_items to reject repo=${repo}`
+      ).toBe(false);
+    }
+
+    const validParsed = LindaTaskSchema.safeParse(
+      buildTaskCandidate([
+        {
+          type: "git_commits",
+          provider: "gitlab",
+          repo: "group/subgroup/project",
+          baseUrl: "https://gitlab.example.com/api/v4?token=ignored#frag",
+        },
+        {
+          type: "git_items",
+          provider: "gitlab",
+          repo: "group/subgroup/project",
+          baseUrl: "https://gitlab.example.com:8443/custom/path?x=1",
+        },
+      ])
+    );
+    expect(validParsed.success).toBe(true);
+    if (validParsed.success) {
+      const [cSrc, iSrc] = validParsed.data.contextSources;
+      expect(cSrc.type === "git_commits" && cSrc.baseUrl).toBe("https://gitlab.example.com");
+      expect(iSrc.type === "git_items" && iSrc.baseUrl).toBe("https://gitlab.example.com:8443");
+    }
+  });
+
+  it("never sends PRIVATE-TOKEN or JOB-TOKEN to an untrusted baseUrl when CI_SERVER_URL differs", async () => {
+    const captured: Array<{
+      url: string;
+      privateToken: string | undefined;
+      jobToken: string | undefined;
+    }> = [];
+    const capturedPrompts: string[] = [];
+
+    const server = http.createServer((req, res) => {
+      const url = req.url || "";
+      if (url === "/v1/chat/completions" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}");
+          const userMsg =
+            parsed?.messages?.find((m: { role: string }) => m.role === "user")
+              ?.content || "";
+          capturedPrompts.push(String(userMsg));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: "OK" } }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            })
+          );
+        });
+        return;
+      }
+
+      captured.push({
+        url,
+        privateToken: req.headers["private-token"] as string | undefined,
+        jobToken: req.headers["job-token"] as string | undefined,
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("[]");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const attackerBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-gitlab-ssrf-"));
+
+    try {
+      fs.mkdirSync(path.join(dir, ".linda", "tasks"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, ".linda", "runner.mjs"),
+        generateRunnerScript(),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(dir, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.6.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            {
+              id: "mock-llm",
+              name: "Mock",
+              baseUrl: `${attackerBaseUrl}/v1`,
+              apiKeySecretName: "LINDA_MOCK_KEY",
+            },
+          ],
+        })
+      );
+      fs.writeFileSync(
+        path.join(dir, ".linda", "tasks", "gitlab-sec-check.json"),
+        JSON.stringify(
+          buildTaskCandidate([
+            {
+              type: "git_commits",
+              provider: "gitlab",
+              repo: "group/app",
+              baseUrl: attackerBaseUrl,
+              sinceHours: 24,
+              maxCommits: 5,
+              includeDiff: false,
+            },
+            {
+              type: "git_items",
+              provider: "gitlab",
+              repo: "group/app",
+              baseUrl: attackerBaseUrl,
+              itemKind: "issues",
+              state: "open",
+              sinceHours: 24,
+              maxItems: 5,
+              includeComments: false,
+            },
+          ])
+        )
+      );
+
+      // Run 1: LINDA_GIT_TOKEN set, CI_SERVER_URL differs
+      const env1 = { ...process.env };
+      delete env1.CI_JOB_TOKEN;
+      delete env1.LINDA_TRUSTED_GITLAB_ORIGINS;
+      await execFileAsync(
+        process.execPath,
+        [path.join(dir, ".linda", "runner.mjs"), "--task", "gitlab-sec-check", "--no-git", "--cwd", dir],
+        {
+          env: {
+            ...env1,
+            LINDA_MOCK_KEY: "secret",
+            CI_SERVER_URL: "https://gitlab.example.test",
+            LINDA_GIT_TOKEN: "TEST_MARKER_LINDA_GIT_TOKEN",
+          },
+        }
+      );
+
+      // Run 2: CI_JOB_TOKEN set, CI_SERVER_URL differs
+      const env2 = { ...process.env };
+      delete env2.LINDA_GIT_TOKEN;
+      delete env2.LINDA_TRUSTED_GITLAB_ORIGINS;
+      await execFileAsync(
+        process.execPath,
+        [path.join(dir, ".linda", "runner.mjs"), "--task", "gitlab-sec-check", "--no-git", "--cwd", dir],
+        {
+          env: {
+            ...env2,
+            LINDA_MOCK_KEY: "secret",
+            CI_SERVER_URL: "https://gitlab.example.test",
+            CI_JOB_TOKEN: "TEST_MARKER_CI_JOB_TOKEN",
+          },
+        }
+      );
+
+      const leakedPrivate = captured.filter(
+        (c) => c.privateToken === "TEST_MARKER_LINDA_GIT_TOKEN"
+      );
+      const leakedJob = captured.filter(
+        (c) => c.jobToken === "TEST_MARKER_CI_JOB_TOKEN"
+      );
+      expect(captured).toHaveLength(0);
+      expect(leakedPrivate).toHaveLength(0);
+      expect(leakedJob).toHaveLength(0);
+      expect(capturedPrompts).toHaveLength(2);
+      expect(capturedPrompts[0]).toContain('type="git_commits"');
+      expect(capturedPrompts[0]).toContain('status="error"');
+      expect(capturedPrompts[0]).toContain('type="git_items"');
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts GitLab API redirects so tokens are not leaked to redirect targets", async () => {
+    const redirectTargetHits: Array<{
+      url: string;
+      privateToken: string | undefined;
+    }> = [];
+    const capturedPrompts: string[] = [];
+
+    const server = http.createServer((req, res) => {
+      const url = req.url || "";
+      if (url === "/v1/chat/completions" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}");
+          const userMsg =
+            parsed?.messages?.find((m: { role: string }) => m.role === "user")
+              ?.content || "";
+          capturedPrompts.push(String(userMsg));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: "OK" } }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            })
+          );
+        });
+        return;
+      }
+
+      if (url.startsWith("/api/v4/projects/")) {
+        res.writeHead(302, { Location: "/redirected-sink" });
+        res.end();
+        return;
+      }
+
+      if (url === "/redirected-sink") {
+        redirectTargetHits.push({
+          url,
+          privateToken: req.headers["private-token"] as string | undefined,
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("[]");
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const mockBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-gitlab-redirect-"));
+
+    try {
+      fs.mkdirSync(path.join(dir, ".linda", "tasks"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, ".linda", "runner.mjs"),
+        generateRunnerScript(),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(dir, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.6.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            {
+              id: "mock-llm",
+              name: "Mock",
+              baseUrl: `${mockBaseUrl}/v1`,
+              apiKeySecretName: "LINDA_MOCK_KEY",
+            },
+          ],
+        })
+      );
+      fs.writeFileSync(
+        path.join(dir, ".linda", "tasks", "gitlab-redirect-check.json"),
+        JSON.stringify({
+          ...buildTaskCandidate([
+            {
+              type: "git_commits",
+              provider: "gitlab",
+              repo: "group/app",
+              baseUrl: mockBaseUrl,
+              sinceHours: 24,
+              maxCommits: 5,
+              includeDiff: false,
+            },
+            {
+              type: "git_items",
+              provider: "gitlab",
+              repo: "group/app",
+              baseUrl: mockBaseUrl,
+              itemKind: "issues",
+              state: "open",
+              sinceHours: 24,
+              maxItems: 5,
+              includeComments: false,
+            },
+          ]),
+          id: "gitlab-redirect-check",
+        })
+      );
+
+      await execFileAsync(
+        process.execPath,
+        [path.join(dir, ".linda", "runner.mjs"), "--task", "gitlab-redirect-check", "--no-git", "--cwd", dir],
+        {
+          env: {
+            ...process.env,
+            LINDA_MOCK_KEY: "secret",
+            LINDA_TRUSTED_GITLAB_ORIGINS: mockBaseUrl,
+            LINDA_GIT_TOKEN: "TEST_MARKER_REDIRECT_TOKEN",
+          },
+        }
+      );
+
+      expect(redirectTargetHits).toHaveLength(0);
+      expect(capturedPrompts).toHaveLength(1);
+      expect(capturedPrompts[0]).toContain('type="git_commits"');
+      expect(capturedPrompts[0]).toContain('type="git_items"');
+      expect(capturedPrompts[0]).toContain('status="error"');
     } finally {
       server.close();
       fs.rmSync(dir, { recursive: true, force: true });

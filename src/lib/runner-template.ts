@@ -85,6 +85,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import net from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { execFileSync, spawnSync } from "node:child_process";
 
 const MAX_CHAIN_DEPTH = 5;
@@ -470,19 +472,199 @@ async function mapWithConcurrency(items, concurrency, worker) {
   return results;
 }
 
+const BLOCKED_GITLAB_HOSTNAMES = new Set(["localhost", "ip6-localhost", "ip6-loopback"]);
+const BLOCKED_GITLAB_HOST_SUFFIXES = [".localhost", ".local", ".internal"];
+
+function parseIpv4Octets(ip) {
+  const parts = String(ip || "").split(".");
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => (/^\\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return nums;
+}
+
+function isPrivateIpv4(ip) {
+  const octets = parseIpv4Octets(ip);
+  if (!octets) return true;
+  const [a, b] = octets;
+  if (a === 0) return true;
+  if (a === 10) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function expandIpv6Groups(ip) {
+  const clean = String(ip || "").toLowerCase().split("%")[0];
+  const lastColon = clean.lastIndexOf(":");
+  if (lastColon !== -1 && clean.includes(".")) {
+    const octets = parseIpv4Octets(clean.slice(lastColon + 1));
+    if (!octets) return null;
+    const h1 = ((octets[0] << 8) | octets[1]).toString(16);
+    const h2 = ((octets[2] << 8) | octets[3]).toString(16);
+    return expandIpv6Groups(\`\${clean.slice(0, lastColon)}:\${h1}:\${h2}\`);
+  }
+  const sides = clean.split("::");
+  if (sides.length > 2) return null;
+  const parseGroups = (part) => {
+    if (!part) return [];
+    const out = [];
+    for (const token of part.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+      out.push(parseInt(token, 16));
+    }
+    return out;
+  };
+  if (sides.length === 1) {
+    const groups = parseGroups(sides[0]);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseGroups(sides[0]);
+  const right = parseGroups(sides[1]);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array(missing).fill(0), ...right];
+}
+
+function isPrivateIpv6(ip) {
+  const groups = expandIpv6Groups(ip);
+  if (!groups) return true;
+  if (groups.slice(0, 7).every((g) => g === 0) && (groups[7] === 0 || groups[7] === 1)) {
+    return true;
+  }
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    const a = (groups[6] >> 8) & 0xff;
+    const b = groups[6] & 0xff;
+    const c = (groups[7] >> 8) & 0xff;
+    const d = groups[7] & 0xff;
+    return isPrivateIpv4(\`\${a}.\${b}.\${c}.\${d}\`);
+  }
+  const first = groups[0];
+  if ((first & 0xfe00) === 0xfc00) return true;
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function isPrivateOrReservedIp(ip) {
+  const clean = String(ip || "").trim().replace(/^\\[|\\]$/g, "");
+  const version = net.isIP(clean);
+  if (version === 4) return isPrivateIpv4(clean);
+  if (version === 6) return isPrivateIpv6(clean);
+  return true;
+}
+
+function parseTrustedOrigin(raw, allowHttp) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return null;
+    if (parsed.protocol === "https:") return parsed.origin;
+    if (allowHttp && parsed.protocol === "http:") return parsed.origin;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getTrustedGitLabOrigins() {
+  const explicitlyAllowedOrigins = new Set();
+  const rawAllowlist = String(process.env.LINDA_TRUSTED_GITLAB_ORIGINS || "");
+  for (const entry of rawAllowlist.split(",")) {
+    const origin = parseTrustedOrigin(entry, true);
+    if (origin) explicitlyAllowedOrigins.add(origin);
+  }
+  const ciServerOrigin = parseTrustedOrigin(process.env.CI_SERVER_URL, false);
+  return { explicitlyAllowedOrigins, ciServerOrigin };
+}
+
+async function resolveSafeGitLabTarget(rawBaseUrl) {
+  const candidate = String(rawBaseUrl || process.env.CI_SERVER_URL || "https://gitlab.com").trim();
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error("유효하지 않은 GitLab baseUrl 형식입니다.");
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error("GitLab baseUrl에는 인증 정보(username/password)를 포함할 수 없습니다.");
+  }
+
+  const origin = parsed.origin;
+  const { explicitlyAllowedOrigins, ciServerOrigin } = getTrustedGitLabOrigins();
+
+  if (explicitlyAllowedOrigins.has(origin)) {
+    return { origin, trusted: true };
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new Error(\`안전하지 않은 GitLab baseUrl 스킴(\${parsed.protocol})이 차단되었습니다. https://만 허용됩니다.\`);
+  }
+
+  if (ciServerOrigin && origin === ciServerOrigin) {
+    return { origin, trusted: true };
+  }
+
+  const hostname = parsed.hostname
+    .toLowerCase()
+    .replace(/^\\[|\\]$/g, "")
+    .replace(/\\.+$/, "");
+
+  if (
+    !hostname ||
+    BLOCKED_GITLAB_HOSTNAMES.has(hostname) ||
+    BLOCKED_GITLAB_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
+  ) {
+    throw new Error("보안 정책에 따라 내부망/루프백 GitLab baseUrl로의 요청이 차단되었습니다.");
+  }
+
+  const ipVersion = net.isIP(hostname);
+  if (ipVersion !== 0) {
+    if (isPrivateOrReservedIp(hostname)) {
+      throw new Error("보안 정책에 따라 내부망/사설 IP GitLab baseUrl로의 요청이 차단되었습니다.");
+    }
+  } else {
+    let records;
+    try {
+      records = await dnsLookup(hostname, { all: true });
+    } catch {
+      throw new Error("보안 정책에 따라 GitLab baseUrl 호스트의 DNS 주소를 확인할 수 없습니다.");
+    }
+    if (!Array.isArray(records) || records.length === 0) {
+      throw new Error("보안 정책에 따라 GitLab baseUrl 호스트의 DNS 주소를 확인할 수 없습니다.");
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec?.address)) {
+        throw new Error("보안 정책에 따라 내부망/사설 IP로 해석되는 GitLab baseUrl이 차단되었습니다.");
+      }
+    }
+  }
+
+  return { origin, trusted: origin === "https://gitlab.com" };
+}
+
 async function fetchGitCommitsSource(src, ctx = {}) {
   const provider = src.provider === "gitlab" ? "gitlab" : "github";
-  const repo = String(src.repo || "").trim().replace(/^\\/+|\\/+$/g, "");
+  const rawRepo = String(src.repo || "").trim().replace(/^\\/+|\\/+$/g, "");
   const branch = src.branch ? String(src.branch).trim() : "";
   const sinceHours = Number.isFinite(src.sinceHours) ? Math.max(1, Math.min(720, src.sinceHours)) : 24;
   const maxCommits = Number.isFinite(src.maxCommits) ? Math.max(1, Math.min(30, src.maxCommits)) : 10;
   const includeDiff = src.includeDiff !== false;
   const maxDiffChars = Number.isFinite(src.maxDiffChars) ? Math.max(2000, Math.min(120000, src.maxDiffChars)) : 30000;
-  const label = src.label || \`\${repo}\${branch ? "@" + branch : ""}\`;
+  const label = src.label || \`\${rawRepo}\${branch ? "@" + branch : ""}\`;
 
-  if (!repo) {
+  if (!rawRepo) {
     return \`<external_context type="git_commits" label="\${label}" status="error">대상 저장소(repo)가 비어 있습니다.</external_context>\`;
   }
+  const repo = normalizeRepoSlug(rawRepo);
 
   let resolvedSinceMode = "hours";
   let sinceMs = Date.now() - sinceHours * 3600 * 1000;
@@ -615,12 +797,14 @@ async function fetchGitCommitsSource(src, ctx = {}) {
   }
 
   // GitLab provider
-  const glBase = (src.baseUrl || process.env.CI_SERVER_URL || "https://gitlab.com").replace(/\\/+$/, "");
+  const { origin: glBase, trusted: glTrusted } = await resolveSafeGitLabTarget(src.baseUrl);
   const headers = { "User-Agent": "Linda-Runner/0.2" };
-  if (process.env.LINDA_GIT_TOKEN) {
-    headers["PRIVATE-TOKEN"] = process.env.LINDA_GIT_TOKEN;
-  } else if (process.env.CI_JOB_TOKEN) {
-    headers["JOB-TOKEN"] = process.env.CI_JOB_TOKEN;
+  if (glTrusted) {
+    if (process.env.LINDA_GIT_TOKEN) {
+      headers["PRIVATE-TOKEN"] = process.env.LINDA_GIT_TOKEN;
+    } else if (process.env.CI_JOB_TOKEN) {
+      headers["JOB-TOKEN"] = process.env.CI_JOB_TOKEN;
+    }
   }
 
   const encodedRepo = encodeURIComponent(repo);
@@ -632,6 +816,7 @@ async function fetchGitCommitsSource(src, ctx = {}) {
 
   const listRes = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/repository/commits?\${query.toString()}\`, {
     headers,
+    redirect: "error",
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!listRes.ok) {
@@ -678,6 +863,7 @@ async function fetchGitCommitsSource(src, ctx = {}) {
         try {
           const diffRes = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/repository/commits/\${encodeURIComponent(sha)}/diff\`, {
             headers,
+            redirect: "error",
             signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
           });
           if (!diffRes.ok) {
@@ -733,18 +919,19 @@ async function fetchGitCommitsSource(src, ctx = {}) {
 
 async function fetchGitItemsSource(src, ctx = {}) {
   const provider = src.provider === "gitlab" ? "gitlab" : "github";
-  const repo = String(src.repo || "").trim().replace(/^\\/+|\\/+$/g, "");
+  const rawRepo = String(src.repo || "").trim().replace(/^\\/+|\\/+$/g, "");
   const itemKind = src.itemKind === "issues" || src.itemKind === "prs" ? src.itemKind : "both";
   const state = src.state === "closed" || src.state === "all" ? src.state : "open";
   const labels = String(src.labels || "").trim();
   const sinceHours = Number.isFinite(src.sinceHours) ? Math.max(1, Math.min(720, src.sinceHours)) : 72;
   const maxItems = Number.isFinite(src.maxItems) ? Math.max(1, Math.min(30, src.maxItems)) : 15;
   const includeComments = Boolean(src.includeComments);
-  const label = src.label || repo;
+  const label = src.label || rawRepo;
 
-  if (!repo) {
+  if (!rawRepo) {
     return \`<external_context type="git_items" label="\${label}" status="error">대상 저장소(repo)가 비어 있습니다.</external_context>\`;
   }
+  const repo = normalizeRepoSlug(rawRepo);
 
   let resolvedSinceMode = "hours";
   let sinceMs = Date.now() - sinceHours * 3600 * 1000;
@@ -896,12 +1083,14 @@ async function fetchGitItemsSource(src, ctx = {}) {
   }
 
   // GitLab provider
-  const glBase = (src.baseUrl || process.env.CI_SERVER_URL || "https://gitlab.com").replace(/\\/+$/, "");
+  const { origin: glBase, trusted: glTrusted } = await resolveSafeGitLabTarget(src.baseUrl);
   const headers = { "User-Agent": "Linda-Runner/0.6" };
-  if (process.env.LINDA_GIT_TOKEN) {
-    headers["PRIVATE-TOKEN"] = process.env.LINDA_GIT_TOKEN;
-  } else if (process.env.CI_JOB_TOKEN) {
-    headers["JOB-TOKEN"] = process.env.CI_JOB_TOKEN;
+  if (glTrusted) {
+    if (process.env.LINDA_GIT_TOKEN) {
+      headers["PRIVATE-TOKEN"] = process.env.LINDA_GIT_TOKEN;
+    } else if (process.env.CI_JOB_TOKEN) {
+      headers["JOB-TOKEN"] = process.env.CI_JOB_TOKEN;
+    }
   }
   const encodedRepo = encodeURIComponent(repo);
   const glState = state === "open" ? "opened" : state;
@@ -923,6 +1112,7 @@ async function fetchGitItemsSource(src, ctx = {}) {
       if (labels) q.set("labels", labels);
       const res = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/\${ep.seg}?\${q.toString()}\`, {
         headers,
+        redirect: "error",
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (!res.ok) {
@@ -1000,7 +1190,7 @@ async function fetchGitItemsSource(src, ctx = {}) {
         try {
           const nRes = await fetch(
             \`\${glBase}/api/v4/projects/\${encodedRepo}/\${entry.item.__seg}/\${encodeURIComponent(String(entry.item.iid))}/notes?per_page=5&sort=desc\`,
-            { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+            { headers, redirect: "error", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
           );
           if (nRes.ok) {
             const notes = await nRes.json();
@@ -2183,7 +2373,11 @@ async function pollOpenAIBatch(pending, apiKey) {
 
 function normalizeRepoSlug(rawRepo) {
   const clean = String(rawRepo || "").trim().replace(/^\\/+|\\/+$/g, "");
-  if (!/^[A-Za-z0-9_.-]+(?:\\/[A-Za-z0-9_.-]+)+$/.test(clean) || clean.includes("..")) {
+  if (
+    !/^[A-Za-z0-9_.-]+(?:\\/[A-Za-z0-9_.-]+)+$/.test(clean) ||
+    clean.includes("..") ||
+    clean.split("/").some((seg) => seg === "." || seg === "..")
+  ) {
     throw new Error(\`유효하지 않은 저장소 경로입니다: \${clean || "(비어 있음)"}\`);
   }
   return clean;

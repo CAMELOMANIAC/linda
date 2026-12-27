@@ -82,24 +82,179 @@ export const RssContextSourceSchema = z.object({
   maxItems: z.number().int().min(1).max(30).optional(),
 });
 
+const BLOCKED_GIT_BASE_HOSTNAMES = new Set([
+  "localhost",
+  "ip6-localhost",
+  "ip6-loopback",
+]);
+const BLOCKED_GIT_BASE_HOST_SUFFIXES = [".localhost"];
+const GIT_REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
+
+function parseIpv4Octets(ip: string): number[] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return nums;
+}
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const octets = parseIpv4Octets(ip);
+  if (!octets) return false;
+  const [a, b] = octets;
+  if (a === 0) return true;
+  if (a === 10) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function expandIpv6Groups(ip: string): number[] | null {
+  const clean = ip.toLowerCase().split("%")[0];
+  const lastColon = clean.lastIndexOf(":");
+  if (lastColon !== -1 && clean.includes(".")) {
+    const octets = parseIpv4Octets(clean.slice(lastColon + 1));
+    if (!octets) return null;
+    const h1 = ((octets[0] << 8) | octets[1]).toString(16);
+    const h2 = ((octets[2] << 8) | octets[3]).toString(16);
+    return expandIpv6Groups(`${clean.slice(0, lastColon)}:${h1}:${h2}`);
+  }
+  const sides = clean.split("::");
+  if (sides.length > 2) return null;
+  const parseGroups = (part: string): number[] | null => {
+    if (!part) return [];
+    const out: number[] = [];
+    for (const token of part.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+      out.push(parseInt(token, 16));
+    }
+    return out;
+  };
+  if (sides.length === 1) {
+    const groups = parseGroups(sides[0]);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseGroups(sides[0]);
+  const right = parseGroups(sides[1]);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function isPrivateOrReservedIpv6(ip: string): boolean {
+  const groups = expandIpv6Groups(ip);
+  if (!groups) return true;
+  if (groups.slice(0, 7).every((g) => g === 0) && (groups[7] === 0 || groups[7] === 1)) {
+    return true;
+  }
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    const a = (groups[6] >> 8) & 0xff;
+    const b = groups[6] & 0xff;
+    const c = (groups[7] >> 8) & 0xff;
+    const d = groups[7] & 0xff;
+    return isPrivateOrReservedIpv4(`${a}.${b}.${c}.${d}`);
+  }
+  const first = groups[0];
+  if ((first & 0xfe00) === 0xfc00) return true;
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function isBlockedGitBaseHost(rawHostname: string): boolean {
+  const host = rawHostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!host) return true;
+  if (
+    BLOCKED_GIT_BASE_HOSTNAMES.has(host) ||
+    BLOCKED_GIT_BASE_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
+  ) {
+    return true;
+  }
+  if (parseIpv4Octets(host) !== null) {
+    return isPrivateOrReservedIpv4(host);
+  }
+  if (host.includes(":")) {
+    return isPrivateOrReservedIpv6(host);
+  }
+  return false;
+}
+
+export const GitBaseUrlSchema = z
+  .string()
+  .trim()
+  .superRefine((val, ctx) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(val);
+    } catch {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "유효한 HTTPS baseUrl을 입력하세요.",
+      });
+      return;
+    }
+    if (parsed.protocol !== "https:") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "baseUrl은 https:// 스킴만 허용됩니다.",
+      });
+      return;
+    }
+    if (parsed.username || parsed.password) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "baseUrl에는 인증 정보(username/password)를 포함할 수 없습니다.",
+      });
+      return;
+    }
+    if (isBlockedGitBaseHost(parsed.hostname)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "baseUrl에는 루프백 또는 사설/링크-로컬 IP 주소를 사용할 수 없습니다.",
+      });
+    }
+  })
+  .transform((val) => new URL(val).origin);
+
+export const GitRepoSlugSchema = z
+  .string()
+  .trim()
+  .min(1, "대상 저장소를 선택하세요.")
+  .max(200)
+  .refine(
+    (val) =>
+      GIT_REPO_SLUG_REGEX.test(val) &&
+      !val.includes("..") &&
+      !val.split("/").some((seg) => seg === "." || seg === ".."),
+    "유효한 저장소 경로(예: owner/repo 또는 group/subgroup/project)를 입력하세요."
+  );
+
 export const GitCommitsContextSourceSchema = z.object({
   type: z.literal("git_commits"),
   provider: z.enum(["github", "gitlab"]).default("github"),
-  repo: z.string().min(1, "대상 저장소를 선택하세요.").max(200),
+  repo: GitRepoSlugSchema,
   branch: z.string().max(120).optional(),
   sinceMode: z.enum(["hours", "last_run"]).default("hours"),
   sinceHours: z.number().int().min(1).max(720).default(24),
   maxCommits: z.number().int().min(1).max(30).default(10),
   includeDiff: z.boolean().default(true),
   maxDiffChars: z.number().int().min(2000).max(120000).default(30000),
-  baseUrl: z.string().url().optional(),
+  baseUrl: GitBaseUrlSchema.optional(),
   label: z.string().min(1).max(80).optional(),
 });
 
 export const GitItemsContextSourceSchema = z.object({
   type: z.literal("git_items"),
   provider: z.enum(["github", "gitlab"]).default("github"),
-  repo: z.string().min(1, "대상 저장소를 선택하세요.").max(200),
+  repo: GitRepoSlugSchema,
   itemKind: z.enum(["both", "issues", "prs"]).default("both"),
   state: z.enum(["open", "closed", "all"]).default("open"),
   labels: z.string().max(200).optional(),
@@ -107,7 +262,7 @@ export const GitItemsContextSourceSchema = z.object({
   sinceHours: z.number().int().min(1).max(720).default(72),
   maxItems: z.number().int().min(1).max(30).default(15),
   includeComments: z.boolean().default(false),
-  baseUrl: z.string().url().optional(),
+  baseUrl: GitBaseUrlSchema.optional(),
   label: z.string().min(1).max(80).optional(),
 });
 
