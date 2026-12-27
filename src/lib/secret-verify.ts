@@ -6,6 +6,7 @@ export interface VerifyKeyInput {
   apiKey: string;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
+  lookupFn?: (hostname: string) => Promise<string[]>;
 }
 
 export interface VerifyKeyResult {
@@ -49,7 +50,6 @@ export async function verifyAiApiKey(
     return { ok: false, error: "API 키를 입력하세요." };
   }
 
-  const fetchFn = input.fetchImpl ?? fetch;
   let url = "";
   let headers: Record<string, string> = {};
 
@@ -92,7 +92,7 @@ export async function verifyAiApiKey(
         signal: AbortSignal.timeout(8000),
         cache: "no-store",
       },
-      { fetchImpl: fetchFn }
+      { fetchImpl: input.fetchImpl, lookupFn: input.lookupFn }
     );
     if (res.ok) {
       return { ok: true, status: res.status };

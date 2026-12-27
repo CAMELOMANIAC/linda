@@ -23,7 +23,6 @@ import {
   DIRECTORY_READ_CONCURRENCY,
   hasRemainingBatchUsage,
   loadAllTasks,
-  mapWithConcurrency,
   readDirectoryFilesViaRest,
   readWorkspaceConfig,
 } from "./workspace-store";
