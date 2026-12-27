@@ -94,6 +94,7 @@ const FETCH_TIMEOUT_MS = 10_000;
 const MAX_URL_CHARS = 15_000;
 const MAX_ITEMS_CHARS = 25_000;
 const CONTEXT_CONCURRENCY = 4;
+const TASK_ID_REGEX = ${TASK_ID_REGEX.toString()};
 const MODEL_PRICING = ${JSON.stringify(MODEL_PRICING_TABLE)};
 const SORTED_PRICING_KEYS = Object.keys(MODEL_PRICING).sort((a, b) => b.length - a.length);
 
@@ -140,6 +141,32 @@ function computeMonthSpentUsd(cwd, monthKey) {
     total += estimateEntryCostUsd(entry);
   }
   return total;
+}
+
+function assertValidTaskId(id, label = "taskId") {
+  if (typeof id !== "string" || !TASK_ID_REGEX.test(id)) {
+    const display = typeof id === "string" ? JSON.stringify(id) : String(id);
+    throw new Error(\`유효하지 않은 \${label}입니다: \${display}\`);
+  }
+  return id;
+}
+
+function resolveWithin(baseDir, ...segments) {
+  if (typeof baseDir !== "string" || !baseDir || baseDir.includes("\\0")) {
+    throw new Error("유효하지 않은 기준 디렉터리입니다.");
+  }
+  for (const seg of segments) {
+    if (typeof seg !== "string" || seg.includes("\\0")) {
+      throw new Error("유효하지 않은 경로 세그먼트입니다.");
+    }
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, ...segments);
+  const prefix = resolvedBase.endsWith(path.sep) ? resolvedBase : resolvedBase + path.sep;
+  if (resolvedTarget === resolvedBase || !resolvedTarget.startsWith(prefix)) {
+    throw new Error(\`허용된 디렉터리 범위를 벗어난 경로입니다: \${resolvedTarget}\`);
+  }
+  return resolvedTarget;
 }
 
 function parseArgs(argv) {
@@ -288,8 +315,10 @@ function loadAllTasks(cwd) {
   const tasks = [];
   for (const file of fs.readdirSync(tasksDir)) {
     if (!file.endsWith(".json")) continue;
-    const parsed = readJson(path.join(tasksDir, file));
-    if (parsed && parsed.id) tasks.push(parsed);
+    const parsed = readJson(resolveWithin(tasksDir, file));
+    if (parsed && typeof parsed.id === "string" && TASK_ID_REGEX.test(parsed.id)) {
+      tasks.push(parsed);
+    }
   }
   return tasks;
 }
@@ -310,7 +339,7 @@ function resolveMentions(cwd, promptBody, allTasks, options) {
     if (!taskIds.has(refId) || seen.has(refId)) continue;
     seen.add(refId);
 
-    const outDir = path.join(cwd, "outputs", refId);
+    const outDir = resolveWithin(path.join(cwd, "outputs"), refId);
     let foundPath = null;
     let foundContent = null;
 
@@ -321,7 +350,7 @@ function resolveMentions(cwd, promptBody, allTasks, options) {
         .sort()
         .reverse();
       for (const file of files) {
-        const full = path.join(outDir, file);
+        const full = resolveWithin(outDir, file);
         const raw = fs.readFileSync(full, "utf8");
         const { data, content } = parseFrontmatter(raw);
         if (data.status === "success") {
@@ -430,7 +459,8 @@ function formatGitAuthHint(provider, status) {
 
 function findLastSuccessfulRunAt(cwd, taskId) {
   if (!cwd || !taskId) return null;
-  const outDir = path.join(cwd, "outputs", taskId);
+  const safeTaskId = assertValidTaskId(taskId, "taskId");
+  const outDir = resolveWithin(path.join(cwd, "outputs"), safeTaskId);
   if (!fs.existsSync(outDir)) return null;
   const files = fs
     .readdirSync(outDir)
@@ -439,7 +469,7 @@ function findLastSuccessfulRunAt(cwd, taskId) {
     .reverse();
   for (const file of files) {
     try {
-      const raw = fs.readFileSync(path.join(outDir, file), "utf8");
+      const raw = fs.readFileSync(resolveWithin(outDir, file), "utf8");
       const { data } = parseFrontmatter(raw);
       if (data.status !== "success") continue;
       const rawDate = data.startedAt || data.finishedAt;
@@ -1640,7 +1670,8 @@ async function sendWebhook({ task, config, logEntry, outputText }) {
 }
 
 async function deactivateOneTimeTask({ cwd, task }) {
-  const taskPath = path.join(cwd, ".linda", "tasks", \`\${task.id}.json\`);
+  const safeTaskId = assertValidTaskId(task?.id, "task.id");
+  const taskPath = resolveWithin(path.join(cwd, ".linda", "tasks"), \`\${safeTaskId}.json\`);
   task.enabled = false;
   task.status = "completed";
   task.updatedAt = new Date().toISOString();
@@ -3253,6 +3284,8 @@ async function finalizeTaskResult({
   skipGitCommit = false,
   secretValues = [],
 }) {
+  const safeTaskId = assertValidTaskId(task?.id, "task.id");
+
   const { createdIssues, warnings: postActionWarnings } = await runCreateIssueActions({
     task,
     status,
@@ -3279,18 +3312,20 @@ async function finalizeTaskResult({
     finalResultText += \`\\n\\n## 후속 액션 경고\\n\${postActionWarnings.map((w) => \`- \${w}\`).join("\\n")}\`;
   }
 
-  const outDir = path.join(cwd, "outputs", task.id);
+  const outDir = resolveWithin(path.join(cwd, "outputs"), safeTaskId);
   ensureDir(outDir);
   const shortId = runId.slice(-4) || crypto.randomBytes(2).toString("hex");
   let outFileName = \`\${ts.fileStamp}.md\`;
-  if (fs.existsSync(path.join(outDir, outFileName))) {
+  let outFilePath = resolveWithin(outDir, outFileName);
+  if (fs.existsSync(outFilePath)) {
     outFileName = \`\${ts.fileStamp}_\${shortId}.md\`;
+    outFilePath = resolveWithin(outDir, outFileName);
   }
-  const outputPath = path.posix.join("outputs", task.id, outFileName);
+  const outputPath = path.posix.join("outputs", safeTaskId, outFileName);
 
   const frontmatter = buildFrontmatter({
     runId,
-    taskId: task.id,
+    taskId: safeTaskId,
     taskTitle: task.title,
     taskKind,
     status,
@@ -3311,7 +3346,7 @@ async function finalizeTaskResult({
   });
 
   fs.writeFileSync(
-    path.join(outDir, outFileName),
+    outFilePath,
     \`\${frontmatter}\\n\\n\${finalResultText}\\n\`,
     "utf8"
   );
@@ -3392,15 +3427,16 @@ async function finalizeTaskResult({
 }
 
 async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth, chainContext = null }) {
+  const safeTaskId = assertValidTaskId(taskId, "taskId");
   if (depth > MAX_CHAIN_DEPTH) {
-    console.warn(\`[Linda] 최대 연쇄 깊이(\${MAX_CHAIN_DEPTH}) 초과로 중단: \${taskId}\`);
+    console.warn(\`[Linda] 최대 연쇄 깊이(\${MAX_CHAIN_DEPTH}) 초과로 중단: \${safeTaskId}\`);
     return;
   }
-  if (visited.has(taskId)) {
-    console.warn(\`[Linda] 순환 참조 감지로 건너뜀: \${taskId}\`);
+  if (visited.has(safeTaskId)) {
+    console.warn(\`[Linda] 순환 참조 감지로 건너뜀: \${safeTaskId}\`);
     return;
   }
-  visited.add(taskId);
+  visited.add(safeTaskId);
 
   const config = readJson(path.join(cwd, ".linda", "config.json"), {
     timezone: "Asia/Seoul",
@@ -3410,10 +3446,14 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
       defaultWebhookFormat: "slack",
     },
   });
-  const taskPath = path.join(cwd, ".linda", "tasks", \`\${taskId}.json\`);
+  const taskPath = resolveWithin(path.join(cwd, ".linda", "tasks"), \`\${safeTaskId}.json\`);
   const task = readJson(taskPath);
   if (!task) {
     throw new Error(\`작업을 찾을 수 없습니다: \${taskPath}\`);
+  }
+  assertValidTaskId(task.id, "task.id");
+  if (task.id !== safeTaskId) {
+    throw new Error(\`작업 파일 ID가 일치하지 않습니다: 요청=\${safeTaskId}, 파일=\${task.id}\`);
   }
 
   // One-time task guard
@@ -3679,9 +3719,16 @@ async function collectPendingBatches({ cwd, noGit }) {
   let changed = false;
 
   for (const file of files) {
-    const filePath = path.join(pendingDir, file);
+    const filePath = resolveWithin(pendingDir, file);
     const pending = readJson(filePath);
     if (!pending || !pending.runId || !pending.taskId) continue;
+    if (typeof pending.taskId !== "string" || !TASK_ID_REGEX.test(pending.taskId)) {
+      console.warn(
+        \`[Linda] 유효하지 않은 pending.taskId로 배치 파일을 건너뜁니다 (\${file}): \${typeof pending.taskId === "string" ? JSON.stringify(pending.taskId) : String(pending.taskId)}\`
+      );
+      continue;
+    }
+    const safeTaskId = pending.taskId;
 
     const submittedDate = new Date(pending.submittedAt || Date.now());
     const ageHours = (Date.now() - submittedDate.getTime()) / (3600 * 1000);
@@ -3722,13 +3769,30 @@ async function collectPendingBatches({ cwd, noGit }) {
       continue;
     }
 
-    const task = readJson(path.join(cwd, ".linda", "tasks", \`\${pending.taskId}.json\`)) || {
-      id: pending.taskId,
-      title: pending.taskTitle || pending.taskId,
-      color: pending.color || "#6366f1",
-      trigger: { timezone: config.timezone || "Asia/Seoul", mode: "recurring" },
-      notifications: { enabled: true, onSuccess: true, onFailure: true },
-    };
+    const taskPath = resolveWithin(path.join(cwd, ".linda", "tasks"), \`\${safeTaskId}.json\`);
+    const loadedTask = readJson(taskPath);
+    let task;
+    if (loadedTask && typeof loadedTask === "object") {
+      if (
+        typeof loadedTask.id !== "string" ||
+        !TASK_ID_REGEX.test(loadedTask.id) ||
+        loadedTask.id !== safeTaskId
+      ) {
+        console.warn(
+          \`[Linda] 배치 작업 파일의 task.id가 유효하지 않거나 일치하지 않아 건너뜁니다 (\${file}): expected=\${safeTaskId}, actual=\${typeof loadedTask.id === "string" ? JSON.stringify(loadedTask.id) : String(loadedTask.id)}\`
+        );
+        continue;
+      }
+      task = loadedTask;
+    } else {
+      task = {
+        id: safeTaskId,
+        title: pending.taskTitle || safeTaskId,
+        color: pending.color || "#6366f1",
+        trigger: { timezone: config.timezone || "Asia/Seoul", mode: "recurring" },
+        notifications: { enabled: true, onSuccess: true, onFailure: true },
+      };
+    }
     const tz = task.trigger?.timezone || config.timezone || "Asia/Seoul";
     const ts = getZonedTimestampParts(submittedDate, tz);
     const endDate = new Date();
@@ -3793,9 +3857,10 @@ async function main() {
     console.error("Usage: node .linda/runner.mjs --task <task-id> | --collect-batches");
     process.exit(1);
   }
+  const safeTaskId = assertValidTaskId(args.taskId, "taskId");
   await runSingleTask({
     cwd: args.cwd,
-    taskId: args.taskId,
+    taskId: safeTaskId,
     triggerSource: args.triggerSource,
     noGit: args.noGit,
     visited: new Set(),
