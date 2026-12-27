@@ -14,6 +14,7 @@ import {
   Loader2,
   Play,
   Plus,
+  RefreshCw,
   Rss,
   Save,
   Sparkles,
@@ -64,10 +65,45 @@ function isHighFrequencyCron(cron: string): boolean {
   );
 }
 
+interface RepoLoadErrorNoticeProps {
+  error: string;
+  loading: boolean;
+  onRetry: () => void;
+}
+
+function RepoLoadErrorNotice({
+  error,
+  loading,
+  onRetry,
+}: RepoLoadErrorNoticeProps) {
+  return (
+    <div
+      role="alert"
+      className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-600 dark:text-rose-400"
+    >
+      <span className="flex items-center gap-1.5 min-w-0">
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+        <span className="break-words">{error}</span>
+      </span>
+      <button
+        type="button"
+        disabled={loading}
+        onClick={onRetry}
+        className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-60 cursor-pointer shrink-0"
+      >
+        <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+        다시 시도
+      </button>
+    </div>
+  );
+}
+
 interface GitRepoFieldProps {
   repo: string;
   repos: RepoDescriptor[];
   loadingRepos: boolean;
+  reposError?: string | null;
+  onRetryRepos?: () => void;
   isManual: boolean;
   onChangeRepo: (repo: string) => void;
   onSelectManual: () => void;
@@ -77,6 +113,8 @@ function GitRepoField({
   repo,
   repos,
   loadingRepos,
+  reposError,
+  onRetryRepos,
   isManual,
   onChangeRepo,
   onSelectManual,
@@ -120,6 +158,13 @@ function GitRepoField({
           className="w-full rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
         />
       )}
+      {reposError && onRetryRepos ? (
+        <RepoLoadErrorNotice
+          error={reposError}
+          loading={loadingRepos}
+          onRetry={onRetryRepos}
+        />
+      ) : null}
     </div>
   );
 }
@@ -231,6 +276,7 @@ export function TaskEditorDrawer({
   const [sources, setSources] = useState<ContextSource[]>([]);
   const [repos, setRepos] = useState<RepoDescriptor[]>([]);
   const [loadingRepos, setLoadingRepos] = useState(false);
+  const [reposError, setReposError] = useState<string | null>(null);
   const [syncingGitToken, setSyncingGitToken] = useState(false);
   const [manualRepoIndexes, setManualRepoIndexes] = useState<Record<number, boolean>>({});
   const [notifyEnabled, setNotifyEnabled] = useState(true);
@@ -291,6 +337,7 @@ export function TaskEditorDrawer({
 
     if (!open) {
       setInitialSnapshot(null);
+      setReposError(null);
       return;
     }
     setError(null);
@@ -560,21 +607,35 @@ export function TaskEditorDrawer({
     providerKind,
   ]);
 
+  const loadRepos = useCallback(async () => {
+    setLoadingRepos(true);
+    setReposError(null);
+    try {
+      const res = await fetch("/api/workspace/repos");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "저장소 목록을 불러오지 못했습니다.");
+      }
+      if (Array.isArray(data.repos)) {
+        setRepos(data.repos);
+      }
+    } catch (err) {
+      setReposError(
+        err instanceof Error ? err.message : "저장소 목록을 불러오지 못했습니다."
+      );
+    } finally {
+      setLoadingRepos(false);
+    }
+  }, []);
+
   useEffect(() => {
-    if (!open || repos.length > 0) return;
+    if (!open || repos.length > 0 || reposError) return;
     const hasGitSource = sources.some(
       (s) => s.type === "git_commits" || s.type === "git_items"
     );
     if (!hasGitSource && taskKind !== "coding_agent" && !createIssueEnabled) return;
-    setLoadingRepos(true);
-    fetch("/api/workspace/repos")
-      .then((r) => r.json())
-      .then((d) => {
-        if (Array.isArray(d.repos)) setRepos(d.repos);
-      })
-      .catch(() => {})
-      .finally(() => setLoadingRepos(false));
-  }, [open, sources, repos.length, taskKind, createIssueEnabled]);
+    void loadRepos();
+  }, [open, sources, repos.length, reposError, taskKind, createIssueEnabled, loadRepos]);
 
   const currentSnapshot = useMemo(
     () =>
@@ -1634,6 +1695,13 @@ export function TaskEditorDrawer({
                     />
                   )}
                 </div>
+                {reposError ? (
+                  <RepoLoadErrorNotice
+                    error={reposError}
+                    loading={loadingRepos}
+                    onRetry={() => void loadRepos()}
+                  />
+                ) : null}
               </div>
 
               <div className="grid grid-cols-2 gap-2">
@@ -1927,6 +1995,8 @@ export function TaskEditorDrawer({
                         repo={src.repo}
                         repos={repos}
                         loadingRepos={loadingRepos}
+                        reposError={reposError}
+                        onRetryRepos={() => void loadRepos()}
                         isManual={Boolean(manualRepoIndexes[idx])}
                         onChangeRepo={(repo) => {
                           const next = [...sources];
@@ -2073,6 +2143,8 @@ export function TaskEditorDrawer({
                         repo={src.repo}
                         repos={repos}
                         loadingRepos={loadingRepos}
+                        reposError={reposError}
+                        onRetryRepos={() => void loadRepos()}
                         isManual={Boolean(manualRepoIndexes[idx])}
                         onChangeRepo={(repo) => {
                           const next = [...sources];
@@ -2344,6 +2416,13 @@ export function TaskEditorDrawer({
                             />
                           )}
                         </div>
+                        {reposError ? (
+                          <RepoLoadErrorNotice
+                            error={reposError}
+                            loading={loadingRepos}
+                            onRetry={() => void loadRepos()}
+                          />
+                        ) : null}
 
                         <div className="grid grid-cols-2 gap-2">
                           <div>

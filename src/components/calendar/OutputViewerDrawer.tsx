@@ -18,6 +18,7 @@ import {
   MessageSquarePlus,
   Pencil,
   Play,
+  RefreshCw,
   Send,
   Sparkles,
   Trash2,
@@ -73,6 +74,7 @@ export function OutputViewerDrawer({
   const [doc, setDoc] = useState<OutputDocument | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [copied, setCopied] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -123,6 +125,8 @@ export function OutputViewerDrawer({
   useEffect(() => {
     if (!log?.outputPath) {
       setDoc(null);
+      setError(null);
+      setLoading(false);
       return;
     }
     let cancelled = false;
@@ -131,7 +135,7 @@ export function OutputViewerDrawer({
 
     fetch(`/api/outputs?path=${encodeURIComponent(log.outputPath)}`)
       .then(async (res) => {
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || "결과물을 불러오지 못했습니다.");
         return data as OutputDocument;
       })
@@ -149,7 +153,7 @@ export function OutputViewerDrawer({
     return () => {
       cancelled = true;
     };
-  }, [log]);
+  }, [log, retryNonce]);
 
   const suggestedRepo = useMemo(() => {
     const gitSrc = linkedTask?.contextSources?.find(
@@ -482,9 +486,19 @@ export function OutputViewerDrawer({
               Git 저장소에서 마크다운 결과물을 불러오는 중...
             </div>
           ) : error ? (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-600 dark:text-rose-400 flex items-start gap-2">
-              <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
-              <span>{error}</span>
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-600 dark:text-rose-400 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+                <span className="break-words">{error}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 cursor-pointer shrink-0"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                다시 시도
+              </button>
             </div>
           ) : (
             <div className="space-y-4">

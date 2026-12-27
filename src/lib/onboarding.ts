@@ -359,6 +359,14 @@ export function readOnboardingPrefs(key: string): OnboardingPrefs {
   }
 }
 
+export function canShowOnboarding(input: {
+  loading: boolean;
+  hasLoadedOnce: boolean;
+  loadError: unknown;
+}): boolean {
+  return !input.loading && input.hasLoadedOnce && !input.loadError;
+}
+
 export function writeOnboardingPrefs(
   key: string,
   patch: Partial<OnboardingPrefs>
