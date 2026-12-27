@@ -175,13 +175,8 @@ export class GitLabCIProvider implements SchedulerProvider {
     query: string,
     variables: Record<string, unknown>
   ): Promise<{ data?: T; errors?: Array<{ message?: string }>; status: number }> {
-    const blockPrivate = isPrivateUrlBlockingEnabled();
-    if (blockPrivate) {
-      await assertSafeOutboundUrl(this.baseUrl);
-    }
-    const res = await fetch(`${this.baseUrl}/api/graphql`, {
+    const res = await safeFetch(`${this.baseUrl}/api/graphql`, {
       method: "POST",
-      ...(blockPrivate ? { redirect: "error" as const } : {}),
       headers: {
         ...this.getAuthHeaders(),
         "Content-Type": "application/json",
