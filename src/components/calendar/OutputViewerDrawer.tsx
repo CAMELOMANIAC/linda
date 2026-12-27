@@ -24,6 +24,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { hasOpenModalDialog } from "@/lib/drawer-guards";
 import { estimateLogCostUsd, formatUsd } from "@/lib/pricing";
 import type { LindaTask, LogEntry, OutputDocument } from "@/lib/schemas";
 
@@ -101,7 +102,9 @@ export function OutputViewerDrawer({
   useEffect(() => {
     if (!log) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (hasOpenModalDialog()) return;
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -320,10 +323,16 @@ export function OutputViewerDrawer({
   return (
     <div className="fixed inset-0 z-40 flex justify-end">
       <div
+        aria-hidden="true"
         className="absolute inset-0 bg-black/35 backdrop-blur-[1px]"
         onClick={onClose}
       />
-      <aside className="relative z-10 flex h-full w-full max-w-2xl flex-col border-l linda-border linda-panel shadow-2xl animate-drawer-in">
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="linda-output-viewer-title"
+        className="relative z-10 flex h-full w-full max-w-2xl flex-col border-l linda-border linda-panel shadow-2xl animate-drawer-in"
+      >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b linda-border px-5 py-4">
           <div className="min-w-0">
@@ -333,7 +342,10 @@ export function OutputViewerDrawer({
               ) : (
                 <CheckCircle2 className="h-4.5 w-4.5 text-emerald-500 shrink-0" />
               )}
-              <h2 className="text-base font-semibold truncate">
+              <h2
+                id="linda-output-viewer-title"
+                className="text-base font-semibold truncate"
+              >
                 {log.taskTitle}
               </h2>
             </div>
@@ -800,27 +812,37 @@ export function OutputViewerDrawer({
           <div className="flex items-center gap-2">
             {onDeleteLog ? (
               confirmDelete ? (
-                <button
-                  type="button"
-                  disabled={deleting}
-                  onClick={async () => {
-                    setDeleting(true);
-                    try {
-                      await onDeleteLog(log);
-                      onClose();
-                    } catch {
-                      setConfirmDelete(false);
-                    } finally {
-                      setDeleting(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
-                >
-                  {deleting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : null}
-                  삭제 확인
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={async () => {
+                      setDeleting(true);
+                      try {
+                        await onDeleteLog(log);
+                        onClose();
+                      } catch {
+                        setConfirmDelete(false);
+                      } finally {
+                        setDeleting(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
+                  >
+                    {deleting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : null}
+                    삭제 확인
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-medium linda-secondary hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
+                  >
+                    취소
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"

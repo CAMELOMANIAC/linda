@@ -70,11 +70,13 @@ export function SettingsDialog({
   const [verifyingSecret, setVerifyingSecret] = useState<string | null>(null);
   const [secretErrors, setSecretErrors] = useState<Record<string, string>>({});
   const [syncingGitToken, setSyncingGitToken] = useState(false);
+  const [confirmDeleteSecret, setConfirmDeleteSecret] = useState<string | null>(null);
 
   // Endpoints draft
   const [newEpName, setNewEpName] = useState("");
   const [newEpUrl, setNewEpUrl] = useState("");
   const [newEpSecret, setNewEpSecret] = useState("LINDA_CUSTOM_LLM_API_KEY");
+  const [confirmDeleteEndpoint, setConfirmDeleteEndpoint] = useState<string | null>(null);
 
   // General draft
   const [defaultProvider, setDefaultProvider] = useState<AiProvider>(
@@ -109,6 +111,15 @@ export function SettingsDialog({
   const [loadingRepos, setLoadingRepos] = useState(false);
   const [switchingRepo, setSwitchingRepo] = useState<string | null>(null);
   const [updatingRunner, setUpdatingRunner] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  // Reset pending destructive confirmations when dialog opens/closes or tab changes
+  useEffect(() => {
+    setConfirmDeleteSecret(null);
+    setConfirmDeleteEndpoint(null);
+    setConfirmLogout(false);
+  }, [open, tab]);
 
   // Sync native <dialog> showModal / close
   useEffect(() => {
@@ -312,6 +323,7 @@ export function SettingsDialog({
       onToast("error", err instanceof Error ? err.message : "시크릿 삭제 실패");
     } finally {
       setSavingSecret(null);
+      setConfirmDeleteSecret(null);
     }
   };
 
@@ -376,9 +388,15 @@ export function SettingsDialog({
   };
 
   const handleLogout = async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    onClose();
-    router.refresh();
+    setLoggingOut(true);
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+      onClose();
+      router.refresh();
+    } finally {
+      setLoggingOut(false);
+      setConfirmLogout(false);
+    }
   };
 
   const customSecretItems = (config.customEndpoints || []).map((ep) => ({
@@ -577,15 +595,39 @@ export function SettingsDialog({
                         </button>
                       ) : null}
                       {isSet ? (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => removeSecret(item.name)}
-                          aria-label={`${item.name} 삭제`}
-                          className="rounded-lg border linda-border linda-panel p-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        confirmDeleteSecret === item.name ? (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => removeSecret(item.name)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                            >
+                              {savingSecret === item.name ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : null}
+                              삭제 확인
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setConfirmDeleteSecret(null)}
+                              className="rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-medium linda-secondary hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                            >
+                              취소
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteSecret(item.name)}
+                            aria-label={`${item.name} 삭제`}
+                            className="rounded-lg border linda-border linda-panel p-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )
                       ) : null}
                     </div>
 
@@ -637,20 +679,50 @@ export function SettingsDialog({
                           {ep.baseUrl} · {ep.apiKeySecretName}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          persistConfig({
-                            ...config,
-                            customEndpoints: config.customEndpoints.filter(
-                              (x) => x.id !== ep.id
-                            ),
-                          })
-                        }
-                        className="rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      {confirmDeleteEndpoint === ep.id ? (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={savingConfig}
+                            onClick={async () => {
+                              try {
+                                await persistConfig({
+                                  ...config,
+                                  customEndpoints: config.customEndpoints.filter(
+                                    (x) => x.id !== ep.id
+                                  ),
+                                });
+                              } finally {
+                                setConfirmDeleteEndpoint(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                          >
+                            {savingConfig ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : null}
+                            삭제 확인
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingConfig}
+                            onClick={() => setConfirmDeleteEndpoint(null)}
+                            className="rounded-lg border linda-border linda-panel px-2.5 py-1.5 text-xs font-medium linda-secondary hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                          >
+                            취소
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={savingConfig}
+                          onClick={() => setConfirmDeleteEndpoint(ep.id)}
+                          aria-label={`${ep.name} 삭제`}
+                          className="rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1116,14 +1188,40 @@ export function SettingsDialog({
                       초기 설정 가이드 다시 열기
                     </button>
                   ) : null}
-                  <button
-                    type="button"
-                    onClick={handleLogout}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 px-3 py-1.5 text-xs font-medium text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                    연결 해제
-                  </button>
+                  {confirmLogout ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={loggingOut}
+                        onClick={handleLogout}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
+                      >
+                        {loggingOut ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <LogOut className="h-3.5 w-3.5" />
+                        )}
+                        연결 해제 확인
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loggingOut}
+                        onClick={() => setConfirmLogout(false)}
+                        className="rounded-lg border linda-border linda-panel px-3 py-1.5 text-xs font-medium linda-secondary hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
+                      >
+                        취소
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmLogout(true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 px-3 py-1.5 text-xs font-medium text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      연결 해제
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
