@@ -24,13 +24,24 @@ import type {
 } from "./types";
 
 const GITHUB_API = "https://api.github.com";
+const COMMIT_MAX_RETRIES = 2;
+
+function defaultCommitRetryDelay(attempt: number): Promise<void> {
+  const delayMs = 100 * (attempt + 1) + Math.floor(Math.random() * 100);
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
+}
 
 export class GitHubActionsProvider implements SchedulerProvider {
   readonly kind = "github" as const;
   private accessToken: string;
+  private retryDelayFn: (attempt: number) => Promise<void>;
 
-  constructor(options: { accessToken: string }) {
+  constructor(options: {
+    accessToken: string;
+    retryDelayFn?: (attempt: number) => Promise<void>;
+  }) {
     this.accessToken = options.accessToken;
+    this.retryDelayFn = options.retryDelayFn ?? defaultCommitRetryDelay;
   }
 
   private async request<T>(
@@ -309,23 +320,9 @@ export class GitHubActionsProvider implements SchedulerProvider {
     changes: FileChange[]
   ): Promise<{ commitSha: string }> {
     const branch = repo.defaultBranch || "main";
-    const { data: refData } = await this.request<{ object: { sha: string } }>(
-      `/repos/${repo.fullName}/git/ref/heads/${encodeURIComponent(branch)}`
-    );
-    const parentSha = refData.object.sha;
+    const encodedBranch = encodeURIComponent(branch);
 
-    const { data: commitData } = await this.request<{ tree: { sha: string } }>(
-      `/repos/${repo.fullName}/git/commits/${parentSha}`
-    );
-    const baseTreeSha = commitData.tree.sha;
-
-    const treeEntries: Array<{
-      path: string;
-      mode: "100644";
-      type: "blob";
-      sha: string | null;
-    }> = [];
-
+    // Upload blobs once and reuse their SHAs across any ref-conflict retries
     const blobResults = await Promise.all(
       changes.map(async (change) => {
         if (change.content === null) {
@@ -345,50 +342,75 @@ export class GitHubActionsProvider implements SchedulerProvider {
       })
     );
 
-    for (const entry of blobResults) {
-      treeEntries.push({
-        path: entry.path,
-        mode: "100644",
-        type: "blob",
-        sha: entry.sha,
-      });
+    const treeEntries: Array<{
+      path: string;
+      mode: "100644";
+      type: "blob";
+      sha: string | null;
+    }> = blobResults.map((entry) => ({
+      path: entry.path,
+      mode: "100644",
+      type: "blob",
+      sha: entry.sha,
+    }));
+
+    for (let attempt = 0; attempt <= COMMIT_MAX_RETRIES; attempt++) {
+      const { data: refData } = await this.request<{ object: { sha: string } }>(
+        `/repos/${repo.fullName}/git/ref/heads/${encodedBranch}`
+      );
+      const parentSha = refData.object.sha;
+
+      const { data: commitData } = await this.request<{ tree: { sha: string } }>(
+        `/repos/${repo.fullName}/git/commits/${parentSha}`
+      );
+      const baseTreeSha = commitData.tree.sha;
+
+      const { data: newTree } = await this.request<{ sha: string }>(
+        `/repos/${repo.fullName}/git/trees`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            base_tree: baseTreeSha,
+            tree: treeEntries,
+          }),
+        }
+      );
+
+      const { data: newCommit } = await this.request<{ sha: string }>(
+        `/repos/${repo.fullName}/git/commits`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            message,
+            tree: newTree.sha,
+            parents: [parentSha],
+          }),
+        }
+      );
+
+      try {
+        await this.request(
+          `/repos/${repo.fullName}/git/refs/heads/${encodedBranch}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              sha: newCommit.sha,
+              force: false,
+            }),
+          }
+        );
+        return { commitSha: newCommit.sha };
+      } catch (err) {
+        const status = (err as { status?: number } | null)?.status;
+        const isRefConflict = status === 409 || status === 422;
+        if (!isRefConflict || attempt >= COMMIT_MAX_RETRIES) {
+          throw err;
+        }
+        await this.retryDelayFn(attempt);
+      }
     }
 
-    const { data: newTree } = await this.request<{ sha: string }>(
-      `/repos/${repo.fullName}/git/trees`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          base_tree: baseTreeSha,
-          tree: treeEntries,
-        }),
-      }
-    );
-
-    const { data: newCommit } = await this.request<{ sha: string }>(
-      `/repos/${repo.fullName}/git/commits`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          message,
-          tree: newTree.sha,
-          parents: [parentSha],
-        }),
-      }
-    );
-
-    await this.request(
-      `/repos/${repo.fullName}/git/refs/heads/${encodeURIComponent(branch)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({
-          sha: newCommit.sha,
-          force: false,
-        }),
-      }
-    );
-
-    return { commitSha: newCommit.sha };
+    throw new Error("GitHub commit retry loop exited unexpectedly");
   }
 
   private async readConfig(repo: RepoDescriptor): Promise<LindaConfig> {

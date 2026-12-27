@@ -37,20 +37,42 @@ interface GitLabProjectRaw {
   web_url: string;
 }
 
+const COMMIT_MAX_RETRIES = 2;
+
+function defaultCommitRetryDelay(attempt: number): Promise<void> {
+  const delayMs = 100 * (attempt + 1) + Math.floor(Math.random() * 100);
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
+}
+
+function isGitLabCommitConflictError(err: unknown): boolean {
+  const status = (err as { status?: number } | null)?.status;
+  if (status === 409) return true;
+  if (status === 400) {
+    const msg = err instanceof Error ? err.message : "";
+    return /reference|lock|conflict|concurrent|update.*branch|branch.*updated/i.test(
+      msg
+    );
+  }
+  return false;
+}
+
 export class GitLabCIProvider implements SchedulerProvider {
   readonly kind = "gitlab" as const;
   private accessToken: string;
   private authType: "oauth" | "pat";
   private baseUrl: string;
+  private retryDelayFn: (attempt: number) => Promise<void>;
 
   constructor(options: {
     accessToken: string;
     authType: "oauth" | "pat";
     baseUrl?: string;
+    retryDelayFn?: (attempt: number) => Promise<void>;
   }) {
     this.accessToken = options.accessToken;
     this.authType = options.authType;
     this.baseUrl = (options.baseUrl || "https://gitlab.com").replace(/\/+$/, "");
+    this.retryDelayFn = options.retryDelayFn ?? defaultCommitRetryDelay;
   }
 
   private getAuthHeaders(): Record<string, string> {
@@ -374,19 +396,31 @@ export class GitLabCIProvider implements SchedulerProvider {
       return { commitSha: "noop" };
     }
 
-    const { data } = await this.request<{ id: string }>(
-      `/projects/${this.projectId(repo)}/repository/commits`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          branch: repo.defaultBranch || "main",
-          commit_message: message,
-          actions,
-        }),
-      }
-    );
+    const commitBody = JSON.stringify({
+      branch: repo.defaultBranch || "main",
+      commit_message: message,
+      actions,
+    });
 
-    return { commitSha: data.id };
+    for (let attempt = 0; attempt <= COMMIT_MAX_RETRIES; attempt++) {
+      try {
+        const { data } = await this.request<{ id: string }>(
+          `/projects/${this.projectId(repo)}/repository/commits`,
+          {
+            method: "POST",
+            body: commitBody,
+          }
+        );
+        return { commitSha: data.id };
+      } catch (err) {
+        if (!isGitLabCommitConflictError(err) || attempt >= COMMIT_MAX_RETRIES) {
+          throw err;
+        }
+        await this.retryDelayFn(attempt);
+      }
+    }
+
+    throw new Error("GitLab commit retry loop exited unexpectedly");
   }
 
   private async readConfig(repo: RepoDescriptor): Promise<LindaConfig> {
