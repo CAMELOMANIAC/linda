@@ -17,6 +17,12 @@ import {
   Workflow,
   X,
 } from "lucide-react";
+import {
+  normalizeCustomEndpoint,
+  saveSecretValue,
+  validateWebhookUrl,
+  verifySecret,
+} from "@/lib/client-secrets";
 import { MODEL_CATALOG, TIMEZONE_OPTIONS } from "@/lib/constants";
 import {
   PROVIDER_KEY_GUIDES,
@@ -28,7 +34,6 @@ import {
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type {
   AiProvider,
-  CustomEndpoint,
   LindaConfig,
   LindaTask,
   LogEntry,
@@ -340,34 +345,14 @@ export function SetupWizardModal({
 
     if (trimmedKey && !skipVerify) {
       setStep1Busy("verify");
-      try {
-        const verifyRes = await fetch("/api/secrets/verify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            provider: selectedProvider,
-            value: trimmedKey,
-            ...(isCustom ? { baseUrl: customBaseUrl.trim() } : {}),
-          }),
-        });
-        const verifyData = (await verifyRes.json()) as {
-          ok?: boolean;
-          error?: string;
-        };
-        if (!verifyData.ok) {
-          setVerifyFailed(true);
-          setStep1Error(
-            verifyData.error ||
-              "API 키 검증에 실패했습니다. 키를 확인하거나 '검증 없이 저장'으로 진행하세요."
-          );
-          setStep1Busy(null);
-          return;
-        }
-      } catch {
+      const verifyResult = await verifySecret({
+        provider: selectedProvider,
+        value: trimmedKey,
+        baseUrl: isCustom ? customBaseUrl : undefined,
+      });
+      if (!verifyResult.ok) {
         setVerifyFailed(true);
-        setStep1Error(
-          "검증 요청 중 네트워크 오류가 발생했습니다. 사내망 환경이라면 '검증 없이 저장'으로 진행하세요."
-        );
+        setStep1Error(verifyResult.error);
         setStep1Busy(null);
         return;
       }
@@ -376,18 +361,9 @@ export function SetupWizardModal({
     setStep1Busy("save");
     try {
       if (trimmedKey) {
-        const secretRes = await fetch(
-          `/api/secrets/${encodeURIComponent(normalizedSecret)}`,
-          {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ value: trimmedKey }),
-          }
-        );
-        const secretData = await secretRes.json();
-        if (!secretRes.ok) {
-          throw new Error(secretData.error || "시크릿 저장에 실패했습니다.");
-        }
+        await saveSecretValue(normalizedSecret, trimmedKey, {
+          fallbackError: "시크릿 저장에 실패했습니다.",
+        });
         onSecretSaved(normalizedSecret);
         setApiKeyInput("");
       }
@@ -399,22 +375,18 @@ export function SetupWizardModal({
         "gemini-2.5-flash";
 
       if (isCustom) {
-        const epId =
-          customName
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, "-")
-            .replace(/^-+|-+$/g, "")
-            .slice(0, 24) || "custom-llm";
-        const newEp: CustomEndpoint = {
-          id: epId,
-          name: customName.trim(),
-          baseUrl: customBaseUrl.trim().replace(/\/+$/, ""),
+        const newEp = normalizeCustomEndpoint({
+          name: customName,
+          baseUrl: customBaseUrl,
           apiKeySecretName: normalizedSecret,
-        };
-        nextCustomEndpoints = [
-          ...nextCustomEndpoints.filter((e) => e.id !== epId),
-          newEp,
-        ];
+          fallbackId: "custom-llm",
+        });
+        if (newEp) {
+          nextCustomEndpoints = [
+            ...nextCustomEndpoints.filter((e) => e.id !== newEp.id),
+            newEp,
+          ];
+        }
         nextModelId = customModelId.trim();
       }
 
@@ -642,32 +614,17 @@ export function SetupWizardModal({
   const handleSaveWebhook = async (e: React.FormEvent) => {
     e.preventDefault();
     setWebhookError(null);
-    const trimmed = webhookUrl.trim();
-    if (!trimmed) {
-      setWebhookError("Webhook URL을 입력하세요.");
-      return;
-    }
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-        throw new Error("invalid");
-      }
-    } catch {
-      setWebhookError("http:// 또는 https://로 시작하는 올바른 Webhook URL을 입력하세요.");
+    const validation = validateWebhookUrl(webhookUrl);
+    if (!validation.ok) {
+      setWebhookError(validation.error);
       return;
     }
 
     setSavingWebhook(true);
     try {
-      const secretRes = await fetch("/api/secrets/LINDA_WEBHOOK_URL", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value: trimmed }),
+      await saveSecretValue("LINDA_WEBHOOK_URL", validation.url, {
+        fallbackError: "Webhook 저장에 실패했습니다.",
       });
-      const secretData = await secretRes.json();
-      if (!secretRes.ok) {
-        throw new Error(secretData.error || "Webhook 저장에 실패했습니다.");
-      }
       onSecretSaved("LINDA_WEBHOOK_URL");
       if (webhookFormat !== config.notifications.defaultWebhookFormat) {
         await persistConfig({
