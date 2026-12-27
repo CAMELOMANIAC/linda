@@ -47,7 +47,21 @@ function assertValidTimezoneForYaml(timezone: string): string {
   return timezone;
 }
 
+export type CodingAgentCli = "claude" | "codex" | "gemini";
+
+export const CODING_AGENT_CLI_PACKAGES: Record<CodingAgentCli, string> = {
+  claude: "@anthropic-ai/claude-code",
+  codex: "@openai/codex",
+  gemini: "@google/gemini-cli",
+};
+
+const GITHUB_AGENT_CLI_CACHE_DIR = "~/.linda-agent-cli";
+const GITHUB_AGENT_CLI_CACHE_VERSION = "v1";
+export const GITLAB_AGENT_CLI_CACHE_DIR = ".linda-cli-cache";
+const GITLAB_AGENT_CLI_CACHE_VERSION = "v1";
+
 const LOG_JSONL_GITATTR_RULE = ".linda/logs/*.jsonl merge=union";
+const GITLAB_CLI_CACHE_GITIGNORE_RULE = `${GITLAB_AGENT_CLI_CACHE_DIR}/`;
 
 /**
  * Ensures `.gitattributes` contains the union merge rule for monthly JSONL logs
@@ -67,6 +81,32 @@ export function mergeGitAttributes(existing?: string | null): string {
   );
   if (!hasRule) {
     lines.push(LOG_JSONL_GITATTR_RULE);
+  }
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * Ensures `.gitignore` excludes the project-relative GitLab CI CLI cache directory
+ * while preserving any existing lines.
+ */
+export function mergeGitIgnore(existing?: string | null): string {
+  const lines = (existing || "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\r$/, ""));
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  const hasRule = lines.some((line) => {
+    const trimmed = line.trim();
+    return (
+      trimmed === GITLAB_CLI_CACHE_GITIGNORE_RULE ||
+      trimmed === GITLAB_AGENT_CLI_CACHE_DIR ||
+      trimmed === `/${GITLAB_CLI_CACHE_GITIGNORE_RULE}` ||
+      trimmed === `/${GITLAB_AGENT_CLI_CACHE_DIR}`
+    );
+  });
+  if (!hasRule) {
+    lines.push(GITLAB_CLI_CACHE_GITIGNORE_RULE);
   }
   return lines.join("\n") + "\n";
 }
@@ -2806,7 +2846,7 @@ function resolveCodingAgentCommand(cli, cfg, prompt) {
       prompt,
     ];
     if (findBinaryOnPath("codex")) return { cmd: "codex", args, extraEnv: {} };
-    return { cmd: "npx", args: ["-y", "@openai/codex", ...args], extraEnv: {} };
+    return { cmd: "npx", args: ["-y", "${CODING_AGENT_CLI_PACKAGES.codex}", ...args], extraEnv: {} };
   }
   if (cli === "gemini") {
     const args = [
@@ -2817,7 +2857,7 @@ function resolveCodingAgentCommand(cli, cfg, prompt) {
       ...(modelId ? ["-m", modelId] : []),
     ];
     if (findBinaryOnPath("gemini")) return { cmd: "gemini", args, extraEnv: {} };
-    return { cmd: "npx", args: ["-y", "@google/gemini-cli", ...args], extraEnv: {} };
+    return { cmd: "npx", args: ["-y", "${CODING_AGENT_CLI_PACKAGES.gemini}", ...args], extraEnv: {} };
   }
   // default: claude
   const args = [
@@ -2830,7 +2870,7 @@ function resolveCodingAgentCommand(cli, cfg, prompt) {
     ...(modelId ? ["--model", modelId] : []),
   ];
   if (findBinaryOnPath("claude")) return { cmd: "claude", args, extraEnv: {} };
-  return { cmd: "npx", args: ["-y", "@anthropic-ai/claude-code", ...args], extraEnv: {} };
+  return { cmd: "npx", args: ["-y", "${CODING_AGENT_CLI_PACKAGES.claude}", ...args], extraEnv: {} };
 }
 
 function stripUrlCredentials(rawUrl) {
@@ -3876,10 +3916,11 @@ main().catch((err) => {
 }
 
 /**
- * Walks descendant `after_task` chains starting from `rootTaskId` (cycle-safe)
- * and collects all `overrideWebhookSecretName` values needed during execution.
+ * Walks descendant `after_task` chains starting from `rootTask` (cycle-safe)
+ * and collects webhook secrets, permission flags, timeout budgets, and required
+ * coding agent CLIs needed during execution.
  */
-function collectDescendantRequirements(
+export function collectDescendantRequirements(
   rootTask: LindaTask,
   allTasks?: LindaTask[]
 ): {
@@ -3887,8 +3928,10 @@ function collectDescendantRequirements(
   needsIssuesWrite: boolean;
   needsPrWrite: boolean;
   timeoutMinutes: number;
+  codingAgentClis: CodingAgentCli[];
 } {
   const secrets = new Set<string>();
+  const codingAgentClis = new Set<CodingAgentCli>();
   let needsIssuesWrite = false;
   let needsPrWrite = false;
   let agentTimeoutTotal = 0;
@@ -3902,6 +3945,12 @@ function collectDescendantRequirements(
       needsPrWrite = true;
       const agentMinutes = Math.max(5, Math.min(45, t.codingAgent?.timeoutMinutes ?? 15));
       agentTimeoutTotal += agentMinutes;
+      const cli = t.codingAgent?.cli;
+      if (cli === "claude" || cli === "codex" || cli === "gemini") {
+        codingAgentClis.add(cli);
+      } else {
+        codingAgentClis.add("claude");
+      }
     }
   };
 
@@ -3941,6 +3990,7 @@ function collectDescendantRequirements(
     needsIssuesWrite,
     needsPrWrite,
     timeoutMinutes,
+    codingAgentClis: Array.from(codingAgentClis).sort() as CodingAgentCli[],
   };
 }
 
@@ -4038,6 +4088,39 @@ export function generateGitHubWorkflowYaml(
   if (reqs.needsIssuesWrite) permLines.push("  issues: write");
   if (reqs.needsPrWrite) permLines.push("  pull-requests: write");
 
+  let agentCliSteps = "";
+  if (reqs.codingAgentClis.length > 0) {
+    const cliSlug = reqs.codingAgentClis.join("-");
+    const cliPackages = reqs.codingAgentClis
+      .map((cli) => CODING_AGENT_CLI_PACKAGES[cli])
+      .join(" ");
+    const cachePrefix = `linda-agent-cli-${GITHUB_AGENT_CLI_CACHE_VERSION}-\${{ runner.os }}-${cliSlug}`;
+    agentCliSteps = `
+      - name: Resolve coding agent CLI cache month
+        id: agent-cli-month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache coding agent CLIs
+        id: agent-cli-cache
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ${GITHUB_AGENT_CLI_CACHE_DIR}
+          key: ${cachePrefix}-\${{ steps.agent-cli-month.outputs.month }}
+          restore-keys: |
+            ${cachePrefix}-
+
+      - name: Pre-install coding agent CLIs
+        if: steps.agent-cli-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.linda-agent-cli"
+          npm install --prefix "$HOME/.linda-agent-cli" --no-audit --no-fund ${cliPackages}
+
+      - name: Add coding agent CLIs to PATH
+        run: echo "$HOME/.linda-agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
+`;
+  }
+
   return `# Managed by Linda (린다) — DO NOT EDIT MANUALLY
 name: "Linda: ${safeTitle}"
 
@@ -4065,7 +4148,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-
+${agentCliSteps}
       - name: Run Linda task
         env:
           LINDA_TASK_ID: "${safeTaskId}"
@@ -4188,6 +4271,8 @@ ${envLines}
  */
 export function generateGitLabCiYaml(config: LindaConfig): string {
   const tz = assertValidTimezoneForYaml(config.timezone || "Asia/Seoul");
+  const pkgMapJson = JSON.stringify(CODING_AGENT_CLI_PACKAGES);
+  const cacheDir = GITLAB_AGENT_CLI_CACHE_DIR;
   return `# Managed by Linda (린다)
 image: node:20
 
@@ -4200,6 +4285,10 @@ stages:
 
 linda-task:
   stage: run
+  cache:
+    key: "linda-agent-cli-${GITLAB_AGENT_CLI_CACHE_VERSION}"
+    paths:
+      - ${cacheDir}/
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $LINDA_TASK_ID'
     - if: '$CI_PIPELINE_SOURCE == "api" && $LINDA_TASK_ID'
@@ -4211,6 +4300,59 @@ linda-task:
         git remote set-url origin "https://oauth2:\${LINDA_GIT_TOKEN}@\${CI_SERVER_HOST}/\${CI_PROJECT_PATH}.git"
       fi
     - git checkout -B "$CI_DEFAULT_BRANCH" "origin/$CI_DEFAULT_BRANCH"
+    - mkdir -p .git/info && (grep -qxF '${cacheDir}/' .git/info/exclude 2>/dev/null || echo '${cacheDir}/' >> .git/info/exclude)
+    - |
+      MISSING_PKGS=$(node -e '
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const taskId = process.env.LINDA_TASK_ID || "";
+        const pkgMap = ${pkgMapJson};
+        const tasksDir = path.join(process.cwd(), ".linda", "tasks");
+        if (!taskId || !fs.existsSync(tasksDir)) process.exit(0);
+        const all = [];
+        for (const f of fs.readdirSync(tasksDir)) {
+          if (!f.endsWith(".json")) continue;
+          try { all.push(JSON.parse(fs.readFileSync(path.join(tasksDir, f), "utf8"))); } catch {}
+        }
+        const byId = new Map(all.map((t) => [t && t.id, t]));
+        const root = byId.get(taskId);
+        if (!root) process.exit(0);
+        const childrenByParent = new Map();
+        for (const t of all) {
+          if (t && t.trigger && t.trigger.type === "after_task" && t.trigger.parentTaskId) {
+            const list = childrenByParent.get(t.trigger.parentTaskId) || [];
+            list.push(t);
+            childrenByParent.set(t.trigger.parentTaskId, list);
+          }
+        }
+        const visited = new Set([root.id]);
+        const queue = [root];
+        const clis = new Set();
+        while (queue.length > 0) {
+          const cur = queue.shift();
+          if (cur && cur.kind === "coding_agent") {
+            const c = cur.codingAgent && cur.codingAgent.cli;
+            clis.add(pkgMap[c] ? c : "claude");
+          }
+          for (const child of childrenByParent.get(cur.id) || []) {
+            if (child && !visited.has(child.id)) {
+              visited.add(child.id);
+              queue.push(child);
+            }
+          }
+        }
+        const binDir = path.join(process.cwd(), "${cacheDir}", "node_modules", ".bin");
+        const missing = Array.from(clis)
+          .sort()
+          .filter((cli) => !fs.existsSync(path.join(binDir, cli)))
+          .map((cli) => pkgMap[cli]);
+        if (missing.length > 0) process.stdout.write(missing.join(" "));
+      ')
+      if [ -n "$MISSING_PKGS" ]; then
+        mkdir -p "${cacheDir}"
+        npm install --prefix "${cacheDir}" --no-audit --no-fund $MISSING_PKGS
+      fi
+      export PATH="$PWD/${cacheDir}/node_modules/.bin:$PATH"
   script:
     - node .linda/runner.mjs --task "$LINDA_TASK_ID" --trigger "$LINDA_TRIGGER_SOURCE"
 

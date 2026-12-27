@@ -8,6 +8,7 @@ import {
   generateGitLabCiYaml,
   generateRunnerScript,
   mergeGitAttributes,
+  mergeGitIgnore,
 } from "../runner-template";
 import type { LindaConfig, LindaTask } from "../schemas";
 import {
@@ -457,6 +458,7 @@ export class GitLabCIProvider implements SchedulerProvider {
       { path: ".linda/config.json", content: JSON.stringify(config, null, 2) + "\n" },
       { path: ".linda/runner.mjs", content: generateRunnerScript() },
       { path: ".gitattributes", content: mergeGitAttributes() },
+      { path: ".gitignore", content: mergeGitIgnore() },
       { path: ".gitlab-ci.yml", content: generateGitLabCiYaml(config) },
       { path: ".linda/tasks/.gitkeep", content: "" },
     ]);
