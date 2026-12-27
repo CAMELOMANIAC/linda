@@ -23,7 +23,9 @@ import {
   validateWebhookUrl,
   verifySecret,
 } from "@/lib/client-secrets";
+import { ModelSelector } from "@/components/shared/ModelSelector";
 import { MODEL_CATALOG, TIMEZONE_OPTIONS } from "@/lib/constants";
+import { isCatalogModel } from "@/lib/model-selection";
 import {
   PROVIDER_KEY_GUIDES,
   STARTER_TASK_PRESETS,
@@ -165,10 +167,7 @@ export function SetupWizardModal({
       setSelectedProvider(initProv);
       setSelectedModelId(initModel);
       setUseCustomModelId(
-        initProv !== "custom" &&
-          !MODEL_CATALOG.some(
-            (m) => m.provider === initProv && m.modelId === initModel
-          )
+        initProv !== "custom" && !isCatalogModel(initProv, initModel)
       );
       if (initProv === "custom") {
         setCustomModelId(initModel);
@@ -182,10 +181,7 @@ export function SetupWizardModal({
           : null
       );
       setTaskManualModel(
-        initProv !== "custom" &&
-          !MODEL_CATALOG.some(
-            (m) => m.provider === initProv && m.modelId === initModel
-          )
+        initProv !== "custom" && !isCatalogModel(initProv, initModel)
       );
       setStep1Error(null);
       setVerifyFailed(false);
@@ -409,10 +405,7 @@ export function SetupWizardModal({
           : null
       );
       setTaskManualModel(
-        !isCustom &&
-          !MODEL_CATALOG.some(
-            (m) => m.provider === selectedProvider && m.modelId === nextModelId
-          )
+        !isCustom && !isCatalogModel(selectedProvider, nextModelId)
       );
       onToast(
         "success",
@@ -472,11 +465,7 @@ export function SetupWizardModal({
       );
       setTaskManualModel(
         nextModel.provider !== "custom" &&
-          !MODEL_CATALOG.some(
-            (m) =>
-              m.provider === nextModel.provider &&
-              m.modelId === nextModel.modelId
-          )
+          !isCatalogModel(nextModel.provider, nextModel.modelId)
       );
       setStep(2);
     } catch (err) {
@@ -751,10 +740,9 @@ export function SetupWizardModal({
                         );
                         setUseCustomModelId(
                           config.defaultModel.provider === g.provider &&
-                            !MODEL_CATALOG.some(
-                              (m) =>
-                                m.provider === g.provider &&
-                                m.modelId === config.defaultModel.modelId
+                            !isCatalogModel(
+                              g.provider,
+                              config.defaultModel.modelId
                             )
                         );
                         setStep1Error(null);
@@ -1105,77 +1093,21 @@ export function SetupWizardModal({
                     <label className="block text-[11px] font-medium linda-secondary mb-1">
                       AI 모델
                     </label>
-                    <select
-                      value={
-                        taskProvider === "custom" && taskCustomEndpointId
-                          ? `custom::${taskCustomEndpointId}`
-                          : taskManualModel ||
-                              !MODEL_CATALOG.some(
-                                (m) =>
-                                  m.provider === taskProvider &&
-                                  m.modelId === taskModelId
-                              )
-                            ? `manual::${taskProvider}`
-                            : `${taskProvider}::${taskModelId}`
-                      }
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (val.startsWith("custom::")) {
-                          setTaskProvider("custom");
-                          setTaskCustomEndpointId(val.slice("custom::".length));
-                          setTaskManualModel(false);
-                        } else if (val.startsWith("manual::")) {
-                          setTaskProvider(
-                            val.slice("manual::".length) as AiProvider
-                          );
-                          setTaskCustomEndpointId(null);
-                          setTaskManualModel(true);
-                        } else {
-                          const [prov, mId] = val.split("::");
-                          setTaskProvider(prov as AiProvider);
-                          setTaskModelId(mId);
-                          setTaskCustomEndpointId(null);
-                          setTaskManualModel(false);
-                        }
-                      }}
-                      className="w-full rounded-lg border linda-border linda-panel px-3 py-2 text-xs outline-none focus:border-indigo-500"
-                    >
-                      {MODEL_CATALOG.map((m) => (
-                        <option
-                          key={`${m.provider}::${m.modelId}`}
-                          value={`${m.provider}::${m.modelId}`}
-                        >
-                          {m.label} ({m.provider})
-                          {m.badge ? ` — ${m.badge}` : ""}
-                        </option>
-                      ))}
-                      {(config.customEndpoints || []).map((ep) => (
-                        <option
-                          key={`custom::${ep.id}`}
-                          value={`custom::${ep.id}`}
-                        >
-                          [커스텀] {ep.name} ({ep.baseUrl})
-                        </option>
-                      ))}
-                      <option value="manual::gemini">
-                        [직접 입력] Gemini 모델 ID
-                      </option>
-                      <option value="manual::openai">
-                        [직접 입력] OpenAI 모델 ID
-                      </option>
-                      <option value="manual::anthropic">
-                        [직접 입력] Anthropic 모델 ID
-                      </option>
-                    </select>
-                    {taskProvider === "custom" || taskManualModel ? (
-                      <input
-                        type="text"
-                        value={taskModelId}
-                        onChange={(e) => setTaskModelId(e.target.value)}
-                        placeholder="예: gemini-2.5-pro, gpt-4.1, claude-sonnet-4-5"
-                        className="mt-2 w-full rounded-lg border linda-border linda-panel px-3 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
-                      />
-                    ) : null}
+                    <ModelSelector
+                      provider={taskProvider}
+                      modelId={taskModelId}
+                      customEndpointId={taskCustomEndpointId}
+                      isManual={taskManualModel}
+                      manualMode="per-provider"
+                      customEndpoints={config.customEndpoints}
+                      onProviderChange={setTaskProvider}
+                      onModelIdChange={setTaskModelId}
+                      onCustomEndpointIdChange={setTaskCustomEndpointId}
+                      onManualChange={setTaskManualModel}
+                      manualInputPlaceholder="예: gemini-2.5-pro, gpt-4.1, claude-sonnet-4-5"
+                      selectClassName="w-full rounded-lg border linda-border linda-panel px-3 py-2 text-xs outline-none focus:border-indigo-500"
+                      inputClassName="mt-2 w-full rounded-lg border linda-border linda-panel px-3 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+                    />
                   </div>
                 </div>
                 <div>
