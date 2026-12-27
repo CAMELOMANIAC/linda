@@ -432,7 +432,11 @@ export function TaskEditorDrawer({
 
   const utcPreview = useMemo(() => {
     if (triggerTab !== "recurring") return null;
-    return tzCronToUtcCron(computedCron, config.timezone || "Asia/Seoul");
+    try {
+      return tzCronToUtcCron(computedCron, config.timezone || "Asia/Seoul");
+    } catch {
+      return null;
+    }
   }, [triggerTab, computedCron, config.timezone]);
 
   const availableParentTasks = useMemo(

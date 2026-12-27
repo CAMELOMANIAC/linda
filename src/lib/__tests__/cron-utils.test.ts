@@ -78,6 +78,14 @@ describe("cron-utils", () => {
     expect(res.shiftedDays).toBe(1);
   });
 
+  it("rejects non-5-field or YAML-breaking cron expressions and invalid timezones", () => {
+    expect(() => tzCronToUtcCron("0 9 * *", "Asia/Seoul")).toThrow();
+    expect(() =>
+      tzCronToUtcCron('0 9 * * 1"\n  injected: true', "Asia/Seoul")
+    ).toThrow();
+    expect(() => tzCronToUtcCron("0 9 * * 1-5", 'Asia/Seoul"\n  evil: true')).toThrow();
+  });
+
   it("converts one-time ISO datetime to cron in local or UTC", () => {
     const iso = "2026-12-27T05:30:00Z"; // 14:30 KST
     expect(oneTimeToCron(iso, "Asia/Seoul", false)).toBe("30 14 27 12 *");

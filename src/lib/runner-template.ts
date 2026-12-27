@@ -1,6 +1,51 @@
 import { oneTimeToCron, tzCronToUtcCron } from "./cron-utils";
 import { MODEL_PRICING_TABLE } from "./pricing";
-import type { LindaConfig, LindaTask } from "./schemas";
+import {
+  CRON_5_FIELD_REGEX,
+  SECRET_NAME_REGEX,
+  TASK_ID_REGEX,
+  TIMEZONE_REGEX,
+  type LindaConfig,
+  type LindaTask,
+} from "./schemas";
+
+function assertValidTaskId(taskId: string): string {
+  if (typeof taskId !== "string" || !TASK_ID_REGEX.test(taskId)) {
+    throw new Error("Invalid task ID for workflow YAML generation");
+  }
+  return taskId;
+}
+
+function assertValidSecretName(secretName: string): string {
+  if (typeof secretName !== "string" || !SECRET_NAME_REGEX.test(secretName)) {
+    throw new Error("Invalid secret name for workflow YAML generation");
+  }
+  return secretName;
+}
+
+function assertValidCronForYaml(cron: string): string {
+  if (typeof cron !== "string" || cron.length > 120 || !CRON_5_FIELD_REGEX.test(cron)) {
+    throw new Error("Invalid 5-field cron expression for workflow YAML generation");
+  }
+  return cron;
+}
+
+function assertValidTimezoneForYaml(timezone: string): string {
+  if (
+    typeof timezone !== "string" ||
+    !timezone ||
+    timezone.length > 64 ||
+    !TIMEZONE_REGEX.test(timezone)
+  ) {
+    throw new Error("Invalid IANA timezone for workflow YAML generation");
+  }
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: timezone });
+  } catch {
+    throw new Error("Invalid IANA timezone for workflow YAML generation");
+  }
+  return timezone;
+}
 
 const LOG_JSONL_GITATTR_RULE = ".linda/logs/*.jsonl merge=union";
 
@@ -3620,6 +3665,17 @@ export function generateGitHubWorkflowYaml(
   config: LindaConfig,
   allTasks?: LindaTask[]
 ): string {
+  const safeTaskId = assertValidTaskId(task.id);
+  const effectiveTimezone = assertValidTimezoneForYaml(
+    task.trigger.timezone || config.timezone || "Asia/Seoul"
+  );
+  if (config.timezone) {
+    assertValidTimezoneForYaml(config.timezone);
+  }
+  if (typeof task.trigger.cron === "string") {
+    assertValidCronForYaml(task.trigger.cron);
+  }
+
   const shouldSchedule =
     task.enabled &&
     task.status === "active" &&
@@ -3632,7 +3688,7 @@ export function generateGitHubWorkflowYaml(
       try {
         utcCron = oneTimeToCron(
           task.trigger.oneTimeAt,
-          task.trigger.timezone || config.timezone,
+          effectiveTimezone,
           true
         );
       } catch {
@@ -3641,12 +3697,13 @@ export function generateGitHubWorkflowYaml(
     } else if (task.trigger.cron) {
       utcCron = tzCronToUtcCron(
         task.trigger.cron,
-        task.trigger.timezone || config.timezone
+        effectiveTimezone
       ).utcCron;
     }
 
     if (utcCron) {
-      scheduleBlock = `  schedule:\n    - cron: "${utcCron}"\n`;
+      const safeUtcCron = assertValidCronForYaml(utcCron);
+      scheduleBlock = `  schedule:\n    - cron: "${safeUtcCron}"\n`;
     }
   }
 
@@ -3658,22 +3715,29 @@ export function generateGitHubWorkflowYaml(
     "LINDA_GIT_TOKEN",
   ]);
   for (const ep of config.customEndpoints || []) {
-    secretEnvNames.add(ep.apiKeySecretName);
+    secretEnvNames.add(assertValidSecretName(ep.apiKeySecretName));
   }
   const reqs = collectDescendantRequirements(task, allTasks);
   if (task.notifications?.overrideWebhookSecretName) {
-    secretEnvNames.add(task.notifications.overrideWebhookSecretName);
+    secretEnvNames.add(
+      assertValidSecretName(task.notifications.overrideWebhookSecretName)
+    );
   }
   for (const secretName of reqs.webhookSecrets) {
-    secretEnvNames.add(secretName);
+    secretEnvNames.add(assertValidSecretName(secretName));
   }
   if (config.notifications?.defaultWebhookSecretName) {
-    secretEnvNames.add(config.notifications.defaultWebhookSecretName);
+    secretEnvNames.add(
+      assertValidSecretName(config.notifications.defaultWebhookSecretName)
+    );
   }
 
   const envLines = Array.from(secretEnvNames)
     .sort()
-    .map((name) => `          ${name}: \${{ secrets.${name} }}`)
+    .map((name) => {
+      const safeName = assertValidSecretName(name);
+      return `          ${safeName}: \${{ secrets.${safeName} }}`;
+    })
     .concat(`          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}`)
     .join("\n");
 
@@ -3717,10 +3781,10 @@ jobs:
 
       - name: Run Linda task
         env:
-          LINDA_TASK_ID: "${task.id}"
+          LINDA_TASK_ID: "${safeTaskId}"
           LINDA_TRIGGER_SOURCE: \${{ github.event_name == 'schedule' && 'schedule' || 'manual' }}
 ${envLines}
-        run: node .linda/runner.mjs --task "${task.id}"
+        run: node .linda/runner.mjs --task "${safeTaskId}"
 `;
 }
 
@@ -3732,8 +3796,13 @@ export function generateGitHubBatchCollectorYaml(
   config: LindaConfig,
   allTasks?: LindaTask[]
 ): string {
-  const interval = config.batchCollector?.intervalMinutes || 30;
-  const cronExpr = interval === 60 ? "0 * * * *" : `*/${interval} * * * *`;
+  const interval = config.batchCollector?.intervalMinutes ?? 30;
+  if (interval !== 15 && interval !== 30 && interval !== 60) {
+    throw new Error("Invalid batch collector interval for workflow YAML generation");
+  }
+  const cronExpr = assertValidCronForYaml(
+    interval === 60 ? "0 * * * *" : `*/${interval} * * * *`
+  );
   const secretEnvNames = new Set<string>([
     "GEMINI_API_KEY",
     "OPENAI_API_KEY",
@@ -3742,19 +3811,26 @@ export function generateGitHubBatchCollectorYaml(
     "LINDA_GIT_TOKEN",
   ]);
   for (const ep of config.customEndpoints || []) {
-    secretEnvNames.add(ep.apiKeySecretName);
+    secretEnvNames.add(assertValidSecretName(ep.apiKeySecretName));
   }
   for (const t of allTasks || []) {
     if (t.notifications?.overrideWebhookSecretName) {
-      secretEnvNames.add(t.notifications.overrideWebhookSecretName);
+      secretEnvNames.add(
+        assertValidSecretName(t.notifications.overrideWebhookSecretName)
+      );
     }
   }
   if (config.notifications?.defaultWebhookSecretName) {
-    secretEnvNames.add(config.notifications.defaultWebhookSecretName);
+    secretEnvNames.add(
+      assertValidSecretName(config.notifications.defaultWebhookSecretName)
+    );
   }
   const envLines = Array.from(secretEnvNames)
     .sort()
-    .map((name) => `          ${name}: \${{ secrets.${name} }}`)
+    .map((name) => {
+      const safeName = assertValidSecretName(name);
+      return `          ${safeName}: \${{ secrets.${safeName} }}`;
+    })
     .concat(`          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}`)
     .join("\n");
 
@@ -3824,7 +3900,7 @@ ${envLines}
  * Generates shared `.gitlab-ci.yml` for GitLab CI/CD (supports Pipeline Schedules & manual triggers).
  */
 export function generateGitLabCiYaml(config: LindaConfig): string {
-  const tz = config.timezone || "Asia/Seoul";
+  const tz = assertValidTimezoneForYaml(config.timezone || "Asia/Seoul");
   return `# Managed by Linda (린다)
 image: node:20
 
