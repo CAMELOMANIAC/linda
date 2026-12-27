@@ -1,8 +1,15 @@
+import type { LookupAddress, LookupOptions } from "node:dns";
 import { lookup } from "node:dns/promises";
 import net from "node:net";
+import { Agent } from "undici";
 
 const BLOCKED_HOSTNAMES = new Set(["localhost", "ip6-localhost", "ip6-loopback"]);
 const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal"];
+
+const BLOCKED_PRIVATE_MSG =
+  "보안 정책(LINDA_BLOCK_PRIVATE_URLS)에 따라 내부망/사설 IP 주소로의 요청이 차단되었습니다.";
+const DNS_FAILED_MSG =
+  "보안 정책(LINDA_BLOCK_PRIVATE_URLS)에 따라 대상 호스트의 DNS 주소를 확인할 수 없습니다.";
 
 export class UnsafeOutboundUrlError extends Error {
   constructor(message: string) {
@@ -12,7 +19,47 @@ export class UnsafeOutboundUrlError extends Error {
 }
 
 export function isPrivateUrlBlockingEnabled(): boolean {
-  return process.env.LINDA_BLOCK_PRIVATE_URLS === "true";
+  const flag = process.env.LINDA_BLOCK_PRIVATE_URLS?.trim().toLowerCase();
+  return flag !== "false" && flag !== "0";
+}
+
+function normalizeHostname(hostname: string): string {
+  return hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+}
+
+export function getAllowedPrivateHosts(): string[] {
+  const raw = process.env.LINDA_ALLOWED_PRIVATE_HOSTS;
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => normalizeHostname(entry))
+    .filter(Boolean);
+}
+
+export function isHostAllowlisted(
+  hostname: string,
+  allowlist?: string[]
+): boolean {
+  const normalized = normalizeHostname(hostname);
+  if (!normalized) return false;
+  const entries = (allowlist ?? getAllowedPrivateHosts())
+    .map((entry) => normalizeHostname(entry))
+    .filter(Boolean);
+  return entries.some((entry) => {
+    if (entry.startsWith("*.")) {
+      const suffix = entry.slice(1); // e.g. ".corp.internal"
+      return (
+        suffix.length > 1 &&
+        normalized.endsWith(suffix) &&
+        normalized.length > suffix.length
+      );
+    }
+    return normalized === entry;
+  });
 }
 
 function parseIpv4(ip: string): number[] | null {
@@ -125,13 +172,20 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   return true;
 }
 
-export async function assertSafeOutboundUrl(
+export interface OutboundUrlGuardOptions {
+  enforce?: boolean;
+  allowlist?: string[];
+  lookupFn?: (hostname: string) => Promise<string[]>;
+}
+
+export interface SafeFetchOptions extends OutboundUrlGuardOptions {
+  fetchImpl?: typeof fetch;
+}
+
+function parseAndValidateStaticOutboundUrl(
   rawUrl: string,
-  options?: {
-    enforce?: boolean;
-    lookupFn?: (hostname: string) => Promise<string[]>;
-  }
-): Promise<URL> {
+  options?: OutboundUrlGuardOptions
+): { parsed: URL; hostname: string; shouldPinDns: boolean } {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -146,37 +200,36 @@ export async function assertSafeOutboundUrl(
   }
 
   const enforce = options?.enforce ?? isPrivateUrlBlockingEnabled();
-  if (!enforce) {
-    return parsed;
+  const hostname = normalizeHostname(parsed.hostname);
+  if (!enforce || isHostAllowlisted(hostname, options?.allowlist)) {
+    return { parsed, hostname, shouldPinDns: false };
   }
-
-  const hostname = parsed.hostname
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.+$/, "");
 
   if (
     !hostname ||
     BLOCKED_HOSTNAMES.has(hostname) ||
     BLOCKED_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
   ) {
-    throw new UnsafeOutboundUrlError(
-      "보안 정책(LINDA_BLOCK_PRIVATE_URLS)에 따라 내부망/사설 IP 주소로의 요청이 차단되었습니다."
-    );
+    throw new UnsafeOutboundUrlError(BLOCKED_PRIVATE_MSG);
   }
 
   const ipVersion = net.isIP(hostname);
   if (ipVersion !== 0) {
     if (isPrivateOrReservedIp(hostname)) {
-      throw new UnsafeOutboundUrlError(
-        "보안 정책(LINDA_BLOCK_PRIVATE_URLS)에 따라 내부망/사설 IP 주소로의 요청이 차단되었습니다."
-      );
+      throw new UnsafeOutboundUrlError(BLOCKED_PRIVATE_MSG);
     }
-    return parsed;
+    return { parsed, hostname, shouldPinDns: false };
   }
 
-  const lookupFn =
-    options?.lookupFn ??
+  return { parsed, hostname, shouldPinDns: true };
+}
+
+async function resolveAndValidateAddresses(
+  hostname: string,
+  lookupFn?: (hostname: string) => Promise<string[]>
+): Promise<LookupAddress[]> {
+  const resolver =
+    lookupFn ??
     (async (host: string) => {
       const records = await lookup(host, { all: true });
       return records.map((r) => r.address);
@@ -184,28 +237,181 @@ export async function assertSafeOutboundUrl(
 
   let addresses: string[];
   try {
-    addresses = await lookupFn(hostname);
+    addresses = await resolver(hostname);
   } catch {
-    throw new UnsafeOutboundUrlError(
-      "보안 정책(LINDA_BLOCK_PRIVATE_URLS)에 따라 대상 호스트의 DNS 주소를 확인할 수 없습니다."
-    );
+    throw new UnsafeOutboundUrlError(DNS_FAILED_MSG);
   }
 
   if (!addresses || addresses.length === 0) {
-    throw new UnsafeOutboundUrlError(
-      "보안 정책(LINDA_BLOCK_PRIVATE_URLS)에 따라 내부망/사설 IP 주소로의 요청이 차단되었습니다."
-    );
+    throw new UnsafeOutboundUrlError(BLOCKED_PRIVATE_MSG);
   }
 
+  const validated: LookupAddress[] = [];
   for (const addr of addresses) {
     if (isPrivateOrReservedIp(addr)) {
-      throw new UnsafeOutboundUrlError(
-        "보안 정책(LINDA_BLOCK_PRIVATE_URLS)에 따라 내부망/사설 IP 주소로의 요청이 차단되었습니다."
-      );
+      throw new UnsafeOutboundUrlError(BLOCKED_PRIVATE_MSG);
+    }
+    const clean = addr.trim().replace(/^\[|\]$/g, "");
+    const family = net.isIP(clean);
+    if (family !== 4 && family !== 6) {
+      throw new UnsafeOutboundUrlError(BLOCKED_PRIVATE_MSG);
+    }
+    validated.push({ address: clean, family });
+  }
+
+  return validated;
+}
+
+function createPinnedAgent(
+  lookupFn?: (hostname: string) => Promise<string[]>
+): Agent {
+  return new Agent({
+    connect: {
+      lookup(
+        hostname: string,
+        opts: LookupOptions,
+        cb: (
+          err: NodeJS.ErrnoException | null,
+          address: string | LookupAddress[],
+          family?: number
+        ) => void
+      ) {
+        const normalized = normalizeHostname(hostname);
+        if (
+          !normalized ||
+          BLOCKED_HOSTNAMES.has(normalized) ||
+          BLOCKED_HOST_SUFFIXES.some((suffix) => normalized.endsWith(suffix))
+        ) {
+          cb(new UnsafeOutboundUrlError(BLOCKED_PRIVATE_MSG), "");
+          return;
+        }
+
+        const ipVersion = net.isIP(normalized);
+        if (ipVersion !== 0) {
+          if (isPrivateOrReservedIp(normalized)) {
+            cb(new UnsafeOutboundUrlError(BLOCKED_PRIVATE_MSG), "");
+            return;
+          }
+          if (opts.all) {
+            cb(null, [{ address: normalized, family: ipVersion }]);
+          } else {
+            cb(null, normalized, ipVersion);
+          }
+          return;
+        }
+
+        resolveAndValidateAddresses(normalized, lookupFn)
+          .then((records) => {
+            const filtered =
+              opts.family === 4 || opts.family === 6
+                ? records.filter((r) => r.family === opts.family)
+                : records;
+            if (filtered.length === 0) {
+              cb(new UnsafeOutboundUrlError(DNS_FAILED_MSG), "");
+              return;
+            }
+            if (opts.all) {
+              cb(null, filtered);
+            } else {
+              cb(null, filtered[0].address, filtered[0].family);
+            }
+          })
+          .catch((err) => {
+            cb(
+              err instanceof Error
+                ? err
+                : new UnsafeOutboundUrlError(DNS_FAILED_MSG),
+              ""
+            );
+          });
+      },
+    },
+  });
+}
+
+let defaultPinnedAgent: Agent | null = null;
+
+function getDefaultPinnedAgent(): Agent {
+  if (!defaultPinnedAgent) {
+    defaultPinnedAgent = createPinnedAgent();
+  }
+  return defaultPinnedAgent;
+}
+
+function extractUnsafeOutboundUrlError(
+  err: unknown
+): UnsafeOutboundUrlError | null {
+  let current: unknown = err;
+  for (let depth = 0; depth < 6 && current; depth++) {
+    if (current instanceof UnsafeOutboundUrlError) {
+      return current;
+    }
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return null;
+}
+
+export async function assertSafeOutboundUrl(
+  rawUrl: string,
+  options?: OutboundUrlGuardOptions
+): Promise<URL> {
+  const { parsed, hostname, shouldPinDns } = parseAndValidateStaticOutboundUrl(
+    rawUrl,
+    options
+  );
+  if (shouldPinDns) {
+    await resolveAndValidateAddresses(hostname, options?.lookupFn);
+  }
+  return parsed;
+}
+
+export async function safeFetch(
+  input: string | URL,
+  init: RequestInit = {},
+  options?: SafeFetchOptions
+): Promise<Response> {
+  const rawUrl = typeof input === "string" ? input : input.toString();
+  const { parsed, shouldPinDns } = parseAndValidateStaticOutboundUrl(
+    rawUrl,
+    options
+  );
+
+  const fetchFn = options?.fetchImpl ?? globalThis.fetch;
+  let customAgent: Agent | null = null;
+  let dispatcher: Agent | undefined;
+
+  if (shouldPinDns) {
+    if (options?.lookupFn) {
+      customAgent = createPinnedAgent(options.lookupFn);
+      dispatcher = customAgent;
+    } else {
+      dispatcher = getDefaultPinnedAgent();
     }
   }
 
-  return parsed;
+  const requestInit: RequestInit & { dispatcher?: Agent } = {
+    ...init,
+    redirect: "error",
+    ...(dispatcher ? { dispatcher } : {}),
+  };
+
+  try {
+    return await fetchFn(parsed.toString(), requestInit);
+  } catch (err) {
+    const unsafeErr = extractUnsafeOutboundUrlError(err);
+    if (unsafeErr) {
+      throw unsafeErr;
+    }
+    throw err;
+  } finally {
+    if (customAgent) {
+      await customAgent.close().catch(() => {});
+    }
+  }
 }
 
 export async function assertSafeTaskAutomationUrls(
@@ -213,10 +419,7 @@ export async function assertSafeTaskAutomationUrls(
     postActions?: Array<{ type: string; baseUrl?: string }>;
     codingAgent?: { baseUrl?: string } | null;
   },
-  options?: {
-    enforce?: boolean;
-    lookupFn?: (hostname: string) => Promise<string[]>;
-  }
+  options?: OutboundUrlGuardOptions
 ): Promise<void> {
   if (Array.isArray(task.postActions)) {
     for (const action of task.postActions) {

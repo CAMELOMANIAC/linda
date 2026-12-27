@@ -1,4 +1,6 @@
+import http from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { POST as gitlabPatPost } from "../../app/api/auth/gitlab-pat/route";
 import { GitLabCIProvider } from "../providers/gitlab";
 import type { RepoDescriptor } from "../providers/types";
 import {
@@ -6,6 +8,7 @@ import {
   refreshGitLabOAuthSession,
   type LindaSession,
 } from "../session";
+import { UnsafeOutboundUrlError } from "../url-guard";
 
 const DEMO_REPO: RepoDescriptor = {
   owner: "alice",
@@ -261,5 +264,179 @@ describe("GitLab OAuth token refresh & LINDA_GIT_TOKEN provisioning", () => {
         value: "oauth-fallback-token",
       }),
     ]);
+  });
+});
+
+describe("GitLab PAT route SSRF guard & error sanitization", () => {
+  const originalFetch = globalThis.fetch;
+  const originalBlockPrivate = process.env.LINDA_BLOCK_PRIVATE_URLS;
+  const originalAllowlist = process.env.LINDA_ALLOWED_PRIVATE_HOSTS;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    if (originalBlockPrivate === undefined) {
+      delete process.env.LINDA_BLOCK_PRIVATE_URLS;
+    } else {
+      process.env.LINDA_BLOCK_PRIVATE_URLS = originalBlockPrivate;
+    }
+    if (originalAllowlist === undefined) {
+      delete process.env.LINDA_ALLOWED_PRIVATE_HOSTS;
+    } else {
+      process.env.LINDA_ALLOWED_PRIVATE_HOSTS = originalAllowlist;
+    }
+    vi.restoreAllMocks();
+  });
+
+  it("blocks private and metadata baseUrl by default on POST /api/auth/gitlab-pat", async () => {
+    delete process.env.LINDA_BLOCK_PRIVATE_URLS;
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const req = new Request("http://localhost:3000/api/auth/gitlab-pat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        baseUrl: "http://169.254.169.254",
+        token: "glpat-1234567890",
+      }),
+    });
+
+    const res = await gitlabPatPost(req);
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain("LINDA_BLOCK_PRIVATE_URLS");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sanitizes non-401/403/404 upstream error bodies into a generic message and logs server-side", async () => {
+    delete process.env.LINDA_BLOCK_PRIVATE_URLS;
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          message: "INTERNAL_DB_PASSWORD=super-secret-value 권한이 필요합니다",
+        }),
+        { status: 500, headers: { "Content-Type": "application/json" } }
+      )
+    ) as unknown as typeof fetch;
+
+    const req = new Request("http://localhost:3000/api/auth/gitlab-pat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        baseUrl: "https://93.184.216.34",
+        token: "glpat-1234567890",
+      }),
+    });
+
+    const res = await gitlabPatPost(req);
+    expect(res.status).toBe(401);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe(
+      "GitLab 연결 또는 인증에 실패했습니다. 인스턴스 URL과 토큰을 확인하세요."
+    );
+    expect(body.error).not.toContain("INTERNAL_DB_PASSWORD");
+    expect(body.error).not.toContain("super-secret-value");
+    expect(consoleErrSpy).toHaveBeenCalled();
+  });
+
+  it("preserves explicit 401/403/404 and scope errors without leaking raw upstream text", async () => {
+    delete process.env.LINDA_BLOCK_PRIVATE_URLS;
+
+    // 403 from missing 'api' scope in verifyPatScopes
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ scopes: ["read_user"] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    ) as unknown as typeof fetch;
+
+    const scopeRes = await gitlabPatPost(
+      new Request("http://localhost:3000/api/auth/gitlab-pat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          baseUrl: "https://93.184.216.34",
+          token: "glpat-1234567890",
+        }),
+      })
+    );
+    expect(scopeRes.status).toBe(403);
+    const scopeBody = (await scopeRes.json()) as { error: string };
+    expect(scopeBody.error).toContain("'api' 권한이 필요합니다");
+
+    // 404 project not found
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes("/personal_access_tokens/self")) {
+        return new Response(JSON.stringify({ scopes: ["api"] }), { status: 200 });
+      }
+      if (u.endsWith("/user")) {
+        return new Response(JSON.stringify({ id: 1, username: "alice" }), {
+          status: 200,
+        });
+      }
+      return new Response("secret-404-body", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const notFoundRes = await gitlabPatPost(
+      new Request("http://localhost:3000/api/auth/gitlab-pat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          baseUrl: "https://93.184.216.34",
+          token: "glpat-1234567890",
+          projectId: "999",
+        }),
+      })
+    );
+    expect(notFoundRes.status).toBe(404);
+    const notFoundBody = (await notFoundRes.json()) as { error: string };
+    expect(notFoundBody.error).not.toContain("secret-404-body");
+  });
+
+  it("GitLabCIProvider blocks private IPs by default and rejects HTTP redirects via safeFetch", async () => {
+    delete process.env.LINDA_BLOCK_PRIVATE_URLS;
+
+    const blockedProvider = new GitLabCIProvider({
+      accessToken: "glpat-test-token",
+      authType: "pat",
+      baseUrl: "http://127.0.0.1:8080",
+    });
+    await expect(blockedProvider.getCurrentUser()).rejects.toThrow(
+      UnsafeOutboundUrlError
+    );
+
+    // Real local server returning 302 redirect: even when allowlisted, redirect: "error" blocks it
+    let targetHit = false;
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/v4/user") {
+        res.writeHead(302, { Location: "/internal-target" });
+        res.end();
+        return;
+      }
+      targetHit = true;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: 1, username: "leaked" }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Failed to bind local server");
+    }
+
+    try {
+      process.env.LINDA_ALLOWED_PRIVATE_HOSTS = "127.0.0.1";
+      const redirectProvider = new GitLabCIProvider({
+        accessToken: "glpat-test-token",
+        authType: "pat",
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+      });
+      await expect(redirectProvider.getCurrentUser()).rejects.toThrow();
+      expect(targetHit).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
