@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
-import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "@/lib/constants";
+import { LATEST_RUNNER_VERSION } from "@/lib/constants";
 import { createProviderFromSession } from "@/lib/providers/factory";
+import {
+  loadAllTasks,
+  readWorkspaceConfig,
+} from "@/lib/providers/workspace-store";
 import {
   generateGitHubBatchCollectorYaml,
   generateGitHubWorkflowYaml,
@@ -8,7 +12,7 @@ import {
   generateRunnerScript,
   mergeGitAttributes,
 } from "@/lib/runner-template";
-import { LindaConfigSchema, LindaTaskSchema, type LindaTask } from "@/lib/schemas";
+import type { LindaTask } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
 
 export async function POST() {
@@ -19,9 +23,9 @@ export async function POST() {
   try {
     const provider = createProviderFromSession(session);
     const collectorPath = ".github/workflows/linda-batch-collector.yml";
-    const [configFile, existingGitAttrs, pendingPaths, existingCollector, githubTasks] =
+    const [config, existingGitAttrs, pendingPaths, existingCollector, githubTasks] =
       await Promise.all([
-        provider.readFile(session.repo, ".linda/config.json"),
+        readWorkspaceConfig(provider, session.repo),
         provider.readFile(session.repo, ".gitattributes"),
         provider.listFiles(session.repo, ".linda/pending-batches"),
         provider.kind === "github"
@@ -30,40 +34,9 @@ export async function POST() {
         provider.kind === "github"
           ? provider.listTasks
             ? provider.listTasks(session.repo)
-            : (async () => {
-                const taskPaths = await provider.listFiles(
-                  session.repo!,
-                  ".linda/tasks"
-                );
-                const jsonTaskPaths = taskPaths.filter((p) => p.endsWith(".json"));
-                const taskFiles = await Promise.all(
-                  jsonTaskPaths.map((p) => provider.readFile(session.repo!, p))
-                );
-                const loaded: LindaTask[] = [];
-                for (const tf of taskFiles) {
-                  if (!tf) continue;
-                  try {
-                    const parsed = LindaTaskSchema.safeParse(JSON.parse(tf.content));
-                    if (parsed.success) {
-                      loaded.push(parsed.data);
-                    }
-                  } catch {
-                    // Ignore invalid task JSON
-                  }
-                }
-                return loaded;
-              })()
+            : loadAllTasks(provider, session.repo)
           : Promise.resolve([] as LindaTask[]),
       ]);
-
-    let config = DEFAULT_CONFIG;
-    if (configFile) {
-      try {
-        config = LindaConfigSchema.parse(JSON.parse(configFile.content));
-      } catch {
-        config = DEFAULT_CONFIG;
-      }
-    }
 
     const updatedConfig = { ...config, runnerVersion: LATEST_RUNNER_VERSION };
     const changes: Array<{ path: string; content: string | null }> = [

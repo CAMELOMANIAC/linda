@@ -9,12 +9,7 @@ import {
   generateRunnerScript,
   mergeGitAttributes,
 } from "../runner-template";
-import {
-  LindaConfigSchema,
-  LindaTaskSchema,
-  type LindaConfig,
-  type LindaTask,
-} from "../schemas";
+import type { LindaConfig, LindaTask } from "../schemas";
 import {
   assertSafeOutboundUrl,
   isPrivateUrlBlockingEnabled,
@@ -25,6 +20,10 @@ import type {
   RepoDescriptor,
   SchedulerProvider,
 } from "./types";
+import {
+  hasRemainingBatchUsage,
+  readWorkspaceConfig,
+} from "./workspace-store";
 
 interface GitLabProjectRaw {
   id: number;
@@ -426,16 +425,6 @@ export class GitLabCIProvider implements SchedulerProvider {
     throw new Error("GitLab commit retry loop exited unexpectedly");
   }
 
-  private async readConfig(repo: RepoDescriptor): Promise<LindaConfig> {
-    const file = await this.readFile(repo, ".linda/config.json");
-    if (!file) return DEFAULT_CONFIG;
-    try {
-      return LindaConfigSchema.parse(JSON.parse(file.content));
-    } catch {
-      return DEFAULT_CONFIG;
-    }
-  }
-
   private async deleteSchedule(
     repo: RepoDescriptor,
     scheduleId: number
@@ -455,7 +444,7 @@ export class GitLabCIProvider implements SchedulerProvider {
     task: LindaTask,
     prevTask?: LindaTask
   ): Promise<LindaTask> {
-    const config = await this.readConfig(repo);
+    const config = await readWorkspaceConfig(this, repo);
     const nextTask: LindaTask = {
       ...task,
       providerMeta: { ...(task.providerMeta || {}) },
@@ -551,7 +540,9 @@ export class GitLabCIProvider implements SchedulerProvider {
       ((prevTask.enabled && prevTask.status === "active") ||
         nextTask.model.executionMode !== "batch")
     ) {
-      const hasOtherBatch = await this.hasRemainingBatchUsage(repo, nextTask.id);
+      const hasOtherBatch = await hasRemainingBatchUsage(this, repo, {
+        excludeTaskId: nextTask.id,
+      });
       if (!hasOtherBatch) {
         await this.ensureBatchCollectorSchedule(repo, config, {
           createIfMissing: false,
@@ -575,41 +566,6 @@ export class GitLabCIProvider implements SchedulerProvider {
     );
 
     return nextTask;
-  }
-
-  private async hasRemainingBatchUsage(
-    repo: RepoDescriptor,
-    excludeTaskId?: string
-  ): Promise<boolean> {
-    const pendingFiles = await this.listFiles(repo, ".linda/pending-batches");
-    if (pendingFiles.some((p) => p.endsWith(".json"))) {
-      return true;
-    }
-    const taskFiles = (await this.listFiles(repo, ".linda/tasks")).filter(
-      (p) =>
-        p.endsWith(".json") &&
-        (!excludeTaskId || p !== `.linda/tasks/${excludeTaskId}.json`)
-    );
-    const contents = await Promise.all(
-      taskFiles.map((p) => this.readFile(repo, p))
-    );
-    for (const file of contents) {
-      if (!file) continue;
-      try {
-        const parsed = LindaTaskSchema.safeParse(JSON.parse(file.content));
-        if (
-          parsed.success &&
-          parsed.data.model.executionMode === "batch" &&
-          parsed.data.enabled &&
-          parsed.data.status === "active"
-        ) {
-          return true;
-        }
-      } catch {
-        // Ignore invalid task JSON
-      }
-    }
-    return false;
   }
 
   async ensureBatchCollectorSchedule(
@@ -674,9 +630,11 @@ export class GitLabCIProvider implements SchedulerProvider {
       await this.deleteSchedule(repo, scheduleId);
     }
     if (task.model.executionMode === "batch") {
-      const hasOtherBatch = await this.hasRemainingBatchUsage(repo, task.id);
+      const hasOtherBatch = await hasRemainingBatchUsage(this, repo, {
+        excludeTaskId: task.id,
+      });
       if (!hasOtherBatch) {
-        const config = await this.readConfig(repo);
+        const config = await readWorkspaceConfig(this, repo);
         await this.ensureBatchCollectorSchedule(repo, config, {
           createIfMissing: false,
           active: false,
