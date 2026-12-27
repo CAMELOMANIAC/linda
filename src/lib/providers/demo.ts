@@ -469,6 +469,8 @@ export class DemoProvider implements SchedulerProvider {
   }
 
   async ensureInitialized(_repo?: RepoDescriptor, _timezone?: string): Promise<void> {
+    void _repo;
+    void _timezone;
     getStore();
   }
 
@@ -745,6 +747,7 @@ error: null
     targetRepoFullName: string,
     _input: { title: string; body: string; labels?: string[] }
   ): Promise<{ number: number; webUrl: string }> {
+    void _input;
     const num = 100 + Math.floor(Math.random() * 900);
     return {
       number: num,
