@@ -44,6 +44,7 @@ interface SidebarProps {
   collectingBatches?: boolean;
   onCollectBatches?: () => void;
   isDemo?: boolean;
+  hasLoadError?: boolean;
   onboardingProgress?: OnboardingProgress;
   showChecklist?: boolean;
   onOpenWizard?: (step: WizardStep) => void;
@@ -63,6 +64,7 @@ export function Sidebar({
   collectingBatches = false,
   onCollectBatches,
   isDemo = false,
+  hasLoadError = false,
   onboardingProgress,
   showChecklist = false,
   onOpenWizard,
@@ -217,26 +219,32 @@ export function Sidebar({
       <div className="flex-1 overflow-y-auto linda-scroll p-2 space-y-1.5">
         {tab === "tasks" ? (
           tasks.length === 0 ? (
-            <div className="p-4 text-center text-xs linda-muted space-y-2.5">
-              <p>
-                등록된 작업이 없습니다.
-                <br />
-                캘린더 빈 칸을 클릭해 시작하세요.
-              </p>
-              {!isDemo && onOpenWizard ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenWizard(
-                      onboardingProgress && !onboardingProgress.hasAiKey ? 1 : 2
-                    )
-                  }
-                  className="inline-flex items-center justify-center rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 cursor-pointer"
-                >
-                  초기 설정 가이드 열기
-                </button>
-              ) : null}
-            </div>
+            hasLoadError ? (
+              <div className="flex h-full min-h-40 items-center justify-center px-4 text-center text-xs leading-relaxed linda-muted">
+                데이터를 다시 불러오면 작업 목록이 표시됩니다.
+              </div>
+            ) : (
+              <div className="p-4 text-center text-xs linda-muted space-y-2.5">
+                <p>
+                  등록된 작업이 없습니다.
+                  <br />
+                  캘린더 빈 칸을 클릭해 시작하세요.
+                </p>
+                {!isDemo && onOpenWizard ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenWizard(
+                        onboardingProgress && !onboardingProgress.hasAiKey ? 1 : 2
+                      )
+                    }
+                    className="inline-flex items-center justify-center rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 cursor-pointer"
+                  >
+                    초기 설정 가이드 열기
+                  </button>
+                ) : null}
+              </div>
+            )
           ) : (
             tasks.map((task) => {
               const isChained = task.trigger.type === "after_task";
