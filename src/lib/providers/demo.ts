@@ -125,6 +125,45 @@ function buildSeedStore(): DemoStore {
       updatedAt: subDays(now, 1).toISOString(),
     },
     {
+      id: "action-items-digest",
+      title: "팀 액션 아이템 정리",
+      kind: "ai",
+      color: "#0ea5e9",
+      enabled: true,
+      status: "active",
+      trigger: {
+        type: "after_task",
+        mode: "recurring",
+        timezone: "Asia/Seoul",
+        cron: null,
+        oneTimeAt: null,
+        durationMinutes: 30,
+        parentTaskId: "standup-briefing",
+        runOnParentStatus: "success",
+      },
+      model: {
+        provider: "openai",
+        modelId: "gpt-4.1-mini",
+        customEndpointId: null,
+        executionMode: "realtime",
+        temperature: 0.3,
+        maxTokens: 4096,
+        webSearch: false,
+      },
+      prompt: {
+        system: "스탠드업 브리핑에서 실행 가능한 담당자별 액션 아이템과 우선순위 체크리스트를 추출하세요.",
+        body: "직전 스탠드업 브리핑(@standup-briefing)과 원문 뉴스(@morning-ai-news)를 참고해 오늘 스프린트 보드에 반영할 액션 아이템 3건을 우선순위별로 정리해 주세요.",
+      },
+      contextSources: [],
+      postActions: [],
+      codingAgent: null,
+      mentionOptions: { maxCharsPerMention: 24000, onMissingMention: "warn_and_continue" },
+      notifications: { enabled: true, overrideWebhookSecretName: null, onSuccess: true, onFailure: true },
+      providerMeta: {},
+      createdAt: subDays(now, 8).toISOString(),
+      updatedAt: subDays(now, 1).toISOString(),
+    },
+    {
       id: "weekly-tech-radar",
       title: "주간 기술 레이더",
       kind: "ai",
@@ -373,6 +412,73 @@ Anthropic API 429: Rate limit exceeded. 잠시 후 다시 시도하세요.
 | 핵심 트렌드 | 사내 LLM 게이트웨이 연동 & Git Frontmatter 기반 결과 아카이빙 |
 | 적용 포인트 | 설정 → 커스텀 LLM 엔드포인트에 OpenRouter 또는 사내 vLLM 추가 가능 |
 | 추천 액션 | 금요일 **주간 기술 레이더** 프롬프트에 이번 주 요약본(\`@standup-briefing\`) 연결 검토 |`,
+    },
+    {
+      log: {
+        runId: "run_demo_7",
+        taskId: "action-items-digest",
+        taskTitle: "팀 액션 아이템 정리",
+        color: "#0ea5e9",
+        status: "success",
+        startedAt: atHour(d2, 8, 5).toISOString(),
+        finishedAt: atHour(d2, 8, 5).toISOString(),
+        durationMs: 9400,
+        provider: "openai",
+        modelId: "gpt-4.1-mini",
+        inputTokens: 1840,
+        outputTokens: 610,
+        outputPath: `outputs/action-items-digest/${format(d2, "yyyy-MM-dd")}_0805.md`,
+        triggerSource: "after_task",
+      },
+      mentions: [
+        {
+          taskId: "standup-briefing",
+          outputPath: `outputs/standup-briefing/${format(d2, "yyyy-MM-dd")}_0803.md`,
+        },
+        {
+          taskId: "morning-ai-news",
+          outputPath: `outputs/morning-ai-news/${format(d2, "yyyy-MM-dd")}_0802.md`,
+        },
+      ],
+      body: `## 팀 액션 아이템 체크리스트 (${format(d2, "MM/dd")})
+
+- [ ] **P0 · 인프라**: 사내 GitLab 러너 URL 프리페치 타임아웃(10s) 실측 및 조정 검토
+- [ ] **P1 · AI 파이프라인**: 수집(\`gemini-2.5-flash\`) → 요약(\`claude-sonnet-4-5\`) → 액션 추출(\`gpt-4.1-mini\`) 비용 대시보드 공유
+- [ ] **P2 · 문서화**: Zero-dep \`runner.mjs\` 온보딩 가이드 업데이트`,
+    },
+    {
+      log: {
+        runId: "run_demo_8",
+        taskId: "action-items-digest",
+        taskTitle: "팀 액션 아이템 정리",
+        color: "#0ea5e9",
+        status: "success",
+        startedAt: atHour(d0, 8, 5).toISOString(),
+        finishedAt: atHour(d0, 8, 5).toISOString(),
+        durationMs: 8800,
+        provider: "openai",
+        modelId: "gpt-4.1-mini",
+        inputTokens: 1920,
+        outputTokens: 640,
+        outputPath: `outputs/action-items-digest/${format(d0, "yyyy-MM-dd")}_0805.md`,
+        triggerSource: "after_task",
+      },
+      mentions: [
+        {
+          taskId: "standup-briefing",
+          outputPath: `outputs/standup-briefing/${format(d0, "yyyy-MM-dd")}_0802.md`,
+        },
+        {
+          taskId: "morning-ai-news",
+          outputPath: `outputs/morning-ai-news/${format(d0, "yyyy-MM-dd")}_0800.md`,
+        },
+      ],
+      body: `## 오늘의 팀 액션 아이템 (${format(d0, "MM/dd")})
+
+### 우선순위별 실행 항목
+1. **[P0] 사내 LLM 게이트웨이 PoC 연결** — 설정 → 커스텀 엔드포인트에 LiteLLM 스테이징 URL 등록 및 테스트 실행
+2. **[P1] 주간 기술 레이더 프롬프트 체이닝** — 금요일 \`weekly-tech-radar\` 입력에 \`@standup-briefing\` 컨텍스트 자동 주입 확인
+3. **[P2] Markdown Frontmatter 메타데이터 검수** — 토큰/비용 집계 필드 정합성 점검`,
     },
   ];
 

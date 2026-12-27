@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useMemo, useState, useEffect } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   addDays,
   endOfMonth,
@@ -9,25 +9,23 @@ import {
   startOfMonth,
   startOfWeek,
 } from "date-fns";
+import { Loader2, Plus } from "lucide-react";
 import {
-  CheckCircle2,
-  Clock,
-  Code2,
-  Loader2,
-  Plus,
-  XCircle,
-} from "lucide-react";
+  projectAllTaskOccurrences,
+  type ChainEdge,
+} from "@/lib/chain-utils";
 import {
   buildZonedDate,
   formatTimeInTimezone,
   getZonedDateKey,
-  projectTaskOccurrences,
 } from "@/lib/cron-utils";
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type { LindaTask, LogEntry } from "@/lib/schemas";
+import { ChainingOverlay } from "./ChainingOverlay";
+import type { SelectedCalendarItem } from "./types";
 
 const WEEKDAY_LABELS = ["일", "월", "화", "수", "목", "금", "토"];
-const MAX_CHIPS_PER_DAY = 3;
+const MAX_CHIPS_PER_DAY = 4;
 
 interface MonthGridProps {
   selectedDate: Date;
@@ -36,16 +34,29 @@ interface MonthGridProps {
   syncingTaskIds?: ReadonlySet<string>;
   logs: LogEntry[];
   activeRuns: ActiveRunStatus[];
+  showChaining?: boolean;
+  selectedTaskId?: string | null;
+  selectedDateKey?: string | null;
+  activeChainTaskIds?: ReadonlySet<string>;
+  chainEdges?: ChainEdge[];
+  subtleChainMode?: boolean;
+  layoutVersion?: string;
   onSelectDayToWeek: (date: Date) => void;
   onAddTaskOnDate: (date: Date) => void;
-  onEditTask: (task: LindaTask) => void;
-  onOpenOutput: (log: LogEntry) => void;
+  onSelectCalendarItem: (item: SelectedCalendarItem) => void;
 }
 
 type DayChip =
   | { kind: "active"; key: string; run: ActiveRunStatus; task?: LindaTask }
   | { kind: "log"; key: string; log: LogEntry; date: Date }
-  | { kind: "scheduled"; key: string; task: LindaTask; date: Date; isOneTime: boolean };
+  | {
+      kind: "scheduled";
+      key: string;
+      task: LindaTask;
+      date: Date;
+      isOneTime: boolean;
+      isChainedProjection: boolean;
+    };
 
 export const MonthGrid = memo(function MonthGrid({
   selectedDate,
@@ -54,12 +65,19 @@ export const MonthGrid = memo(function MonthGrid({
   syncingTaskIds,
   logs,
   activeRuns,
+  showChaining = true,
+  selectedTaskId = null,
+  selectedDateKey = null,
+  activeChainTaskIds,
+  chainEdges = [],
+  subtleChainMode = false,
+  layoutVersion = "",
   onSelectDayToWeek,
   onAddTaskOnDate,
-  onEditTask,
-  onOpenOutput,
+  onSelectCalendarItem,
 }: MonthGridProps) {
   const tz = timezone || "Asia/Seoul";
+  const gridRef = useRef<HTMLDivElement>(null);
   const [now, setNow] = useState(() => new Date());
 
   useEffect(() => {
@@ -75,7 +93,11 @@ export const MonthGrid = memo(function MonthGrid({
     const monthEnd = endOfMonth(selectedDate);
     const gridStart = startOfWeek(monthStart, { weekStartsOn: 0 });
     const gridEnd = endOfWeek(monthEnd, { weekStartsOn: 0 });
-    const list: Array<{ date: Date; dateKey: string; inCurrentMonth: boolean }> = [];
+    const list: Array<{
+      date: Date;
+      dateKey: string;
+      inCurrentMonth: boolean;
+    }> = [];
     for (let d = gridStart; d <= gridEnd; d = addDays(d, 1)) {
       list.push({
         date: d,
@@ -107,7 +129,12 @@ export const MonthGrid = memo(function MonthGrid({
 
     const sortedLogs = [...logs]
       .map((log) => ({ log, date: new Date(log.startedAt) }))
-      .filter(({ date }) => !Number.isNaN(date.getTime()) && date >= rangeStart && date <= rangeEnd)
+      .filter(
+        ({ date }) =>
+          !Number.isNaN(date.getTime()) &&
+          date >= rangeStart &&
+          date <= rangeEnd
+      )
       .sort((a, b) => a.date.getTime() - b.date.getTime());
 
     for (const run of activeRuns) {
@@ -129,34 +156,41 @@ export const MonthGrid = memo(function MonthGrid({
       map.set(key, list);
     }
 
-    const projected: Array<{ dateKey: string; task: LindaTask; date: Date; isOneTime: boolean }> = [];
-    for (const task of tasks) {
-      const occs = projectTaskOccurrences(task, rangeStart, rangeEnd, 60);
-      for (const occ of occs) {
-        const key = getZonedDateKey(occ.start, tz);
-        const isPast = occ.start < now;
-        if (isPast && logTaskKeys.has(`${key}::${task.id}`)) continue;
-        projected.push({ dateKey: key, task, date: occ.start, isOneTime: occ.isOneTime });
-      }
-    }
-    projected.sort((a, b) => a.date.getTime() - b.date.getTime());
+    const allProjected = projectAllTaskOccurrences(
+      tasks,
+      rangeStart,
+      rangeEnd,
+      60
+    ).sort((a, b) => a.start.getTime() - b.start.getTime());
 
-    for (const item of projected) {
-      const list = map.get(item.dateKey) || [];
+    for (const item of allProjected) {
+      const key = getZonedDateKey(item.start, tz);
+      const isPast = item.start < now;
+      if (
+        (isPast || item.isChainedProjection) &&
+        logTaskKeys.has(`${key}::${item.task.id}`)
+      ) {
+        continue;
+      }
+      const list = map.get(key) || [];
       list.push({
         kind: "scheduled",
-        key: `sched_${item.task.id}_${item.date.toISOString()}`,
+        key: `sched_${item.key}`,
         task: item.task,
-        date: item.date,
+        date: item.start,
         isOneTime: item.isOneTime,
+        isChainedProjection: item.isChainedProjection,
       });
-      map.set(item.dateKey, list);
+      map.set(key, list);
     }
 
     return map;
   }, [logs, tasks, activeRuns, taskMap, rangeStart, rangeEnd, tz, todayKey, now]);
 
   const weekCount = Math.ceil(cells.length / 7);
+  const hasActiveChainFocus =
+    showChaining && Boolean(activeChainTaskIds && activeChainTaskIds.size > 1);
+  const computedLayoutVersion = `${layoutVersion}|month|${cells[0].dateKey}|${tasks.length}|${logs.length}|${selectedTaskId || ""}|${selectedDateKey || ""}|${showChaining ? "1" : "0"}`;
 
   return (
     <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
@@ -178,11 +212,12 @@ export const MonthGrid = memo(function MonthGrid({
         ))}
       </div>
 
-      {/* Month grid body */}
+      {/* Month grid body + SVG Chaining Overlay */}
       <div
-        className="grid flex-1 grid-cols-7 overflow-y-auto linda-scroll"
+        ref={gridRef}
+        className="relative grid flex-1 grid-cols-7 overflow-y-auto linda-scroll"
         style={{
-          gridTemplateRows: `repeat(${weekCount}, minmax(108px, 1fr))`,
+          gridTemplateRows: `repeat(${weekCount}, minmax(116px, 1fr))`,
         }}
       >
         {cells.map((cell, idx) => {
@@ -239,33 +274,63 @@ export const MonthGrid = memo(function MonthGrid({
               <div className="flex flex-1 flex-col gap-1 min-w-0">
                 {visible.map((chip) => {
                   if (chip.kind === "active") {
+                    const startTime = formatTimeInTimezone(
+                      new Date(chip.run.startedAt),
+                      tz
+                    );
                     return (
                       <div
                         key={chip.key}
                         className="flex items-center gap-1 rounded-md border border-indigo-500 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-300 animate-pulse truncate"
                       >
                         <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+                        <span className="font-mono text-[9px] shrink-0">
+                          {startTime}
+                        </span>
                         <span className="truncate">
                           {chip.task?.title || chip.run.taskId}
                         </span>
                       </div>
                     );
                   }
+
                   if (chip.kind === "log") {
                     const isFail = chip.log.status === "failure";
                     const color =
                       taskMap.get(chip.log.taskId)?.color ||
                       chip.log.color ||
                       "#6366f1";
+                    const isSelected =
+                      selectedTaskId === chip.log.taskId &&
+                      (!selectedDateKey || selectedDateKey === cell.dateKey);
+                    const inChain =
+                      hasActiveChainFocus &&
+                      Boolean(activeChainTaskIds?.has(chip.log.taskId));
+                    const isDimmed = hasActiveChainFocus && !inChain;
+
                     return (
                       <button
                         key={chip.key}
                         type="button"
+                        data-chain-task-id={chip.log.taskId}
+                        data-date-key={cell.dateKey}
+                        data-chip-kind="log"
+                        data-dimmed={isDimmed ? "true" : undefined}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onOpenOutput(chip.log);
+                          onSelectCalendarItem({
+                            taskId: chip.log.taskId,
+                            log: chip.log,
+                            dateKey: cell.dateKey,
+                          });
                         }}
-                        className="flex w-full items-center gap-1 rounded-md border px-1.5 py-0.5 text-left text-[10px] font-medium transition hover:brightness-95 cursor-pointer min-w-0"
+                        className={`flex w-full items-center gap-1 rounded-md border px-1.5 py-0.5 text-left text-[10px] font-medium transition cursor-pointer min-w-0 ${
+                          isSelected
+                            ? "ring-2 ring-indigo-500"
+                            : inChain
+                              ? "ring-1 ring-indigo-500/70"
+                              : "hover:brightness-95"
+                        } ${isDimmed ? "opacity-30" : ""}`}
                         style={{
                           borderColor: isFail ? "#f43f5e" : color,
                           backgroundColor: isFail
@@ -277,14 +342,10 @@ export const MonthGrid = memo(function MonthGrid({
                           tz
                         )})`}
                       >
-                        {isFail ? (
-                          <XCircle className="h-2.5 w-2.5 shrink-0 text-rose-500" />
-                        ) : (
-                          <CheckCircle2
-                            className="h-2.5 w-2.5 shrink-0"
-                            style={{ color }}
-                          />
-                        )}
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: isFail ? "#f43f5e" : color }}
+                        />
                         <span className="font-mono text-[9px] linda-secondary shrink-0">
                           {formatTimeInTimezone(chip.date, tz)}
                         </span>
@@ -292,19 +353,40 @@ export const MonthGrid = memo(function MonthGrid({
                       </button>
                     );
                   }
+
                   const isSyncing = Boolean(syncingTaskIds?.has(chip.task.id));
+                  const isSelected =
+                    selectedTaskId === chip.task.id &&
+                    (!selectedDateKey || selectedDateKey === cell.dateKey);
+                  const inChain =
+                    hasActiveChainFocus &&
+                    Boolean(activeChainTaskIds?.has(chip.task.id));
+                  const isDimmed = hasActiveChainFocus && !inChain;
+
                   return (
                     <button
                       key={chip.key}
                       type="button"
                       data-syncing={isSyncing ? "true" : undefined}
+                      data-chain-task-id={chip.task.id}
+                      data-date-key={cell.dateKey}
+                      data-chip-kind="scheduled"
+                      data-dimmed={isDimmed ? "true" : undefined}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onEditTask(chip.task);
+                        onSelectCalendarItem({
+                          taskId: chip.task.id,
+                          log: null,
+                          dateKey: cell.dateKey,
+                        });
                       }}
-                      className={`flex w-full items-center gap-1 rounded-md border border-dashed px-1.5 py-0.5 text-left text-[10px] font-medium transition hover:opacity-85 cursor-pointer min-w-0 ${
-                        isSyncing ? "opacity-75" : ""
-                      }`}
+                      className={`flex w-full items-center gap-1 rounded-md border border-dashed px-1.5 py-0.5 text-left text-[10px] font-medium transition cursor-pointer min-w-0 ${
+                        isSelected
+                          ? "ring-2 ring-indigo-500"
+                          : inChain
+                            ? "ring-1 ring-indigo-500/70"
+                            : "hover:opacity-85"
+                      } ${isDimmed ? "opacity-30" : isSyncing ? "opacity-75" : ""}`}
                       style={{
                         borderColor: chip.task.color,
                         backgroundColor: `${chip.task.color}12`,
@@ -313,14 +395,26 @@ export const MonthGrid = memo(function MonthGrid({
                       title={`${chip.task.title} (${formatTimeInTimezone(
                         chip.date,
                         tz
-                      )}${isSyncing ? " · 동기화 중" : chip.isOneTime ? " · 단발" : ""})`}
+                      )}${
+                        isSyncing
+                          ? " · 동기화 중"
+                          : chip.isOneTime
+                            ? " · 단발"
+                            : chip.isChainedProjection
+                              ? " · 연쇄 예정"
+                              : ""
+                      })`}
                     >
                       {isSyncing ? (
                         <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
-                      ) : chip.task.kind === "coding_agent" ? (
-                        <Code2 className="h-2.5 w-2.5 shrink-0" />
                       ) : (
-                        <Clock className="h-2.5 w-2.5 shrink-0" />
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{
+                            border: `1.5px solid ${chip.task.color}`,
+                            backgroundColor: "transparent",
+                          }}
+                        />
                       )}
                       <span className="font-mono text-[9px] shrink-0">
                         {formatTimeInTimezone(chip.date, tz)}
@@ -346,6 +440,18 @@ export const MonthGrid = memo(function MonthGrid({
             </div>
           );
         })}
+
+        {/* DOM-measured SVG Chaining Connector Overlay */}
+        <ChainingOverlay
+          containerRef={gridRef}
+          enabled={showChaining && chainEdges.length > 0}
+          edges={chainEdges}
+          tasks={tasks}
+          logs={logs}
+          preferredDateKey={selectedDateKey || todayKey}
+          subtleMode={subtleChainMode}
+          layoutVersion={computedLayoutVersion}
+        />
       </div>
     </div>
   );

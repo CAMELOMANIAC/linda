@@ -3,25 +3,25 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { addDays, format, startOfWeek } from "date-fns";
 import { ko } from "date-fns/locale";
+import { Loader2 } from "lucide-react";
 import {
-  CheckCircle2,
-  Clock,
-  Code2,
-  CornerDownRight,
-  Loader2,
-  XCircle,
-} from "lucide-react";
+  projectAllTaskOccurrences,
+  type ChainEdge,
+} from "@/lib/chain-utils";
 import {
   buildZonedDate,
   formatTimeInTimezone,
   getZonedDateKey,
   getZonedMinutesOfDay,
-  projectTaskOccurrences,
 } from "@/lib/cron-utils";
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type { LindaTask, LogEntry } from "@/lib/schemas";
+import { ChainingOverlay } from "./ChainingOverlay";
+import type { SelectedCalendarItem } from "./types";
 
 const HOUR_HEIGHT = 56; // px per hour
+const CHIP_HEIGHT = 26; // compact 1-line chip height
+const CHIP_GAP = 8; // vertical gap between stacked chips for crisp Bezier curves
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 
 interface WeekTimeGridProps {
@@ -31,15 +31,22 @@ interface WeekTimeGridProps {
   syncingTaskIds?: ReadonlySet<string>;
   logs: LogEntry[];
   activeRuns: ActiveRunStatus[];
+  showChaining?: boolean;
+  selectedTaskId?: string | null;
+  selectedDateKey?: string | null;
+  activeChainTaskIds?: ReadonlySet<string>;
+  chainEdges?: ChainEdge[];
+  subtleChainMode?: boolean;
+  layoutVersion?: string;
   onSlotClick: (date: Date) => void;
-  onEditTask: (task: LindaTask) => void;
-  onOpenOutput: (log: LogEntry) => void;
+  onSelectCalendarItem: (item: SelectedCalendarItem) => void;
   onRescheduleTask: (task: LindaTask, newDate: Date) => void;
 }
 
 interface DragState {
   task: LindaTask;
   dayIndex: number;
+  dateKey: string;
   minutesFromMidnight: number;
   pointerStartY: number;
   initialMinutes: number;
@@ -53,9 +60,15 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
   syncingTaskIds,
   logs,
   activeRuns,
+  showChaining = true,
+  selectedTaskId = null,
+  selectedDateKey = null,
+  activeChainTaskIds,
+  chainEdges = [],
+  subtleChainMode = false,
+  layoutVersion = "",
   onSlotClick,
-  onEditTask,
-  onOpenOutput,
+  onSelectCalendarItem,
   onRescheduleTask,
 }: WeekTimeGridProps) {
   const tz = timezone || "Asia/Seoul";
@@ -92,45 +105,34 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
     return m;
   }, [tasks]);
 
-  // Map parent taskId -> chained after_task children
-  const childrenByParent = useMemo(() => {
-    const m = new Map<string, LindaTask[]>();
-    for (const t of tasks) {
-      if (t.enabled && t.trigger.type === "after_task" && t.trigger.parentTaskId) {
-        const list = m.get(t.trigger.parentTaskId) || [];
-        list.push(t);
-        m.set(t.trigger.parentTaskId, list);
-      }
-    }
-    return m;
-  }, [tasks]);
-
   const projected = useMemo(() => {
+    const allOccs = projectAllTaskOccurrences(tasks, rangeStart, rangeEnd);
     const items: Array<{
       key: string;
       task: LindaTask;
       start: Date;
       durationMinutes: number;
       isOneTime: boolean;
+      isChainedProjection: boolean;
       dayIndex: number;
+      dateKey: string;
     }> = [];
-    for (const task of tasks) {
-      const occs = projectTaskOccurrences(task, rangeStart, rangeEnd);
-      for (const occ of occs) {
-        const occKey = getZonedDateKey(occ.start, tz);
-        const idx = days.findIndex((d) => d.dateKey === occKey);
-        if (idx === -1) continue;
-        items.push({
-          key: `${task.id}_${occ.start.toISOString()}`,
-          task,
-          start: occ.start,
-          durationMinutes: task.trigger.durationMinutes || 30,
-          isOneTime: occ.isOneTime,
-          dayIndex: idx,
-        });
-      }
+    for (const occ of allOccs) {
+      const occKey = getZonedDateKey(occ.start, tz);
+      const idx = days.findIndex((d) => d.dateKey === occKey);
+      if (idx === -1) continue;
+      items.push({
+        key: occ.key,
+        task: occ.task,
+        start: occ.start,
+        durationMinutes: occ.durationMinutes,
+        isOneTime: occ.isOneTime,
+        isChainedProjection: occ.isChainedProjection,
+        dayIndex: idx,
+        dateKey: occKey,
+      });
     }
-    return items;
+    return items.sort((a, b) => a.start.getTime() - b.start.getTime());
   }, [tasks, rangeStart, rangeEnd, days, tz]);
 
   const visibleLogs = useMemo(() => {
@@ -139,12 +141,18 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
         log,
         date: new Date(log.startedAt),
       }))
-      .filter(({ date }) => !Number.isNaN(date.getTime()) && date >= rangeStart && date <= rangeEnd)
+      .filter(
+        ({ date }) =>
+          !Number.isNaN(date.getTime()) &&
+          date >= rangeStart &&
+          date <= rangeEnd
+      )
       .map(({ log, date }) => {
         const logKey = getZonedDateKey(date, tz);
         return {
           log,
           date,
+          dateKey: logKey,
           dayIndex: days.findIndex((d) => d.dateKey === logKey),
         };
       })
@@ -164,7 +172,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
     return () => clearInterval(id);
   }, []);
 
-  // Pointer drag handling
+  // Pointer drag handling for scheduled tasks
   useEffect(() => {
     if (!drag) return;
 
@@ -174,11 +182,17 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
       const deltaY = e.clientY - drag.pointerStartY;
       const moved = drag.moved || Math.abs(deltaY) > 6;
       const rawMinutes = drag.initialMinutes + (deltaY / HOUR_HEIGHT) * 60;
-      const snapped = Math.max(0, Math.min(23 * 60 + 30, Math.round(rawMinutes / 30) * 30));
+      const snapped = Math.max(
+        0,
+        Math.min(23 * 60 + 30, Math.round(rawMinutes / 30) * 30)
+      );
 
       const relX = e.clientX - gridRect.left;
       const colWidth = gridRect.width / days.length;
-      const colIdx = Math.max(0, Math.min(days.length - 1, Math.floor(relX / colWidth)));
+      const colIdx = Math.max(
+        0,
+        Math.min(days.length - 1, Math.floor(relX / colWidth))
+      );
 
       setDrag((prev) =>
         prev
@@ -196,7 +210,11 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
       const final = drag;
       setDrag(null);
       if (!final.moved) {
-        onEditTask(final.task);
+        onSelectCalendarItem({
+          taskId: final.task.id,
+          log: null,
+          dateKey: final.dateKey,
+        });
         return;
       }
       const targetDay = days[final.dayIndex];
@@ -215,9 +233,13 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
     };
-  }, [drag, days, tz, onEditTask, onRescheduleTask]);
+  }, [drag, days, tz, onSelectCalendarItem, onRescheduleTask]);
 
   const nowTop = (getZonedMinutesOfDay(now, tz) / 60) * HOUR_HEIGHT;
+  const hasActiveChainFocus =
+    showChaining && Boolean(activeChainTaskIds && activeChainTaskIds.size > 1);
+
+  const computedLayoutVersion = `${layoutVersion}|week|${days[0].dateKey}|${tasks.length}|${logs.length}|${selectedTaskId || ""}|${selectedDateKey || ""}|${showChaining ? "1" : "0"}`;
 
   return (
     <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
@@ -226,7 +248,9 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
         <div className="w-14 shrink-0 border-r linda-border" />
         <div
           className="grid flex-1"
-          style={{ gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))` }}
+          style={{
+            gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))`,
+          }}
         >
           {days.map((day) => {
             const isToday = day.dateKey === todayKey;
@@ -267,17 +291,40 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
             ))}
           </div>
 
-          {/* Day columns */}
+          {/* Day columns + SVG Chaining Overlay */}
           <div
             ref={gridBodyRef}
             className="grid flex-1 relative"
-            style={{ gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))` }}
+            style={{
+              gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))`,
+            }}
           >
             {days.map((day, dayIndex) => {
               const isToday = day.dateKey === todayKey;
-              const dayProjected = projected.filter((p) => p.dayIndex === dayIndex);
-              const dayLogs = visibleLogs.filter((l) => l.dayIndex === dayIndex);
+              const dayProjected = projected.filter(
+                (p) => p.dayIndex === dayIndex
+              );
+              const dayLogs = visibleLogs.filter(
+                (l) => l.dayIndex === dayIndex
+              );
               const dayActive = isToday ? activeRuns : [];
+
+              // Track vertical placement across both executed logs and projected slots to prevent overlap
+              const placedBottoms: number[] = [];
+              const placeTop = (idealTop: number): number => {
+                let top = idealTop;
+                for (const prevBottom of placedBottoms) {
+                  if (top < prevBottom + CHIP_GAP) {
+                    top = prevBottom + CHIP_GAP;
+                  }
+                }
+                placedBottoms.push(top + CHIP_HEIGHT);
+                return top;
+              };
+
+              const sortedLogs = [...dayLogs].sort(
+                (a, b) => a.date.getTime() - b.date.getTime()
+              );
 
               return (
                 <div
@@ -289,7 +336,9 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                     <button
                       key={hour}
                       type="button"
-                      onClick={() => onSlotClick(buildZonedDate(day.dateKey, hour, 0, tz))}
+                      onClick={() =>
+                        onSlotClick(buildZonedDate(day.dateKey, hour, 0, tz))
+                      }
                       aria-label={`${format(day.date, "M월 d일")} ${hour}시에 새 작업 추가`}
                       className="block w-full border-b linda-border hover:bg-indigo-500/[0.04] transition-colors cursor-crosshair"
                       style={{
@@ -310,191 +359,220 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                     </div>
                   ) : null}
 
-                  {/* Future / Projected cron schedule cards (dashed) */}
+                  {/* Executed run chips (1-line solid) */}
+                  {sortedLogs.map((entry) => {
+                    const startMin = getZonedMinutesOfDay(entry.date, tz);
+                    const top = placeTop((startMin / 60) * HOUR_HEIGHT + 2);
+                    const taskColor =
+                      taskMap.get(entry.log.taskId)?.color ||
+                      entry.log.color ||
+                      "#6366f1";
+                    const isFail = entry.log.status === "failure";
+                    const isSelected =
+                      selectedTaskId === entry.log.taskId &&
+                      (!selectedDateKey || selectedDateKey === day.dateKey);
+                    const inChain =
+                      hasActiveChainFocus &&
+                      Boolean(activeChainTaskIds?.has(entry.log.taskId));
+                    const isDimmed = hasActiveChainFocus && !inChain;
+
+                    return (
+                      <button
+                        key={entry.log.runId}
+                        type="button"
+                        data-chain-task-id={entry.log.taskId}
+                        data-date-key={day.dateKey}
+                        data-chip-kind="log"
+                        data-dimmed={isDimmed ? "true" : undefined}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectCalendarItem({
+                            taskId: entry.log.taskId,
+                            log: entry.log,
+                            dateKey: day.dateKey,
+                          });
+                        }}
+                        className={`absolute left-1 right-1 flex items-center gap-1.5 rounded-md border px-1.5 text-left transition cursor-pointer overflow-hidden box-border ${
+                          isSelected
+                            ? "z-20 ring-2 ring-indigo-500 shadow-sm"
+                            : inChain
+                              ? "z-20 ring-1 ring-indigo-500/70 shadow-xs"
+                              : "z-15 hover:brightness-95"
+                        } ${isDimmed ? "opacity-30" : ""}`}
+                        style={{
+                          top,
+                          height: CHIP_HEIGHT,
+                          borderColor: isFail ? "#f43f5e" : taskColor,
+                          backgroundColor: isFail
+                            ? "rgba(244, 63, 94, 0.14)"
+                            : `${taskColor}22`,
+                        }}
+                        title={`${entry.log.taskTitle} (${formatTimeInTimezone(
+                          entry.date,
+                          tz
+                        )} · ${isFail ? "실패" : "성공"})`}
+                      >
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor: isFail ? "#f43f5e" : taskColor,
+                          }}
+                        />
+                        <span className="font-mono text-[10px] linda-secondary shrink-0">
+                          {formatTimeInTimezone(entry.date, tz)}
+                        </span>
+                        <span className="text-[11px] font-medium truncate">
+                          {entry.log.taskTitle}
+                        </span>
+                      </button>
+                    );
+                  })}
+
+                  {/* Projected schedule & chained after_task chips (1-line dashed) */}
                   {dayProjected.map((item) => {
                     const startMin = getZonedMinutesOfDay(item.start, tz);
                     const isPastSlot = item.start < now;
-                    const top = (startMin / 60) * HOUR_HEIGHT;
-                    const height = Math.max(
-                      30,
-                      (item.durationMinutes / 60) * HOUR_HEIGHT
-                    );
-                    const children = childrenByParent.get(item.task.id) || [];
 
-                    // Skip rendering duplicate dashed slot when a completed log already covers same task within 35 mins
+                    // Skip rendering duplicate projected slot when a completed log already exists for this task on the same day
                     const coveredByLog = dayLogs.some(
                       (l) =>
                         l.log.taskId === item.task.id &&
-                        Math.abs(getZonedMinutesOfDay(l.date, tz) - startMin) < 35
+                        (item.isChainedProjection ||
+                          Math.abs(getZonedMinutesOfDay(l.date, tz) - startMin) < 45)
                     );
-                    if (isPastSlot && coveredByLog) return null;
+                    if (coveredByLog && (isPastSlot || item.isChainedProjection)) {
+                      return null;
+                    }
 
+                    const top = placeTop((startMin / 60) * HOUR_HEIGHT + 2);
                     const isSyncing = Boolean(syncingTaskIds?.has(item.task.id));
+                    const isSelected =
+                      selectedTaskId === item.task.id &&
+                      (!selectedDateKey || selectedDateKey === day.dateKey);
+                    const inChain =
+                      hasActiveChainFocus &&
+                      Boolean(activeChainTaskIds?.has(item.task.id));
+                    const isDimmed = hasActiveChainFocus && !inChain;
+                    const draggable = !item.isChainedProjection;
 
                     return (
                       <div
                         key={item.key}
+                        role="button"
+                        tabIndex={0}
                         data-syncing={isSyncing ? "true" : undefined}
+                        data-chain-task-id={item.task.id}
+                        data-date-key={day.dateKey}
+                        data-chip-kind="scheduled"
+                        data-dimmed={isDimmed ? "true" : undefined}
                         onPointerDown={(e) => {
                           if (e.button !== 0) return;
                           e.stopPropagation();
+                          if (!draggable) {
+                            onSelectCalendarItem({
+                              taskId: item.task.id,
+                              log: null,
+                              dateKey: day.dateKey,
+                            });
+                            return;
+                          }
                           setDrag({
                             task: item.task,
                             dayIndex,
+                            dateKey: day.dateKey,
                             minutesFromMidnight: startMin,
                             pointerStartY: e.clientY,
                             initialMinutes: startMin,
                             moved: false,
                           });
                         }}
-                        className={`absolute left-1 right-1 z-10 rounded-lg px-2 py-1 text-left select-none cursor-grab active:cursor-grabbing border border-dashed transition hover:shadow-sm overflow-hidden ${
-                          isSyncing ? "opacity-80" : ""
-                        }`}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            onSelectCalendarItem({
+                              taskId: item.task.id,
+                              log: null,
+                              dateKey: day.dateKey,
+                            });
+                          }
+                        }}
+                        className={`absolute left-1 right-1 flex items-center gap-1.5 rounded-md border border-dashed px-1.5 text-left select-none transition overflow-hidden box-border ${
+                          draggable
+                            ? "cursor-grab active:cursor-grabbing"
+                            : "cursor-pointer"
+                        } ${
+                          isSelected
+                            ? "z-20 ring-2 ring-indigo-500 shadow-sm"
+                            : inChain
+                              ? "z-20 ring-1 ring-indigo-500/70 shadow-xs"
+                              : "z-10 hover:shadow-xs"
+                        } ${isDimmed ? "opacity-30" : isSyncing ? "opacity-80" : ""}`}
                         style={{
-                          top: top + 1,
-                          minHeight: height - 2,
+                          top,
+                          height: CHIP_HEIGHT,
                           borderColor: item.task.color,
                           backgroundColor: `${item.task.color}14`,
                         }}
                         title={
                           isSyncing
                             ? `${item.task.title} · Git 저장소에 동기화 중`
-                            : `${item.task.title} · 드래그해서 시간 변경`
+                            : draggable
+                              ? `${item.task.title} · 클릭해 미리보기 / 드래그해 시간 변경`
+                              : `${item.task.title} · 연쇄 예정`
                         }
                       >
-                        <div className="flex items-center gap-1 min-w-0">
-                          {isSyncing ? (
-                            <Loader2
-                              className="h-3 w-3 shrink-0 animate-spin"
-                              style={{ color: item.task.color }}
-                            />
-                          ) : item.task.kind === "coding_agent" ? (
-                            <Code2
-                              className="h-3 w-3 shrink-0"
-                              style={{ color: item.task.color }}
-                            />
-                          ) : (
-                            <Clock
-                              className="h-3 w-3 shrink-0"
-                              style={{ color: item.task.color }}
-                            />
-                          )}
-                          <span
-                            className="text-[11px] font-semibold truncate"
+                        {isSyncing ? (
+                          <Loader2
+                            className="h-3 w-3 shrink-0 animate-spin"
                             style={{ color: item.task.color }}
-                          >
-                            {item.task.title}
-                          </span>
-                        </div>
-                        <div className="text-[10px] linda-muted font-mono truncate">
+                          />
+                        ) : (
+                          <span
+                            className="h-2 w-2 shrink-0 rounded-full"
+                            style={{
+                              border: `1.5px solid ${item.task.color}`,
+                              backgroundColor: "transparent",
+                            }}
+                          />
+                        )}
+                        <span className="font-mono text-[10px] linda-muted shrink-0">
                           {formatTimeInTimezone(item.start, tz)}
-                          {isSyncing
-                            ? " · 동기화 중"
-                            : `${item.isOneTime ? " · 단발" : ""} · ${item.task.model.modelId}`}
-                        </div>
-                        {children.length > 0 ? (
-                          <div className="mt-0.5 flex flex-wrap gap-1">
-                            {children.map((child) => (
-                              <span
-                                key={child.id}
-                                className="inline-flex items-center gap-0.5 rounded px-1 py-0.2 text-[9px] font-medium text-white"
-                                style={{ backgroundColor: child.color }}
-                              >
-                                <CornerDownRight className="h-2.5 w-2.5" />
-                                {child.title}
-                              </span>
-                            ))}
-                          </div>
+                        </span>
+                        <span
+                          className="text-[11px] font-medium truncate"
+                          style={{ color: item.task.color }}
+                        >
+                          {item.task.title}
+                        </span>
+                        {isSyncing ? (
+                          <span className="ml-auto text-[9px] font-medium text-indigo-600 dark:text-indigo-300 shrink-0">
+                            동기화 중
+                          </span>
                         ) : null}
                       </div>
                     );
                   })}
 
-                  {/* Past / Executed run cards (solid, auto-stacked to prevent overlap) */}
-                  {(() => {
-                    const sortedLogs = [...dayLogs].sort(
-                      (a, b) => a.date.getTime() - b.date.getTime()
-                    );
-                    const placedBottoms: number[] = [];
-                    return sortedLogs.map((entry) => {
-                      const startMin = getZonedMinutesOfDay(entry.date, tz);
-                      const idealTop = (startMin / 60) * HOUR_HEIGHT + 1;
-                      const cardHeight = 40;
-                      let top = idealTop;
-                      for (const prevBottom of placedBottoms) {
-                        if (top < prevBottom + 4) {
-                          top = prevBottom + 4;
-                        }
-                      }
-                      placedBottoms.push(top + cardHeight);
-
-                      const taskColor =
-                        taskMap.get(entry.log.taskId)?.color ||
-                        entry.log.color ||
-                        "#6366f1";
-                      const isFail = entry.log.status === "failure";
-                      const isChained = entry.log.triggerSource === "after_task";
-
-                      return (
-                        <button
-                          key={entry.log.runId}
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenOutput(entry.log);
-                          }}
-                          className="absolute z-15 rounded-lg px-2 py-1 text-left shadow-sm border transition hover:brightness-95 cursor-pointer overflow-hidden box-border"
-                          style={{
-                            top,
-                            left: isChained ? 10 : 4,
-                            right: 4,
-                            height: cardHeight,
-                            borderColor: isFail ? "#f43f5e" : taskColor,
-                            backgroundColor: isFail
-                              ? "rgba(244, 63, 94, 0.16)"
-                              : `${taskColor}24`,
-                          }}
-                        >
-                          <div className="flex items-center gap-1 min-w-0">
-                            {isFail ? (
-                              <XCircle className="h-3 w-3 shrink-0 text-rose-500" />
-                            ) : (
-                              <CheckCircle2
-                                className="h-3 w-3 shrink-0"
-                                style={{ color: taskColor }}
-                              />
-                            )}
-                            <span className="text-[11px] font-semibold truncate">
-                              {isChained ? "↳ " : ""}
-                              {entry.log.taskTitle}
-                            </span>
-                          </div>
-                          <div className="text-[10px] linda-secondary font-mono truncate">
-                            {formatTimeInTimezone(entry.date, tz)} ·{" "}
-                            {(entry.log.durationMs / 1000).toFixed(1)}s
-                          </div>
-                        </button>
-                      );
-                    });
-                  })()}
-
-                  {/* Active running CI jobs */}
+                  {/* Active running CI jobs (1-line pulsing) */}
                   {dayActive.map((run) => {
                     const startDate = new Date(run.startedAt);
-                    const top = (getZonedMinutesOfDay(startDate, tz) / 60) * HOUR_HEIGHT;
+                    const top =
+                      (getZonedMinutesOfDay(startDate, tz) / 60) * HOUR_HEIGHT +
+                      2;
                     const task = taskMap.get(run.taskId);
                     return (
                       <div
                         key={run.externalRunId}
-                        className="absolute left-1 right-1 z-20 rounded-lg border-2 border-indigo-500 bg-indigo-500/20 px-2 py-1.5 text-left animate-pulse"
-                        style={{ top }}
+                        className="absolute left-1 right-1 z-20 flex items-center gap-1.5 rounded-md border border-indigo-500 bg-indigo-500/20 px-1.5 text-left animate-pulse overflow-hidden"
+                        style={{ top, height: CHIP_HEIGHT }}
                       >
-                        <div className="flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          <span className="truncate">
-                            {task?.title || run.taskId} 실행 중
-                          </span>
-                        </div>
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-600 dark:text-indigo-300" />
+                        <span className="font-mono text-[10px] text-indigo-600 dark:text-indigo-300 shrink-0">
+                          {formatTimeInTimezone(startDate, tz)}
+                        </span>
+                        <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 truncate">
+                          {task?.title || run.taskId}
+                        </span>
                       </div>
                     );
                   })}
@@ -502,33 +580,46 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                   {/* Drag ghost preview */}
                   {drag && drag.moved && drag.dayIndex === dayIndex ? (
                     <div
-                      className="pointer-events-none absolute left-1 right-1 z-30 rounded-lg border-2 px-2 py-1 shadow-lg"
+                      className="pointer-events-none absolute left-1 right-1 z-30 flex items-center gap-1.5 rounded-md border-2 px-1.5 shadow-lg overflow-hidden"
                       style={{
-                        top: (drag.minutesFromMidnight / 60) * HOUR_HEIGHT,
-                        minHeight: Math.max(
-                          32,
-                          ((drag.task.trigger.durationMinutes || 30) / 60) * HOUR_HEIGHT
-                        ),
+                        top: (drag.minutesFromMidnight / 60) * HOUR_HEIGHT + 2,
+                        height: CHIP_HEIGHT,
                         borderColor: drag.task.color,
                         backgroundColor: `${drag.task.color}38`,
                       }}
                     >
-                      <div className="text-[11px] font-semibold truncate">
-                        {drag.task.title}
-                      </div>
-                      <div className="text-[10px] font-mono">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: drag.task.color }}
+                      />
+                      <span className="font-mono text-[10px] shrink-0">
                         {String(Math.floor(drag.minutesFromMidnight / 60)).padStart(
                           2,
                           "0"
                         )}
-                        :{String(drag.minutesFromMidnight % 60).padStart(2, "0")}으로
-                        이동
-                      </div>
+                        :{String(drag.minutesFromMidnight % 60).padStart(2, "0")}
+                      </span>
+                      <span className="text-[11px] font-semibold truncate">
+                        {drag.task.title}
+                      </span>
                     </div>
                   ) : null}
                 </div>
               );
             })}
+
+            {/* DOM-measured SVG Chaining Connector Overlay */}
+            <ChainingOverlay
+              containerRef={gridBodyRef}
+              scrollContainerRef={scrollRef}
+              enabled={showChaining && chainEdges.length > 0}
+              edges={chainEdges}
+              tasks={tasks}
+              logs={logs}
+              preferredDateKey={selectedDateKey || todayKey}
+              subtleMode={subtleChainMode}
+              layoutVersion={computedLayoutVersion}
+            />
           </div>
         </div>
       </div>
