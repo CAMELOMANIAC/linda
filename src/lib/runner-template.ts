@@ -651,6 +651,158 @@ async function resolveSafeGitLabTarget(rawBaseUrl) {
   return { origin, trusted: origin === "https://gitlab.com" };
 }
 
+function resolveGitSinceCutoff(src, ctx, sinceHours) {
+  let resolvedSinceMode = "hours";
+  let sinceMs = Date.now() - sinceHours * 3600 * 1000;
+  if (src.sinceMode === "last_run") {
+    const lastRun = findLastSuccessfulRunAt(ctx.cwd, ctx.taskId);
+    if (lastRun) {
+      resolvedSinceMode = "last_run";
+      sinceMs = Math.max(lastRun.getTime(), Date.now() - 720 * 3600 * 1000);
+    }
+  }
+  return {
+    resolvedSinceMode,
+    sinceIso: new Date(sinceMs).toISOString(),
+  };
+}
+
+async function buildGitApiClientConfig(provider, baseUrl, userAgent) {
+  if (provider === "github") {
+    const apiBase = (process.env.LINDA_GITHUB_API_BASE || "https://api.github.com").replace(/\\/+$/, "");
+    const token = process.env.LINDA_GIT_TOKEN || process.env.GITHUB_TOKEN || "";
+    const headers = {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": userAgent,
+    };
+    if (token) headers.Authorization = \`Bearer \${token}\`;
+    return { apiBase, headers };
+  }
+
+  const { origin: apiBase, trusted } = await resolveSafeGitLabTarget(baseUrl);
+  const headers = { "User-Agent": userAgent };
+  if (trusted) {
+    if (process.env.LINDA_GIT_TOKEN) {
+      headers["PRIVATE-TOKEN"] = process.env.LINDA_GIT_TOKEN;
+    } else if (process.env.CI_JOB_TOKEN) {
+      headers["JOB-TOKEN"] = process.env.CI_JOB_TOKEN;
+    }
+  }
+  return { apiBase, headers };
+}
+
+function formatCommitDiffFiles(files, budget) {
+  const fileLines = [];
+  for (const f of files) {
+    if (isSkippableDiffFile(f.filename)) {
+      fileLines.push(\`\${f.fileMeta}\\n  (lockfile/minified diff 생략)\`);
+      continue;
+    }
+    if (!f.patch) {
+      fileLines.push(f.fileMeta);
+      continue;
+    }
+    const remaining = budget.maxDiffChars - budget.usedDiffChars;
+    if (remaining <= 0) {
+      budget.truncated = true;
+      fileLines.push(\`\${f.fileMeta}\\n  (전체 diff 길이 제한 \${budget.maxDiffChars}자 초과로 생략됨)\`);
+      continue;
+    }
+    let patchText = String(f.patch);
+    if (patchText.length > remaining) {
+      patchText = patchText.slice(0, remaining) + "\\n... (이하 생략됨)";
+      budget.truncated = true;
+    }
+    budget.usedDiffChars += patchText.length;
+    fileLines.push(\`\${f.fileMeta}\\n\\\`\\\`\\\`diff\\n\${patchText}\\n\\\`\\\`\\\`\`);
+  }
+  return fileLines;
+}
+
+async function formatGitItemsMarkdown(normalizedItems, { includeComments, fetchComments }) {
+  const chunks = [];
+  let usedChars = 0;
+  let truncated = false;
+
+  const prepared = normalizedItems.map((entry) => {
+    const rawBody = String(entry.body || "").replace(/\\r\\n/g, "\\n").trim();
+    const excerpt = rawBody.length > 600 ? rawBody.slice(0, 600) + "…" : rawBody;
+    const lines = [
+      \`### [\${entry.kindTag}] \${entry.ref} — \${entry.title || "(제목 없음)"}\`,
+      \`- State: \${entry.state} | Author: \${entry.author || "unknown"} | Updated: \${entry.updatedAt}\`,
+    ];
+    if (entry.labelNames) lines.push(\`- Labels: \${entry.labelNames}\`);
+    if (entry.url) lines.push(\`- URL: \${entry.url}\`);
+    if (excerpt) lines.push(\`- Body: \${excerpt}\`);
+    return { entry, baseBlock: lines.join("\\n") };
+  });
+
+  if (!includeComments) {
+    for (const item of prepared) {
+      if (usedChars + item.baseBlock.length > MAX_ITEMS_CHARS) {
+        truncated = true;
+        break;
+      }
+      usedChars += item.baseBlock.length;
+      chunks.push(item.baseBlock);
+    }
+  } else {
+    for (let batchStart = 0; batchStart < prepared.length; batchStart += CONTEXT_CONCURRENCY) {
+      if (usedChars >= MAX_ITEMS_CHARS) {
+        truncated = true;
+        break;
+      }
+      const batch = prepared.slice(batchStart, batchStart + CONTEXT_CONCURRENCY);
+      let projectedChars = usedChars;
+      const shouldFetchComments = batch.map((item) => {
+        if (projectedChars >= MAX_ITEMS_CHARS || projectedChars + item.baseBlock.length >= MAX_ITEMS_CHARS) {
+          projectedChars += item.baseBlock.length;
+          return false;
+        }
+        projectedChars += item.baseBlock.length;
+        return Boolean(item.entry.canFetchComments);
+      });
+
+      const batchComments = await mapWithConcurrency(batch, CONTEXT_CONCURRENCY, async (item, idx) => {
+        if (!shouldFetchComments[idx] || !fetchComments) return "";
+        try {
+          const comments = await fetchComments(item.entry);
+          if (Array.isArray(comments) && comments.length > 0) {
+            const cLines = comments.slice(0, 3).map((c) => {
+              const cUser = c.author || "unknown";
+              const cBody = String(c.body || "").replace(/\\s+/g, " ").trim().slice(0, 300);
+              return \`  - \${cUser}: \${cBody}\`;
+            });
+            return "\\n- Recent Comments:\\n" + cLines.join("\\n");
+          }
+        } catch {
+          // Ignore individual comment fetch errors
+        }
+        return "";
+      });
+
+      let budgetExceeded = false;
+      for (let i = 0; i < batch.length; i++) {
+        let block = batch[i].baseBlock;
+        if (usedChars + block.length < MAX_ITEMS_CHARS && batchComments[i]) {
+          block += batchComments[i];
+        }
+        if (usedChars + block.length > MAX_ITEMS_CHARS) {
+          truncated = true;
+          budgetExceeded = true;
+          break;
+        }
+        usedChars += block.length;
+        chunks.push(block);
+      }
+      if (budgetExceeded) break;
+    }
+  }
+
+  return { chunks, truncated };
+}
+
 async function fetchGitCommitsSource(src, ctx = {}) {
   const provider = src.provider === "gitlab" ? "gitlab" : "github";
   const rawRepo = String(src.repo || "").trim().replace(/^\\/+|\\/+$/g, "");
@@ -666,30 +818,14 @@ async function fetchGitCommitsSource(src, ctx = {}) {
   }
   const repo = normalizeRepoSlug(rawRepo);
 
-  let resolvedSinceMode = "hours";
-  let sinceMs = Date.now() - sinceHours * 3600 * 1000;
-  if (src.sinceMode === "last_run") {
-    const lastRun = findLastSuccessfulRunAt(ctx.cwd, ctx.taskId);
-    if (lastRun) {
-      resolvedSinceMode = "last_run";
-      sinceMs = Math.max(lastRun.getTime(), Date.now() - 720 * 3600 * 1000);
-    }
-  }
-  const sinceIso = new Date(sinceMs).toISOString();
+  const { resolvedSinceMode, sinceIso } = resolveGitSinceCutoff(src, ctx, sinceHours);
   const emptyMsg =
     resolvedSinceMode === "last_run"
       ? \`(마지막 성공 실행(\${sinceIso}) 이후 새 커밋이 없습니다)\`
       : \`(최근 \${sinceHours}시간 내 새 커밋이 없습니다)\`;
 
   if (provider === "github") {
-    const apiBase = (process.env.LINDA_GITHUB_API_BASE || "https://api.github.com").replace(/\\/+$/, "");
-    const token = process.env.LINDA_GIT_TOKEN || process.env.GITHUB_TOKEN || "";
-    const headers = {
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "Linda-Runner/0.2",
-    };
-    if (token) headers.Authorization = \`Bearer \${token}\`;
+    const { apiBase, headers } = await buildGitApiClientConfig("github", undefined, "Linda-Runner/0.2");
 
     const query = new URLSearchParams({
       since: sinceIso,
@@ -711,8 +847,7 @@ async function fetchGitCommitsSource(src, ctx = {}) {
     }
 
     const chunks = [];
-    let usedDiffChars = 0;
-    let truncated = false;
+    const diffBudget = { usedDiffChars: 0, maxDiffChars, truncated: false };
     const targetCommits = commits.slice(0, maxCommits);
 
     const formatGithubCommitHeader = (c) => {
@@ -731,8 +866,8 @@ async function fetchGitCommitsSource(src, ctx = {}) {
     } else {
       for (let batchStart = 0; batchStart < targetCommits.length; batchStart += CONTEXT_CONCURRENCY) {
         const batch = targetCommits.slice(batchStart, batchStart + CONTEXT_CONCURRENCY);
-        if (usedDiffChars >= maxDiffChars) {
-          truncated = true;
+        if (diffBudget.usedDiffChars >= diffBudget.maxDiffChars) {
+          diffBudget.truncated = true;
           for (const c of batch) {
             chunks.push(\`\${formatGithubCommitHeader(c)}\\n- (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
           }
@@ -762,50 +897,23 @@ async function fetchGitCommitsSource(src, ctx = {}) {
             chunks.push(\`\${item.header}\\n\${item.errorLine}\`);
             continue;
           }
-          const fileLines = [];
-          for (const f of item.files) {
-            const fileMeta = \`- File: \${f.filename} (\${f.status || "modified"}, +\${f.additions ?? 0}/-\${f.deletions ?? 0})\`;
-            if (isSkippableDiffFile(f.filename)) {
-              fileLines.push(\`\${fileMeta}\\n  (lockfile/minified diff 생략)\`);
-              continue;
-            }
-            if (!f.patch) {
-              fileLines.push(fileMeta);
-              continue;
-            }
-            const remaining = maxDiffChars - usedDiffChars;
-            if (remaining <= 0) {
-              truncated = true;
-              fileLines.push(\`\${fileMeta}\\n  (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
-              continue;
-            }
-            let patchText = String(f.patch);
-            if (patchText.length > remaining) {
-              patchText = patchText.slice(0, remaining) + "\\n... (이하 생략됨)";
-              truncated = true;
-            }
-            usedDiffChars += patchText.length;
-            fileLines.push(\`\${fileMeta}\\n\\\`\\\`\\\`diff\\n\${patchText}\\n\\\`\\\`\\\`\`);
-          }
+          const normalizedFiles = item.files.map((f) => ({
+            filename: f.filename,
+            fileMeta: \`- File: \${f.filename} (\${f.status || "modified"}, +\${f.additions ?? 0}/-\${f.deletions ?? 0})\`,
+            patch: f.patch,
+          }));
+          const fileLines = formatCommitDiffFiles(normalizedFiles, diffBudget);
           chunks.push(\`\${item.header}\\n\${fileLines.join("\\n")}\`);
         }
       }
     }
 
-    const truncNote = truncated ? \`\\n\\n(참고: 일부 diff는 최대 \${maxDiffChars}자 제한으로 생략되었습니다)\` : "";
+    const truncNote = diffBudget.truncated ? \`\\n\\n(참고: 일부 diff는 최대 \${maxDiffChars}자 제한으로 생략되었습니다)\` : "";
     return \`<external_context type="git_commits" provider="github" repo="\${repo}" branch="\${branch || "default"}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" sinceHours="\${sinceHours}" commitCount="\${commits.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
   }
 
   // GitLab provider
-  const { origin: glBase, trusted: glTrusted } = await resolveSafeGitLabTarget(src.baseUrl);
-  const headers = { "User-Agent": "Linda-Runner/0.2" };
-  if (glTrusted) {
-    if (process.env.LINDA_GIT_TOKEN) {
-      headers["PRIVATE-TOKEN"] = process.env.LINDA_GIT_TOKEN;
-    } else if (process.env.CI_JOB_TOKEN) {
-      headers["JOB-TOKEN"] = process.env.CI_JOB_TOKEN;
-    }
-  }
+  const { apiBase: glBase, headers } = await buildGitApiClientConfig("gitlab", src.baseUrl, "Linda-Runner/0.2");
 
   const encodedRepo = encodeURIComponent(repo);
   const query = new URLSearchParams({
@@ -829,8 +937,7 @@ async function fetchGitCommitsSource(src, ctx = {}) {
   }
 
   const chunks = [];
-  let usedDiffChars = 0;
-  let truncated = false;
+  const diffBudget = { usedDiffChars: 0, maxDiffChars, truncated: false };
   const targetCommits = commits.slice(0, maxCommits);
 
   const formatGitlabCommitHeader = (c) => {
@@ -849,8 +956,8 @@ async function fetchGitCommitsSource(src, ctx = {}) {
   } else {
     for (let batchStart = 0; batchStart < targetCommits.length; batchStart += CONTEXT_CONCURRENCY) {
       const batch = targetCommits.slice(batchStart, batchStart + CONTEXT_CONCURRENCY);
-      if (usedDiffChars >= maxDiffChars) {
-        truncated = true;
+      if (diffBudget.usedDiffChars >= diffBudget.maxDiffChars) {
+        diffBudget.truncated = true;
         for (const c of batch) {
           chunks.push(\`\${formatGitlabCommitHeader(c)}\\n- (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
         }
@@ -881,39 +988,22 @@ async function fetchGitCommitsSource(src, ctx = {}) {
           chunks.push(\`\${item.header}\\n\${item.errorLine}\`);
           continue;
         }
-        const fileLines = [];
-        for (const f of item.diffs) {
+        const normalizedFiles = item.diffs.map((f) => {
           const filename = f.new_path || f.old_path || "unknown";
           const fileStatus = f.new_file ? "added" : f.deleted_file ? "deleted" : f.renamed_file ? "renamed" : "modified";
-          const fileMeta = \`- File: \${filename} (\${fileStatus})\`;
-          if (isSkippableDiffFile(filename)) {
-            fileLines.push(\`\${fileMeta}\\n  (lockfile/minified diff 생략)\`);
-            continue;
-          }
-          if (!f.diff) {
-            fileLines.push(fileMeta);
-            continue;
-          }
-          const remaining = maxDiffChars - usedDiffChars;
-          if (remaining <= 0) {
-            truncated = true;
-            fileLines.push(\`\${fileMeta}\\n  (전체 diff 길이 제한 \${maxDiffChars}자 초과로 생략됨)\`);
-            continue;
-          }
-          let patchText = String(f.diff);
-          if (patchText.length > remaining) {
-            patchText = patchText.slice(0, remaining) + "\\n... (이하 생략됨)";
-            truncated = true;
-          }
-          usedDiffChars += patchText.length;
-          fileLines.push(\`\${fileMeta}\\n\\\`\\\`\\\`diff\\n\${patchText}\\n\\\`\\\`\\\`\`);
-        }
+          return {
+            filename,
+            fileMeta: \`- File: \${filename} (\${fileStatus})\`,
+            patch: f.diff,
+          };
+        });
+        const fileLines = formatCommitDiffFiles(normalizedFiles, diffBudget);
         chunks.push(\`\${item.header}\\n\${fileLines.join("\\n")}\`);
       }
     }
   }
 
-  const truncNote = truncated ? \`\\n\\n(참고: 일부 diff는 최대 \${maxDiffChars}자 제한으로 생략되었습니다)\` : "";
+  const truncNote = diffBudget.truncated ? \`\\n\\n(참고: 일부 diff는 최대 \${maxDiffChars}자 제한으로 생략되었습니다)\` : "";
   return \`<external_context type="git_commits" provider="gitlab" repo="\${repo}" branch="\${branch || "default"}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" sinceHours="\${sinceHours}" commitCount="\${commits.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
 }
 
@@ -933,30 +1023,14 @@ async function fetchGitItemsSource(src, ctx = {}) {
   }
   const repo = normalizeRepoSlug(rawRepo);
 
-  let resolvedSinceMode = "hours";
-  let sinceMs = Date.now() - sinceHours * 3600 * 1000;
-  if (src.sinceMode === "last_run") {
-    const lastRun = findLastSuccessfulRunAt(ctx.cwd, ctx.taskId);
-    if (lastRun) {
-      resolvedSinceMode = "last_run";
-      sinceMs = Math.max(lastRun.getTime(), Date.now() - 720 * 3600 * 1000);
-    }
-  }
-  const sinceIso = new Date(sinceMs).toISOString();
+  const { resolvedSinceMode, sinceIso } = resolveGitSinceCutoff(src, ctx, sinceHours);
   const emptyMsg =
     resolvedSinceMode === "last_run"
       ? \`(마지막 성공 실행(\${sinceIso}) 이후 업데이트된 항목이 없습니다)\`
       : \`(최근 \${sinceHours}시간 내 업데이트된 항목이 없습니다)\`;
 
   if (provider === "github") {
-    const apiBase = (process.env.LINDA_GITHUB_API_BASE || "https://api.github.com").replace(/\\/+$/, "");
-    const token = process.env.LINDA_GIT_TOKEN || process.env.GITHUB_TOKEN || "";
-    const headers = {
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "Linda-Runner/0.6",
-    };
-    if (token) headers.Authorization = \`Bearer \${token}\`;
+    const { apiBase, headers } = await buildGitApiClientConfig("github", undefined, "Linda-Runner/0.6");
 
     const query = new URLSearchParams({
       state,
@@ -987,111 +1061,48 @@ async function fetchGitItemsSource(src, ctx = {}) {
       return \`<external_context type="git_items" provider="github" repo="\${repo}" itemKind="\${itemKind}" state="\${state}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" count="0">\${emptyMsg}</external_context>\`;
     }
 
-    const chunks = [];
-    let usedChars = 0;
-    let truncated = false;
-
-    const prepared = filtered.map((item) => {
+    const normalizedItems = filtered.map((item) => {
       const isPr = Boolean(item?.pull_request);
-      const kindTag = isPr ? "PR" : "Issue";
-      const author = item.user?.login || "unknown";
-      const labelNames = Array.isArray(item.labels)
-        ? item.labels.map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean).join(", ")
-        : "";
-      const rawBody = String(item.body || "").replace(/\\r\\n/g, "\\n").trim();
-      const excerpt = rawBody.length > 600 ? rawBody.slice(0, 600) + "…" : rawBody;
-      const lines = [
-        \`### [\${kindTag}] #\${item.number} — \${item.title || "(제목 없음)"}\`,
-        \`- State: \${item.state || state} | Author: \${author} | Updated: \${item.updated_at || ""}\`,
-      ];
-      if (labelNames) lines.push(\`- Labels: \${labelNames}\`);
-      if (item.html_url) lines.push(\`- URL: \${item.html_url}\`);
-      if (excerpt) lines.push(\`- Body: \${excerpt}\`);
-      return { item, baseBlock: lines.join("\\n") };
+      return {
+        kindTag: isPr ? "PR" : "Issue",
+        ref: \`#\${item.number}\`,
+        title: item.title,
+        state: item.state || state,
+        author: item.user?.login || "unknown",
+        updatedAt: item.updated_at || "",
+        labelNames: Array.isArray(item.labels)
+          ? item.labels.map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean).join(", ")
+          : "",
+        url: item.html_url,
+        body: item.body,
+        canFetchComments: Boolean(item.number),
+        raw: item,
+      };
     });
 
-    if (!includeComments) {
-      for (const entry of prepared) {
-        if (usedChars + entry.baseBlock.length > MAX_ITEMS_CHARS) {
-          truncated = true;
-          break;
-        }
-        usedChars += entry.baseBlock.length;
-        chunks.push(entry.baseBlock);
-      }
-    } else {
-      for (let batchStart = 0; batchStart < prepared.length; batchStart += CONTEXT_CONCURRENCY) {
-        if (usedChars >= MAX_ITEMS_CHARS) {
-          truncated = true;
-          break;
-        }
-        const batch = prepared.slice(batchStart, batchStart + CONTEXT_CONCURRENCY);
-        let projectedChars = usedChars;
-        const shouldFetchComments = batch.map((entry) => {
-          if (projectedChars >= MAX_ITEMS_CHARS || projectedChars + entry.baseBlock.length >= MAX_ITEMS_CHARS) {
-            projectedChars += entry.baseBlock.length;
-            return false;
-          }
-          projectedChars += entry.baseBlock.length;
-          return Boolean(entry.item.number);
-        });
-
-        const batchComments = await mapWithConcurrency(batch, CONTEXT_CONCURRENCY, async (entry, idx) => {
-          if (!shouldFetchComments[idx]) return "";
-          try {
-            const cRes = await fetch(
-              \`\${apiBase}/repos/\${repo}/issues/\${encodeURIComponent(String(entry.item.number))}/comments?per_page=3&sort=updated&direction=desc\`,
-              { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
-            );
-            if (cRes.ok) {
-              const comments = await cRes.json();
-              if (Array.isArray(comments) && comments.length > 0) {
-                const cLines = comments.slice(0, 3).map((c) => {
-                  const cUser = c.user?.login || "unknown";
-                  const cBody = String(c.body || "").replace(/\\s+/g, " ").trim().slice(0, 300);
-                  return \`  - \${cUser}: \${cBody}\`;
-                });
-                return "\\n- Recent Comments:\\n" + cLines.join("\\n");
-              }
-            }
-          } catch {
-            // Ignore individual comment fetch errors
-          }
-          return "";
-        });
-
-        let budgetExceeded = false;
-        for (let i = 0; i < batch.length; i++) {
-          let block = batch[i].baseBlock;
-          if (usedChars + block.length < MAX_ITEMS_CHARS && batchComments[i]) {
-            block += batchComments[i];
-          }
-          if (usedChars + block.length > MAX_ITEMS_CHARS) {
-            truncated = true;
-            budgetExceeded = true;
-            break;
-          }
-          usedChars += block.length;
-          chunks.push(block);
-        }
-        if (budgetExceeded) break;
-      }
-    }
+    const { chunks, truncated } = await formatGitItemsMarkdown(normalizedItems, {
+      includeComments,
+      fetchComments: async (entry) => {
+        const cRes = await fetch(
+          \`\${apiBase}/repos/\${repo}/issues/\${encodeURIComponent(String(entry.raw.number))}/comments?per_page=3&sort=updated&direction=desc\`,
+          { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+        );
+        if (!cRes.ok) return [];
+        const comments = await cRes.json();
+        if (!Array.isArray(comments)) return [];
+        return comments.map((c) => ({
+          author: c.user?.login || "unknown",
+          body: c.body,
+        }));
+      },
+    });
 
     const truncNote = truncated ? \`\\n\\n(참고: 일부 항목은 최대 \${MAX_ITEMS_CHARS}자 제한으로 생략되었습니다)\` : "";
     return \`<external_context type="git_items" provider="github" repo="\${repo}" itemKind="\${itemKind}" state="\${state}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" count="\${chunks.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
   }
 
   // GitLab provider
-  const { origin: glBase, trusted: glTrusted } = await resolveSafeGitLabTarget(src.baseUrl);
-  const headers = { "User-Agent": "Linda-Runner/0.6" };
-  if (glTrusted) {
-    if (process.env.LINDA_GIT_TOKEN) {
-      headers["PRIVATE-TOKEN"] = process.env.LINDA_GIT_TOKEN;
-    } else if (process.env.CI_JOB_TOKEN) {
-      headers["JOB-TOKEN"] = process.env.CI_JOB_TOKEN;
-    }
-  }
+  const { apiBase: glBase, headers } = await buildGitApiClientConfig("gitlab", src.baseUrl, "Linda-Runner/0.6");
   const encodedRepo = encodeURIComponent(repo);
   const glState = state === "open" ? "opened" : state;
   const combined = [];
@@ -1139,94 +1150,37 @@ async function fetchGitItemsSource(src, ctx = {}) {
     return \`<external_context type="git_items" provider="gitlab" repo="\${repo}" itemKind="\${itemKind}" state="\${state}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" count="0">\${emptyMsg}</external_context>\`;
   }
 
-  const chunks = [];
-  let usedChars = 0;
-  let truncated = false;
+  const normalizedItems = selected.map((item) => ({
+    kindTag: item.__kind === "mr" ? "MR" : "Issue",
+    ref: \`\${item.__prefix}\${item.iid}\`,
+    title: item.title,
+    state: item.state || glState,
+    author: item.author?.username || item.author?.name || "unknown",
+    updatedAt: item.updated_at || "",
+    labelNames: Array.isArray(item.labels) ? item.labels.filter(Boolean).join(", ") : "",
+    url: item.web_url,
+    body: item.description,
+    canFetchComments: Boolean(item.iid),
+    raw: item,
+  }));
 
-  const prepared = selected.map((item) => {
-    const kindTag = item.__kind === "mr" ? "MR" : "Issue";
-    const author = item.author?.username || item.author?.name || "unknown";
-    const labelNames = Array.isArray(item.labels) ? item.labels.filter(Boolean).join(", ") : "";
-    const rawBody = String(item.description || "").replace(/\\r\\n/g, "\\n").trim();
-    const excerpt = rawBody.length > 600 ? rawBody.slice(0, 600) + "…" : rawBody;
-    const lines = [
-      \`### [\${kindTag}] \${item.__prefix}\${item.iid} — \${item.title || "(제목 없음)"}\`,
-      \`- State: \${item.state || glState} | Author: \${author} | Updated: \${item.updated_at || ""}\`,
-    ];
-    if (labelNames) lines.push(\`- Labels: \${labelNames}\`);
-    if (item.web_url) lines.push(\`- URL: \${item.web_url}\`);
-    if (excerpt) lines.push(\`- Body: \${excerpt}\`);
-    return { item, baseBlock: lines.join("\\n") };
+  const { chunks, truncated } = await formatGitItemsMarkdown(normalizedItems, {
+    includeComments,
+    fetchComments: async (entry) => {
+      const nRes = await fetch(
+        \`\${glBase}/api/v4/projects/\${encodedRepo}/\${entry.raw.__seg}/\${encodeURIComponent(String(entry.raw.iid))}/notes?per_page=5&sort=desc\`,
+        { headers, redirect: "error", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+      );
+      if (!nRes.ok) return [];
+      const notes = await nRes.json();
+      return (Array.isArray(notes) ? notes : [])
+        .filter((n) => !n?.system)
+        .map((n) => ({
+          author: n.author?.username || n.author?.name || "unknown",
+          body: n.body,
+        }));
+    },
   });
-
-  if (!includeComments) {
-    for (const entry of prepared) {
-      if (usedChars + entry.baseBlock.length > MAX_ITEMS_CHARS) {
-        truncated = true;
-        break;
-      }
-      usedChars += entry.baseBlock.length;
-      chunks.push(entry.baseBlock);
-    }
-  } else {
-    for (let batchStart = 0; batchStart < prepared.length; batchStart += CONTEXT_CONCURRENCY) {
-      if (usedChars >= MAX_ITEMS_CHARS) {
-        truncated = true;
-        break;
-      }
-      const batch = prepared.slice(batchStart, batchStart + CONTEXT_CONCURRENCY);
-      let projectedChars = usedChars;
-      const shouldFetchNotes = batch.map((entry) => {
-        if (projectedChars >= MAX_ITEMS_CHARS || projectedChars + entry.baseBlock.length >= MAX_ITEMS_CHARS) {
-          projectedChars += entry.baseBlock.length;
-          return false;
-        }
-        projectedChars += entry.baseBlock.length;
-        return Boolean(entry.item.iid);
-      });
-
-      const batchNotes = await mapWithConcurrency(batch, CONTEXT_CONCURRENCY, async (entry, idx) => {
-        if (!shouldFetchNotes[idx]) return "";
-        try {
-          const nRes = await fetch(
-            \`\${glBase}/api/v4/projects/\${encodedRepo}/\${entry.item.__seg}/\${encodeURIComponent(String(entry.item.iid))}/notes?per_page=5&sort=desc\`,
-            { headers, redirect: "error", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
-          );
-          if (nRes.ok) {
-            const notes = await nRes.json();
-            const userNotes = (Array.isArray(notes) ? notes : []).filter((n) => !n?.system).slice(0, 3);
-            if (userNotes.length > 0) {
-              const nLines = userNotes.map((n) => {
-                const nUser = n.author?.username || n.author?.name || "unknown";
-                const nBody = String(n.body || "").replace(/\\s+/g, " ").trim().slice(0, 300);
-                return \`  - \${nUser}: \${nBody}\`;
-              });
-              return "\\n- Recent Comments:\\n" + nLines.join("\\n");
-            }
-          }
-        } catch {
-          // Ignore individual note fetch errors
-        }
-        return "";
-      });
-
-      let budgetExceeded = false;
-      for (let i = 0; i < batch.length; i++) {
-        let block = batch[i].baseBlock;
-        if (usedChars + block.length < MAX_ITEMS_CHARS && batchNotes[i]) {
-          block += batchNotes[i];
-        }
-        if (usedChars + block.length > MAX_ITEMS_CHARS) {
-          truncated = true;
-          budgetExceeded = true;
-          break;
-        }
-        usedChars += block.length;
-        chunks.push(block);
-      }
-      if (budgetExceeded) break;
-    }
-  }
 
   const truncNote = truncated ? \`\\n\\n(참고: 일부 항목은 최대 \${MAX_ITEMS_CHARS}자 제한으로 생략되었습니다)\` : "";
   return \`<external_context type="git_items" provider="gitlab" repo="\${repo}" itemKind="\${itemKind}" state="\${state}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" count="\${chunks.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
