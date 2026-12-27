@@ -26,3 +26,12 @@
 
 - 기능 백로그, 버그, 우선순위와 세부 스코프는 `ISSUES.md`를 단일 기준(SSOT)으로 관리합니다.
 - 신규 기능을 제안하거나 구현할 때는 `ISSUES.md`의 기존 항목(`FEAT-*`, `UX-*`, `CI-*`)과 중복되지 않는지 먼저 확인하고, 스키마(`src/lib/schemas.ts`)·러너(`src/lib/runner-template.ts`)·UI(`src/components/calendar/`)의 동기화를 유지합니다.
+
+## 4. 로컬 검증 및 품질 체크
+
+코드 변경 후 커밋·PR 전에 아래 명령어를 로컬에서 실행해 정적 분석, 테스트, 프로덕션 빌드가 모두 통과하는지 확인합니다.
+
+- `pnpm lint`: ESLint 9 flat config(`eslint.config.mjs`) 기반 정적 검증 (`eslint . --max-warnings 0`, 경고 포함 실패)
+- `pnpm typecheck`: TypeScript 타입 검증 (`tsc --noEmit`)
+- `pnpm test`: Vitest 단위·통합 테스트 실행 (`vitest run`)
+- `pnpm build`: Next.js 프로덕션 빌드 검증 (`next build`)

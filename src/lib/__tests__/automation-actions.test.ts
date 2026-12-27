@@ -21,7 +21,7 @@ describe("FEAT-01: auto create_issue & headless coding_agent", () => {
   const createdIssues: Array<{ title: string; body: string; labels?: string[] }> = [];
   const issueComments: Array<{ issueNumber: number; body: string }> = [];
   const createdPrs: Array<{ title: string; head: string; base: string; body: string; draft: boolean }> = [];
-  let openIssues: Array<{ number: number; title: string; html_url: string; pull_request?: object }> = [];
+  const openIssues: Array<{ number: number; title: string; html_url: string; pull_request?: object }> = [];
   let llmResponseText = "# Auto Found Bug\n\nPlease fix `greet()` to return Hello Linda.";
   let tmpDir = "";
 

@@ -63,7 +63,7 @@ describe("GitLab OAuth token refresh & LINDA_GIT_TOKEN provisioning", () => {
   });
 
   it("refreshes expiring token, rotates refreshToken, and skips LINDA_GIT_TOKEN sync when autoSync is false", async () => {
-    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+    const fetchMock = vi.fn<typeof fetch>(async () =>
       new Response(
         JSON.stringify({
           access_token: "new-access-token",

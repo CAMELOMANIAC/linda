@@ -382,7 +382,15 @@ export function TaskEditorDrawer({
       setManualRepoIndexes({});
       setNotifyEnabled(true);
     }
-  }, [open, editingTask, initialSlotDate, allTasks, config.defaultModel]);
+  }, [
+    open,
+    editingTask,
+    initialSlotDate,
+    allTasks,
+    config.defaultModel,
+    config.customEndpoints,
+    providerKind,
+  ]);
 
   useEffect(() => {
     if (!open || repos.length > 0) return;
