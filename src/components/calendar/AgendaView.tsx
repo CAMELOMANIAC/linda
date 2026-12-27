@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { addDays, endOfDay, format, startOfDay, subDays } from "date-fns";
 import { ko } from "date-fns/locale";
-import { CheckCircle2, Clock, XCircle } from "lucide-react";
+import { CheckCircle2, Clock, Loader2, XCircle } from "lucide-react";
 import {
   formatTimeInTimezone,
   getZonedDateKey,
@@ -15,6 +15,7 @@ interface AgendaViewProps {
   selectedDate: Date;
   timezone?: string;
   tasks: LindaTask[];
+  syncingTaskIds?: ReadonlySet<string>;
   logs: LogEntry[];
   onEditTask: (task: LindaTask) => void;
   onOpenOutput: (log: LogEntry) => void;
@@ -28,6 +29,7 @@ export function AgendaView({
   selectedDate,
   timezone = "Asia/Seoul",
   tasks,
+  syncingTaskIds,
   logs,
   onEditTask,
   onOpenOutput,
@@ -157,23 +159,41 @@ export function AgendaView({
                     );
                   }
 
+                  const isSyncing = Boolean(syncingTaskIds?.has(item.task.id));
                   return (
                     <button
                       key={`${item.task.id}-${item.date.toISOString()}`}
                       type="button"
+                      data-syncing={isSyncing ? "true" : undefined}
                       onClick={() => onEditTask(item.task)}
-                      className="flex w-full items-center justify-between gap-4 rounded-xl border border-dashed linda-panel p-3.5 text-left transition hover:opacity-85 cursor-pointer"
+                      className={`flex w-full items-center justify-between gap-4 rounded-xl border border-dashed linda-panel p-3.5 text-left transition hover:opacity-85 cursor-pointer ${
+                        isSyncing ? "opacity-80" : ""
+                      }`}
                       style={{ borderColor: item.task.color }}
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <Clock
-                          className="h-4 w-4 shrink-0"
-                          style={{ color: item.task.color }}
-                        />
+                        {isSyncing ? (
+                          <Loader2
+                            className="h-4 w-4 shrink-0 animate-spin"
+                            style={{ color: item.task.color }}
+                          />
+                        ) : (
+                          <Clock
+                            className="h-4 w-4 shrink-0"
+                            style={{ color: item.task.color }}
+                          />
+                        )}
                         <div className="min-w-0">
-                          <p className="text-sm font-medium truncate">
-                            {item.task.title}
-                          </p>
+                          <div className="flex items-center gap-2 min-w-0">
+                            <p className="text-sm font-medium truncate">
+                              {item.task.title}
+                            </p>
+                            {isSyncing ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-300 shrink-0">
+                                동기화 중
+                              </span>
+                            ) : null}
+                          </div>
                           <p className="text-xs linda-muted font-mono">
                             예정{item.isOneTime ? " (단발)" : ""} ·{" "}
                             {item.task.model.modelId}

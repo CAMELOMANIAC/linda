@@ -38,6 +38,24 @@ import {
   readOnboardingPrefs,
   writeOnboardingPrefs,
 } from "@/lib/onboarding";
+import {
+  applyOptimisticCreate,
+  applyOptimisticDelete,
+  applyOptimisticUpdate,
+  buildOptimisticCreatedTask,
+  buildOptimisticUpdatedTask,
+  fetchFullWorkspace,
+  fetchWorkspaceLogs,
+  generateOptimisticTaskId,
+  getSyncingTaskIds,
+  mergeServerTasksWithPending,
+  reconcileCreatedTask,
+  reconcileUpdatedTask,
+  rollbackCreatedTask,
+  rollbackDeletedTask,
+  rollbackUpdatedTask,
+  type PendingTaskMutation,
+} from "@/lib/optimistic-tasks";
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "@/lib/schemas";
 import type { PublicSession } from "@/lib/session";
@@ -95,6 +113,26 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   );
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [syncingTaskIds, setSyncingTaskIds] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  const tasksRef = useRef<LindaTask[]>(tasks);
+  tasksRef.current = tasks;
+  const pendingMutationsRef = useRef<Map<string, PendingTaskMutation>>(
+    new Map()
+  );
+  const mutationSeqRef = useRef(0);
+  const logsRequestIdRef = useRef(0);
+
+  const syncPendingTaskIds = useCallback(() => {
+    setSyncingTaskIds(getSyncingTaskIds(pendingMutationsRef.current));
+  }, []);
+
+  const nextMutationId = useCallback(() => {
+    mutationSeqRef.current += 1;
+    return `mut_${mutationSeqRef.current}`;
+  }, []);
 
   // Overlays
   const [editorOpen, setEditorOpen] = useState(false);
@@ -150,34 +188,57 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     () => getMonthsForDate(selectedDate, viewMode).join(","),
     [selectedDate, viewMode]
   );
+  const monthsParamRef = useRef(monthsParam);
+  monthsParamRef.current = monthsParam;
+  const prevMonthsParamRef = useRef<string | null>(null);
+
+  const fetchLogs = useCallback(
+    async (
+      months: string = monthsParamRef.current,
+      options?: { silent?: boolean }
+    ) => {
+      const reqId = ++logsRequestIdRef.current;
+      try {
+        const logsData = await fetchWorkspaceLogs(months);
+        if (reqId !== logsRequestIdRef.current) return;
+        setLogs(logsData.logs);
+        setActiveRuns(logsData.activeRuns);
+        setPendingBatches(logsData.pendingBatches);
+      } catch (err) {
+        if (!options?.silent) {
+          addToast(
+            "error",
+            err instanceof Error ? err.message : "실행 이력 로딩 실패"
+          );
+        }
+      }
+    },
+    [addToast]
+  );
 
   const fetchAll = useCallback(
     async (quiet = false) => {
       if (!quiet) setRefreshing(true);
+      const logsReqId = ++logsRequestIdRef.current;
       try {
-        const [tasksRes, logsRes, secretsRes] = await Promise.all([
-          fetch("/api/tasks"),
-          fetch(`/api/logs?months=${encodeURIComponent(monthsParam)}`),
-          fetch("/api/secrets"),
-        ]);
-        if (!tasksRes.ok || !logsRes.ok) {
-          throw new Error("워크스페이스 데이터를 불러오지 못했습니다.");
-        }
-        const [tasksData, logsData, secretsData] = await Promise.all([
-          tasksRes.json(),
-          logsRes.json(),
-          secretsRes.ok ? secretsRes.json() : Promise.resolve({ names: [] }),
-        ]);
-        setConfig(tasksData.config || DEFAULT_CONFIG);
-        setTasks(tasksData.tasks || []);
-        setLatestRunnerVersion(
-          tasksData.latestRunnerVersion || LATEST_RUNNER_VERSION
+        const workspace = await fetchFullWorkspace(monthsParamRef.current);
+        setConfig(workspace.config || DEFAULT_CONFIG);
+        setTasks(
+          mergeServerTasksWithPending(
+            workspace.tasks,
+            pendingMutationsRef.current
+          )
         );
-        setLogs(logsData.logs || []);
-        setActiveRuns(logsData.activeRuns || []);
-        setPendingBatches(logsData.pendingBatches || []);
-        if (Array.isArray(secretsData.names)) {
-          setSecretNames(secretsData.names);
+        setLatestRunnerVersion(
+          workspace.latestRunnerVersion || LATEST_RUNNER_VERSION
+        );
+        if (logsReqId === logsRequestIdRef.current) {
+          setLogs(workspace.logs);
+          setActiveRuns(workspace.activeRuns);
+          setPendingBatches(workspace.pendingBatches);
+        }
+        if (Array.isArray(workspace.secretNames)) {
+          setSecretNames(workspace.secretNames);
         }
       } catch (err) {
         addToast(
@@ -189,12 +250,20 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         setRefreshing(false);
       }
     },
-    [monthsParam, addToast]
+    [addToast]
   );
 
   useEffect(() => {
-    fetchAll(false);
-  }, [fetchAll]);
+    if (prevMonthsParamRef.current === null) {
+      prevMonthsParamRef.current = monthsParam;
+      void fetchAll(false);
+      return;
+    }
+    if (prevMonthsParamRef.current !== monthsParam) {
+      prevMonthsParamRef.current = monthsParam;
+      void fetchLogs(monthsParam);
+    }
+  }, [monthsParam, fetchAll, fetchLogs]);
 
   // Read onboarding prefs and auto-open wizard once for real repos missing key or first task
   useEffect(() => {
@@ -222,17 +291,10 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   useEffect(() => {
     if (activeRuns.length === 0) return;
     const id = setInterval(() => {
-      fetch(`/api/logs?months=${encodeURIComponent(monthsParam)}`)
-        .then((r) => r.json())
-        .then((d) => {
-          if (Array.isArray(d.logs)) setLogs(d.logs);
-          if (Array.isArray(d.activeRuns)) setActiveRuns(d.activeRuns);
-          if (Array.isArray(d.pendingBatches)) setPendingBatches(d.pendingBatches);
-        })
-        .catch(() => {});
+      void fetchLogs(monthsParam, { silent: true });
     }, 10_000);
     return () => clearInterval(id);
-  }, [activeRuns.length, monthsParam]);
+  }, [activeRuns.length, monthsParam, fetchLogs]);
 
   const handleNavigate = (dir: -1 | 0 | 1) => {
     if (dir === 0) {
@@ -250,48 +312,174 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     );
   };
 
-  const handleSaveTask = async (
-    payload: Partial<LindaTask>,
-    isEdit: boolean
-  ) => {
-    if (isEdit && payload.id) {
-      const res = await fetch(`/api/tasks/${encodeURIComponent(payload.id)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "작업 수정 실패");
-      setTasks((prev) =>
-        prev.map((t) => (t.id === data.task.id ? data.task : t))
-      );
-      addToast("success", `'${data.task.title}' 작업을 저장하고 스케줄을 반영했습니다.`);
-    } else {
-      const res = await fetch("/api/tasks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "작업 생성 실패");
-      setTasks((prev) => [...prev, data.task]);
-      addToast("success", `'${data.task.title}' 작업을 예약했습니다.`);
-    }
-  };
+  const handleSaveTask = useCallback(
+    async (payload: Partial<LindaTask>, isEdit: boolean) => {
+      const mutationId = nextMutationId();
 
-  const handleDeleteTask = async (task: LindaTask) => {
-    const prev = tasks;
-    setTasks((list) => list.filter((t) => t.id !== task.id));
-    const res = await fetch(`/api/tasks/${encodeURIComponent(task.id)}`, {
-      method: "DELETE",
-    });
-    if (!res.ok) {
-      setTasks(prev);
-      addToast("error", "작업 삭제에 실패했습니다.");
-      return;
-    }
-    addToast("info", `'${task.title}' 작업을 삭제했습니다.`);
-  };
+      if (isEdit && payload.id) {
+        const taskId = payload.id;
+        const currentTask = tasksRef.current.find((t) => t.id === taskId);
+        if (!currentTask) {
+          addToast("error", "수정할 작업을 찾을 수 없습니다.");
+          return;
+        }
+        const existingPending = pendingMutationsRef.current.get(taskId);
+        const previousTask =
+          existingPending && existingPending.type === "update"
+            ? existingPending.previousTask
+            : currentTask;
+        const optimisticTask = buildOptimisticUpdatedTask(currentTask, payload);
+
+        pendingMutationsRef.current.set(taskId, {
+          type: "update",
+          mutationId,
+          taskId,
+          previousTask,
+          optimisticTask,
+        });
+        syncPendingTaskIds();
+        setTasks((prev) => applyOptimisticUpdate(prev, optimisticTask));
+
+        try {
+          const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.task) {
+            throw new Error(data.error || "작업 수정 실패");
+          }
+          if (pendingMutationsRef.current.get(taskId)?.mutationId === mutationId) {
+            pendingMutationsRef.current.delete(taskId);
+            syncPendingTaskIds();
+            setTasks((prev) => reconcileUpdatedTask(prev, taskId, data.task));
+          }
+          addToast(
+            "success",
+            `'${data.task.title}' 작업을 저장하고 스케줄을 반영했습니다.`
+          );
+        } catch (err) {
+          if (pendingMutationsRef.current.get(taskId)?.mutationId === mutationId) {
+            pendingMutationsRef.current.delete(taskId);
+            syncPendingTaskIds();
+            setTasks((prev) => rollbackUpdatedTask(prev, previousTask));
+          }
+          addToast(
+            "error",
+            err instanceof Error ? err.message : "작업 수정에 실패했습니다."
+          );
+        }
+        return;
+      }
+
+      const existingIds = [
+        ...tasksRef.current.map((t) => t.id),
+        ...pendingMutationsRef.current.keys(),
+      ];
+      const optimisticId = generateOptimisticTaskId(
+        payload.title || "task",
+        existingIds
+      );
+      const optimisticTask = buildOptimisticCreatedTask(payload, optimisticId);
+
+      pendingMutationsRef.current.set(optimisticId, {
+        type: "create",
+        mutationId,
+        optimisticId,
+        optimisticTask,
+      });
+      syncPendingTaskIds();
+      setTasks((prev) => applyOptimisticCreate(prev, optimisticTask));
+
+      try {
+        const res = await fetch("/api/tasks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...payload, id: optimisticId }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.task) {
+          throw new Error(data.error || "작업 생성 실패");
+        }
+        if (
+          pendingMutationsRef.current.get(optimisticId)?.mutationId ===
+          mutationId
+        ) {
+          pendingMutationsRef.current.delete(optimisticId);
+          syncPendingTaskIds();
+          setTasks((prev) =>
+            reconcileCreatedTask(prev, optimisticId, data.task)
+          );
+        }
+        addToast("success", `'${data.task.title}' 작업을 예약했습니다.`);
+      } catch (err) {
+        if (
+          pendingMutationsRef.current.get(optimisticId)?.mutationId ===
+          mutationId
+        ) {
+          pendingMutationsRef.current.delete(optimisticId);
+          syncPendingTaskIds();
+          setTasks((prev) => rollbackCreatedTask(prev, optimisticId));
+        }
+        addToast(
+          "error",
+          err instanceof Error ? err.message : "작업 생성에 실패했습니다."
+        );
+      }
+    },
+    [addToast, nextMutationId, syncPendingTaskIds]
+  );
+
+  const handleDeleteTask = useCallback(
+    async (task: LindaTask) => {
+      const mutationId = nextMutationId();
+      const originalIndex = tasksRef.current.findIndex((t) => t.id === task.id);
+      const existingPending = pendingMutationsRef.current.get(task.id);
+      const previousTask =
+        existingPending && existingPending.type === "update"
+          ? existingPending.previousTask
+          : task;
+
+      pendingMutationsRef.current.set(task.id, {
+        type: "delete",
+        mutationId,
+        taskId: task.id,
+        previousTask,
+        originalIndex: originalIndex >= 0 ? originalIndex : tasksRef.current.length,
+      });
+      syncPendingTaskIds();
+      setTasks((list) => applyOptimisticDelete(list, task.id));
+
+      try {
+        const res = await fetch(`/api/tasks/${encodeURIComponent(task.id)}`, {
+          method: "DELETE",
+        });
+        if (!res.ok) {
+          throw new Error("작업 삭제에 실패했습니다.");
+        }
+        if (pendingMutationsRef.current.get(task.id)?.mutationId === mutationId) {
+          pendingMutationsRef.current.delete(task.id);
+          syncPendingTaskIds();
+        }
+        addToast("info", `'${task.title}' 작업을 삭제했습니다.`);
+      } catch {
+        if (pendingMutationsRef.current.get(task.id)?.mutationId === mutationId) {
+          pendingMutationsRef.current.delete(task.id);
+          syncPendingTaskIds();
+          setTasks((list) =>
+            rollbackDeletedTask(
+              list,
+              previousTask,
+              originalIndex >= 0 ? originalIndex : list.length
+            )
+          );
+        }
+        addToast("error", "작업 삭제에 실패했습니다.");
+      }
+    },
+    [addToast, nextMutationId, syncPendingTaskIds]
+  );
 
   const handleDeleteLog = async (log: LogEntry) => {
     const prev = logs;
@@ -321,59 +509,116 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     }
   };
 
-  const handleToggleTask = async (task: LindaTask) => {
-    const prev = tasks;
-    const nextEnabled = !task.enabled;
-    const updated: LindaTask = {
-      ...task,
-      enabled: nextEnabled,
-      status: nextEnabled ? "active" : "paused",
-    };
-    setTasks((list) => list.map((t) => (t.id === task.id ? updated : t)));
-    try {
-      const res = await fetch(`/api/tasks/${encodeURIComponent(task.id)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updated),
-      });
-      if (!res.ok) throw new Error("상태 변경 실패");
-      addToast(
-        "success",
-        `'${task.title}' ${nextEnabled ? "활성화됨" : "일시 정지됨"}`
-      );
-    } catch {
-      setTasks(prev);
-      addToast("error", "작업 상태 변경에 실패했습니다.");
-    }
-  };
+  const handleToggleTask = useCallback(
+    async (task: LindaTask) => {
+      const mutationId = nextMutationId();
+      const existingPending = pendingMutationsRef.current.get(task.id);
+      const previousTask =
+        existingPending && existingPending.type === "update"
+          ? existingPending.previousTask
+          : task;
+      const nextEnabled = !task.enabled;
+      const updated: LindaTask = {
+        ...task,
+        enabled: nextEnabled,
+        status: nextEnabled ? "active" : "paused",
+      };
 
-  const handleRescheduleTask = useCallback(
-    async (task: LindaTask, newDate: Date) => {
-      const prev = tasks;
-      const nextTrigger = rescheduleTaskCron(
-        task,
-        newDate,
-        config.timezone || "Asia/Seoul"
-      );
-      const updated: LindaTask = { ...task, trigger: nextTrigger };
-      setTasks((list) => list.map((t) => (t.id === task.id ? updated : t)));
+      pendingMutationsRef.current.set(task.id, {
+        type: "update",
+        mutationId,
+        taskId: task.id,
+        previousTask,
+        optimisticTask: updated,
+      });
+      syncPendingTaskIds();
+      setTasks((list) => applyOptimisticUpdate(list, updated));
+
       try {
         const res = await fetch(`/api/tasks/${encodeURIComponent(task.id)}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(updated),
         });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error("상태 변경 실패");
+        if (pendingMutationsRef.current.get(task.id)?.mutationId === mutationId) {
+          pendingMutationsRef.current.delete(task.id);
+          syncPendingTaskIds();
+          if (data.task) {
+            setTasks((list) => reconcileUpdatedTask(list, task.id, data.task));
+          }
+        }
+        addToast(
+          "success",
+          `'${task.title}' ${nextEnabled ? "활성화됨" : "일시 정지됨"}`
+        );
+      } catch {
+        if (pendingMutationsRef.current.get(task.id)?.mutationId === mutationId) {
+          pendingMutationsRef.current.delete(task.id);
+          syncPendingTaskIds();
+          setTasks((list) => rollbackUpdatedTask(list, previousTask));
+        }
+        addToast("error", "작업 상태 변경에 실패했습니다.");
+      }
+    },
+    [addToast, nextMutationId, syncPendingTaskIds]
+  );
+
+  const handleRescheduleTask = useCallback(
+    async (task: LindaTask, newDate: Date) => {
+      const mutationId = nextMutationId();
+      const existingPending = pendingMutationsRef.current.get(task.id);
+      const previousTask =
+        existingPending && existingPending.type === "update"
+          ? existingPending.previousTask
+          : task;
+      const nextTrigger = rescheduleTaskCron(
+        task,
+        newDate,
+        config.timezone || "Asia/Seoul"
+      );
+      const updated: LindaTask = { ...task, trigger: nextTrigger };
+
+      pendingMutationsRef.current.set(task.id, {
+        type: "update",
+        mutationId,
+        taskId: task.id,
+        previousTask,
+        optimisticTask: updated,
+      });
+      syncPendingTaskIds();
+      setTasks((list) => applyOptimisticUpdate(list, updated));
+
+      try {
+        const res = await fetch(`/api/tasks/${encodeURIComponent(task.id)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(updated),
+        });
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error("시간 변경 커밋 실패");
+        if (pendingMutationsRef.current.get(task.id)?.mutationId === mutationId) {
+          pendingMutationsRef.current.delete(task.id);
+          syncPendingTaskIds();
+          if (data.task) {
+            setTasks((list) => reconcileUpdatedTask(list, task.id, data.task));
+          }
+        }
         addToast(
           "success",
           `'${task.title}' → ${format(newDate, "M/d HH:mm")}로 이동했습니다.`
         );
       } catch {
-        setTasks(prev);
+        if (pendingMutationsRef.current.get(task.id)?.mutationId === mutationId) {
+          pendingMutationsRef.current.delete(task.id);
+          syncPendingTaskIds();
+          setTasks((list) => rollbackUpdatedTask(list, previousTask));
+        }
         addToast("error", "스케줄 이동에 실패해 원위치로 복구했습니다.");
       }
     },
-    [tasks, config.timezone, addToast]
+    [config.timezone, addToast, nextMutationId, syncPendingTaskIds]
   );
 
   const handleRunNow = async (
@@ -391,7 +636,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           ? "데모 실행 완료! 인박스와 캘린더에 결과가 추가되었습니다."
           : "CI 워크플로우 실행을 요청했습니다."
       );
-      await fetchAll(true);
+      await fetchLogs(monthsParamRef.current, { silent: true });
       return { externalRunId: data.externalRunId, webUrl: data.webUrl };
     } catch (err) {
       addToast("error", err instanceof Error ? err.message : "실행 실패");
@@ -441,7 +686,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           ? `데모 배치 ${data.collectedCount ?? 0}건을 수집했습니다.`
           : "배치 결과 수집 워크플로우 실행을 요청했습니다."
       );
-      await fetchAll(true);
+      await fetchLogs(monthsParamRef.current, { silent: true });
     } catch (err) {
       addToast(
         "error",
@@ -836,6 +1081,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           selectedDate={selectedDate}
           onSelectDate={setSelectedDate}
           tasks={tasks}
+          syncingTaskIds={syncingTaskIds}
           logs={logs}
           pendingBatches={pendingBatches}
           collectingBatches={collectingBatches}
@@ -864,6 +1110,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             selectedDate={selectedDate}
             timezone={config.timezone}
             tasks={tasks}
+            syncingTaskIds={syncingTaskIds}
             logs={logs}
             onEditTask={(task) => {
               setEditingTask(task);
@@ -877,6 +1124,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             selectedDate={selectedDate}
             timezone={config.timezone}
             tasks={tasks}
+            syncingTaskIds={syncingTaskIds}
             logs={logs}
             activeRuns={activeRuns}
             onSelectDayToWeek={(dt) => {
@@ -900,6 +1148,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             selectedDate={selectedDate}
             timezone={config.timezone}
             tasks={tasks}
+            syncingTaskIds={syncingTaskIds}
             logs={logs}
             activeRuns={activeRuns}
             onSlotClick={(dt) => {

@@ -33,6 +33,7 @@ interface MonthGridProps {
   selectedDate: Date;
   timezone: string;
   tasks: LindaTask[];
+  syncingTaskIds?: ReadonlySet<string>;
   logs: LogEntry[];
   activeRuns: ActiveRunStatus[];
   onSelectDayToWeek: (date: Date) => void;
@@ -50,6 +51,7 @@ export const MonthGrid = memo(function MonthGrid({
   selectedDate,
   timezone,
   tasks,
+  syncingTaskIds,
   logs,
   activeRuns,
   onSelectDayToWeek,
@@ -290,15 +292,19 @@ export const MonthGrid = memo(function MonthGrid({
                       </button>
                     );
                   }
+                  const isSyncing = Boolean(syncingTaskIds?.has(chip.task.id));
                   return (
                     <button
                       key={chip.key}
                       type="button"
+                      data-syncing={isSyncing ? "true" : undefined}
                       onClick={(e) => {
                         e.stopPropagation();
                         onEditTask(chip.task);
                       }}
-                      className="flex w-full items-center gap-1 rounded-md border border-dashed px-1.5 py-0.5 text-left text-[10px] font-medium transition hover:opacity-85 cursor-pointer min-w-0"
+                      className={`flex w-full items-center gap-1 rounded-md border border-dashed px-1.5 py-0.5 text-left text-[10px] font-medium transition hover:opacity-85 cursor-pointer min-w-0 ${
+                        isSyncing ? "opacity-75" : ""
+                      }`}
                       style={{
                         borderColor: chip.task.color,
                         backgroundColor: `${chip.task.color}12`,
@@ -307,9 +313,11 @@ export const MonthGrid = memo(function MonthGrid({
                       title={`${chip.task.title} (${formatTimeInTimezone(
                         chip.date,
                         tz
-                      )}${chip.isOneTime ? " · 단발" : ""})`}
+                      )}${isSyncing ? " · 동기화 중" : chip.isOneTime ? " · 단발" : ""})`}
                     >
-                      {chip.task.kind === "coding_agent" ? (
+                      {isSyncing ? (
+                        <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+                      ) : chip.task.kind === "coding_agent" ? (
                         <Code2 className="h-2.5 w-2.5 shrink-0" />
                       ) : (
                         <Clock className="h-2.5 w-2.5 shrink-0" />

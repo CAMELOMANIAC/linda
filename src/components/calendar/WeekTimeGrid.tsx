@@ -28,6 +28,7 @@ interface WeekTimeGridProps {
   selectedDate: Date;
   timezone: string;
   tasks: LindaTask[];
+  syncingTaskIds?: ReadonlySet<string>;
   logs: LogEntry[];
   activeRuns: ActiveRunStatus[];
   onSlotClick: (date: Date) => void;
@@ -49,6 +50,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
   selectedDate,
   timezone,
   tasks,
+  syncingTaskIds,
   logs,
   activeRuns,
   onSlotClick,
@@ -327,9 +329,12 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                     );
                     if (isPastSlot && coveredByLog) return null;
 
+                    const isSyncing = Boolean(syncingTaskIds?.has(item.task.id));
+
                     return (
                       <div
                         key={item.key}
+                        data-syncing={isSyncing ? "true" : undefined}
                         onPointerDown={(e) => {
                           if (e.button !== 0) return;
                           e.stopPropagation();
@@ -342,17 +347,28 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                             moved: false,
                           });
                         }}
-                        className="absolute left-1 right-1 z-10 rounded-lg px-2 py-1 text-left select-none cursor-grab active:cursor-grabbing border border-dashed transition hover:shadow-sm overflow-hidden"
+                        className={`absolute left-1 right-1 z-10 rounded-lg px-2 py-1 text-left select-none cursor-grab active:cursor-grabbing border border-dashed transition hover:shadow-sm overflow-hidden ${
+                          isSyncing ? "opacity-80" : ""
+                        }`}
                         style={{
                           top: top + 1,
                           minHeight: height - 2,
                           borderColor: item.task.color,
                           backgroundColor: `${item.task.color}14`,
                         }}
-                        title={`${item.task.title} · 드래그해서 시간 변경`}
+                        title={
+                          isSyncing
+                            ? `${item.task.title} · Git 저장소에 동기화 중`
+                            : `${item.task.title} · 드래그해서 시간 변경`
+                        }
                       >
                         <div className="flex items-center gap-1 min-w-0">
-                          {item.task.kind === "coding_agent" ? (
+                          {isSyncing ? (
+                            <Loader2
+                              className="h-3 w-3 shrink-0 animate-spin"
+                              style={{ color: item.task.color }}
+                            />
+                          ) : item.task.kind === "coding_agent" ? (
                             <Code2
                               className="h-3 w-3 shrink-0"
                               style={{ color: item.task.color }}
@@ -372,7 +388,9 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                         </div>
                         <div className="text-[10px] linda-muted font-mono truncate">
                           {formatTimeInTimezone(item.start, tz)}
-                          {item.isOneTime ? " · 단발" : ""} · {item.task.model.modelId}
+                          {isSyncing
+                            ? " · 동기화 중"
+                            : `${item.isOneTime ? " · 단발" : ""} · ${item.task.model.modelId}`}
                         </div>
                         {children.length > 0 ? (
                           <div className="mt-0.5 flex flex-wrap gap-1">

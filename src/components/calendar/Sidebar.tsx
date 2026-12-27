@@ -38,6 +38,7 @@ interface SidebarProps {
   selectedDate: Date;
   onSelectDate: (date: Date) => void;
   tasks: LindaTask[];
+  syncingTaskIds?: ReadonlySet<string>;
   logs: LogEntry[];
   pendingBatches?: PendingBatch[];
   collectingBatches?: boolean;
@@ -56,6 +57,7 @@ export function Sidebar({
   selectedDate,
   onSelectDate,
   tasks,
+  syncingTaskIds,
   logs,
   pendingBatches = [],
   collectingBatches = false,
@@ -238,10 +240,14 @@ export function Sidebar({
           ) : (
             tasks.map((task) => {
               const isChained = task.trigger.type === "after_task";
+              const isSyncing = Boolean(syncingTaskIds?.has(task.id));
               return (
                 <div
                   key={task.id}
-                  className="group flex items-start gap-2 rounded-xl border border-transparent p-2.5 transition hover:border-[var(--border-subtle)] hover:bg-[var(--surface-elevated)]"
+                  data-syncing={isSyncing ? "true" : undefined}
+                  className={`group flex items-start gap-2 rounded-xl border border-transparent p-2.5 transition hover:border-[var(--border-subtle)] hover:bg-[var(--surface-elevated)] ${
+                    isSyncing ? "opacity-80" : ""
+                  }`}
                 >
                   <button
                     type="button"
@@ -273,6 +279,15 @@ export function Sidebar({
                       >
                         {task.title}
                       </span>
+                      {isSyncing ? (
+                        <span
+                          title="Git 저장소에 동기화 중"
+                          className="ml-auto inline-flex items-center gap-1 rounded-full bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-300 shrink-0"
+                        >
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                          동기화 중
+                        </span>
+                      ) : null}
                     </div>
                     <p className="text-[11px] linda-muted truncate mt-0.5">
                       {describeSchedule(task)} ·{" "}
