@@ -1,5 +1,11 @@
 import { CronExpressionParser } from "cron-parser";
-import type { LindaTask, TaskTrigger } from "./schemas";
+import {
+  CRON_5_FIELD_REGEX,
+  isValidCronExpression,
+  isValidTimezone,
+  type LindaTask,
+  type TaskTrigger,
+} from "./schemas";
 
 const DOW_LABELS = ["일", "월", "화", "수", "목", "금", "토"];
 
@@ -213,13 +219,16 @@ export function tzCronToUtcCron(
   timezone: string,
   refDate: Date = new Date()
 ): { utcCron: string; shiftedDays: number; warning?: string } {
-  const fields = cron.trim().split(/\s+/);
+  if (!isValidCronExpression(cron)) {
+    throw new Error("유효한 5필드 Cron 표현식이 아닙니다.");
+  }
+  if (!isValidTimezone(timezone)) {
+    throw new Error("유효한 IANA 시간대가 아닙니다.");
+  }
+
+  const fields = cron.split(" ");
   if (fields.length !== 5) {
-    return {
-      utcCron: cron.trim(),
-      shiftedDays: 0,
-      warning: "표준 5필드 Cron 형식이 아니므로 원본 그대로 사용합니다.",
-    };
+    throw new Error("표준 5필드 Cron 형식이 아닙니다.");
   }
 
   const [minField, hourField, domField, monthField, dowField] = fields;
@@ -285,8 +294,13 @@ export function tzCronToUtcCron(
     }
   }
 
+  const utcCron = `${utcMin} ${utcHour} ${utcDom} ${monthField} ${utcDow}`;
+  if (!CRON_5_FIELD_REGEX.test(utcCron)) {
+    throw new Error("변환된 UTC Cron 표현식이 올바르지 않습니다.");
+  }
+
   return {
-    utcCron: `${utcMin} ${utcHour} ${utcDom} ${monthField} ${utcDow}`,
+    utcCron,
     shiftedDays,
     warning,
   };

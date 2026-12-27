@@ -1,6 +1,39 @@
+import { CronExpressionParser } from "cron-parser";
 import { z } from "zod";
 
 export const TASK_ID_REGEX = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
+export const SECRET_NAME_REGEX = /^[A-Z][A-Z0-9_]{0,63}$/;
+export const TIMEZONE_REGEX = /^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)*$/;
+export const CRON_5_FIELD_REGEX =
+  /^[0-9*,/-]+ [0-9*,/-]+ [0-9*,/-]+ [0-9*,/A-Z-]+ [0-9*,/A-Z-]+$/;
+
+export function isValidSecretName(value: string): boolean {
+  return SECRET_NAME_REGEX.test(value);
+}
+
+export function isValidTimezone(value: string): boolean {
+  if (!value || value.length > 64 || !TIMEZONE_REGEX.test(value)) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isValidCronExpression(value: string): boolean {
+  if (!value || value.length > 120 || !CRON_5_FIELD_REGEX.test(value)) {
+    return false;
+  }
+  try {
+    CronExpressionParser.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const AiProviderSchema = z.enum([
   "openai",
@@ -68,8 +101,15 @@ export type GitItemsContextSource = z.infer<typeof GitItemsContextSourceSchema>;
 export const TaskTriggerSchema = z.object({
   type: z.enum(["schedule", "after_task"]),
   mode: z.enum(["recurring", "once"]).default("recurring"),
-  timezone: z.string().default("Asia/Seoul"),
-  cron: z.string().nullable().default("0 9 * * 1-5"),
+  timezone: z
+    .string()
+    .refine(isValidTimezone, "유효한 IANA 시간대가 아닙니다.")
+    .default("Asia/Seoul"),
+  cron: z
+    .string()
+    .refine(isValidCronExpression, "유효한 5필드 Cron 표현식이 아닙니다.")
+    .nullable()
+    .default("0 9 * * 1-5"),
   oneTimeAt: z.string().nullable().default(null),
   durationMinutes: z.number().int().min(15).max(240).default(30),
   parentTaskId: z.string().nullable().default(null),
@@ -105,7 +145,14 @@ export type MentionOptions = z.infer<typeof MentionOptionsSchema>;
 
 export const TaskNotificationsSchema = z.object({
   enabled: z.boolean().default(true),
-  overrideWebhookSecretName: z.string().nullable().default(null),
+  overrideWebhookSecretName: z
+    .string()
+    .regex(
+      SECRET_NAME_REGEX,
+      "웹훅 시크릿 이름은 영문 대문자로 시작하고 대문자·숫자·밑줄만 사용할 수 있습니다."
+    )
+    .nullable()
+    .default(null),
   onSuccess: z.boolean().default(true),
   onFailure: z.boolean().default(true),
 });
@@ -255,7 +302,10 @@ export type CustomEndpoint = z.infer<typeof CustomEndpointSchema>;
 export const LindaConfigSchema = z.object({
   schemaVersion: z.number().int().default(1),
   runnerVersion: z.string().default("0.6.0"),
-  timezone: z.string().default("Asia/Seoul"),
+  timezone: z
+    .string()
+    .refine(isValidTimezone, "유효한 IANA 시간대가 아닙니다.")
+    .default("Asia/Seoul"),
   defaultModel: z
     .object({
       provider: AiProviderSchema,
@@ -288,7 +338,13 @@ export const LindaConfigSchema = z.object({
     }),
   notifications: z
     .object({
-      defaultWebhookSecretName: z.string().default("LINDA_WEBHOOK_URL"),
+      defaultWebhookSecretName: z
+        .string()
+        .regex(
+          SECRET_NAME_REGEX,
+          "웹훅 시크릿 이름은 영문 대문자로 시작하고 대문자·숫자·밑줄만 사용할 수 있습니다."
+        )
+        .default("LINDA_WEBHOOK_URL"),
       defaultWebhookFormat: z.enum(["slack", "discord", "generic"]).default("slack"),
       notifyOnSuccess: z.boolean().default(true),
       notifyOnFailure: z.boolean().default(true),
