@@ -68,7 +68,7 @@ interface TaskEditorDrawerProps {
   onSecretSaved?: (name: string) => void;
   onOpenSecretsSettings: () => void;
   onClose: () => void;
-  onSave: (task: Partial<LindaTask>, isEdit: boolean) => Promise<void>;
+  onSave: (task: Partial<LindaTask>, isEdit: boolean) => Promise<void> | void;
   onDelete: (task: LindaTask) => Promise<void>;
   onRunNow: (task: LindaTask) => Promise<void>;
 }
@@ -176,7 +176,6 @@ export function TaskEditorDrawer({
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number } | null>(null);
 
-  const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [running, setRunning] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -513,7 +512,7 @@ export function TaskEditorDrawer({
       setError("선행 작업을 선택하세요.");
       return;
     }
-    if (triggerTab === "once" && !oneTimeStr) {
+    if (triggerTab === "once" && (!oneTimeStr || Number.isNaN(new Date(oneTimeStr).getTime()))) {
       setError("단발성 실행 일시를 선택하세요.");
       return;
     }
@@ -666,15 +665,8 @@ export function TaskEditorDrawer({
       },
     };
 
-    setSaving(true);
-    try {
-      await onSave(payload, Boolean(editingTask));
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "저장에 실패했습니다.");
-    } finally {
-      setSaving(false);
-    }
+    void onSave(payload, Boolean(editingTask));
+    onClose();
   };
 
   const handleModelSelect = (value: string) => {
@@ -2415,14 +2407,9 @@ export function TaskEditorDrawer({
 
             <button
               type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-60 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 cursor-pointer"
             >
-              {saving ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Save className="h-3.5 w-3.5" />
-              )}
+              <Save className="h-3.5 w-3.5" />
               {editingTask ? "커밋 저장" : "작업 예약"}
             </button>
           </div>
