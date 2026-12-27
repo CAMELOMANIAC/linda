@@ -1,8 +1,6 @@
 "use client";
 
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { addDays, format, startOfWeek } from "date-fns";
-import { ko } from "date-fns/locale";
 import { Loader2 } from "lucide-react";
 import {
   projectAllTaskOccurrences,
@@ -10,18 +8,27 @@ import {
 } from "@/lib/chain-utils";
 import {
   buildZonedDate,
-  formatTimeInTimezone,
   getZonedDateKey,
   getZonedMinutesOfDay,
 } from "@/lib/cron-utils";
+import {
+  WEEK_CHIP_HEIGHT,
+  WEEK_HOUR_HEIGHT,
+  buildWeekDayMeta,
+  computeNextDragState,
+  formatMinutesAsHHMM,
+  groupAndLayoutWeekLogs,
+  groupWeekProjectedItems,
+  layoutWeekProjectedItems,
+  type WeekDragState,
+} from "@/lib/week-grid-utils";
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type { LindaTask, LogEntry } from "@/lib/schemas";
 import { ChainingOverlay } from "./ChainingOverlay";
 import type { SelectedCalendarItem } from "./types";
 
-const HOUR_HEIGHT = 56; // px per hour
-const CHIP_HEIGHT = 26; // compact 1-line chip height
-const CHIP_GAP = 8; // vertical gap between stacked chips for crisp Bezier curves
+const HOUR_HEIGHT = WEEK_HOUR_HEIGHT;
+const CHIP_HEIGHT = WEEK_CHIP_HEIGHT;
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 
 interface WeekTimeGridProps {
@@ -41,16 +48,6 @@ interface WeekTimeGridProps {
   onSlotClick: (date: Date) => void;
   onSelectCalendarItem: (item: SelectedCalendarItem) => void;
   onRescheduleTask: (task: LindaTask, newDate: Date) => void;
-}
-
-interface DragState {
-  task: LindaTask;
-  dayIndex: number;
-  dateKey: string;
-  minutesFromMidnight: number;
-  pointerStartY: number;
-  initialMinutes: number;
-  moved: boolean;
 }
 
 export const WeekTimeGrid = memo(function WeekTimeGrid({
@@ -74,19 +71,15 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
   const tz = timezone || "Asia/Seoul";
   const scrollRef = useRef<HTMLDivElement>(null);
   const gridBodyRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<WeekDragState | null>(null);
   const [now, setNow] = useState(() => new Date());
-  const [drag, setDrag] = useState<DragState | null>(null);
+  const [drag, setDrag] = useState<WeekDragState | null>(null);
+  const isDragging = drag !== null;
 
-  const days = useMemo(() => {
-    const start = startOfWeek(selectedDate, { weekStartsOn: 0 });
-    return Array.from({ length: 7 }, (_, i) => {
-      const date = addDays(start, i);
-      return {
-        date,
-        dateKey: format(date, "yyyy-MM-dd"),
-      };
-    });
-  }, [selectedDate]);
+  const { days, dayIndexByKey } = useMemo(
+    () => buildWeekDayMeta(selectedDate),
+    [selectedDate]
+  );
 
   const rangeStart = useMemo(
     () => buildZonedDate(days[0].dateKey, 0, 0, tz),
@@ -105,59 +98,48 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
     return m;
   }, [tasks]);
 
-  const projected = useMemo(() => {
+  const projectedByDay = useMemo(() => {
     const allOccs = projectAllTaskOccurrences(tasks, rangeStart, rangeEnd);
-    const items: Array<{
-      key: string;
-      task: LindaTask;
-      start: Date;
-      durationMinutes: number;
-      isOneTime: boolean;
-      isChainedProjection: boolean;
-      dayIndex: number;
-      dateKey: string;
-    }> = [];
-    for (const occ of allOccs) {
-      const occKey = getZonedDateKey(occ.start, tz);
-      const idx = days.findIndex((d) => d.dateKey === occKey);
-      if (idx === -1) continue;
-      items.push({
-        key: occ.key,
-        task: occ.task,
-        start: occ.start,
-        durationMinutes: occ.durationMinutes,
-        isOneTime: occ.isOneTime,
-        isChainedProjection: occ.isChainedProjection,
-        dayIndex: idx,
-        dateKey: occKey,
-      });
-    }
-    return items.sort((a, b) => a.start.getTime() - b.start.getTime());
-  }, [tasks, rangeStart, rangeEnd, days, tz]);
+    return groupWeekProjectedItems(allOccs, days.length, dayIndexByKey, tz);
+  }, [tasks, rangeStart, rangeEnd, days.length, dayIndexByKey, tz]);
 
-  const visibleLogs = useMemo(() => {
-    return logs
-      .map((log) => ({
-        log,
-        date: new Date(log.startedAt),
-      }))
-      .filter(
-        ({ date }) =>
-          !Number.isNaN(date.getTime()) &&
-          date >= rangeStart &&
-          date <= rangeEnd
-      )
-      .map(({ log, date }) => {
-        const logKey = getZonedDateKey(date, tz);
+  const { logsByDay, logMinutesByTaskByDay, logsMaxBottomByDay } = useMemo(
+    () =>
+      groupAndLayoutWeekLogs(
+        logs,
+        days.length,
+        dayIndexByKey,
+        rangeStart,
+        rangeEnd,
+        tz
+      ),
+    [logs, days.length, dayIndexByKey, rangeStart, rangeEnd, tz]
+  );
+
+  const laidOutProjectedByDay = useMemo(
+    () =>
+      layoutWeekProjectedItems(
+        projectedByDay,
+        logMinutesByTaskByDay,
+        logsMaxBottomByDay,
+        now
+      ),
+    [projectedByDay, logMinutesByTaskByDay, logsMaxBottomByDay, now]
+  );
+
+  const laidOutActiveRuns = useMemo(
+    () =>
+      activeRuns.map((run) => {
+        const startDate = new Date(run.startedAt);
+        const startMin = getZonedMinutesOfDay(startDate, tz);
         return {
-          log,
-          date,
-          dateKey: logKey,
-          dayIndex: days.findIndex((d) => d.dateKey === logKey),
+          run,
+          top: (startMin / 60) * HOUR_HEIGHT + 2,
+          timeLabel: formatMinutesAsHHMM(startMin),
         };
-      })
-      .filter((x) => x.dayIndex !== -1);
-  }, [logs, rangeStart, rangeEnd, days, tz]);
+      }),
+    [activeRuns, tz]
+  );
 
   // Auto-scroll to 07:00 on mount
   useEffect(() => {
@@ -166,49 +148,49 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
     }
   }, []);
 
+  // Clear dragRef on unmount so no stale drag state lingers
+  useEffect(() => {
+    return () => {
+      dragRef.current = null;
+    };
+  }, []);
+
   // Refresh current time indicator every minute
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 60_000);
     return () => clearInterval(id);
   }, []);
 
-  // Pointer drag handling for scheduled tasks
+  // Pointer drag handling for scheduled tasks (listeners attached once per drag session)
   useEffect(() => {
-    if (!drag) return;
+    if (!isDragging) return;
 
     const handleMove = (e: PointerEvent) => {
+      const current = dragRef.current;
+      if (!current) return;
       const gridRect = gridBodyRef.current?.getBoundingClientRect();
       if (!gridRect) return;
-      const deltaY = e.clientY - drag.pointerStartY;
-      const moved = drag.moved || Math.abs(deltaY) > 6;
-      const rawMinutes = drag.initialMinutes + (deltaY / HOUR_HEIGHT) * 60;
-      const snapped = Math.max(
-        0,
-        Math.min(23 * 60 + 30, Math.round(rawMinutes / 30) * 30)
-      );
 
-      const relX = e.clientX - gridRect.left;
-      const colWidth = gridRect.width / days.length;
-      const colIdx = Math.max(
-        0,
-        Math.min(days.length - 1, Math.floor(relX / colWidth))
+      const next = computeNextDragState(
+        current,
+        e.clientX,
+        e.clientY,
+        gridRect,
+        days.length,
+        HOUR_HEIGHT
       );
+      if (!next) return;
 
-      setDrag((prev) =>
-        prev
-          ? {
-              ...prev,
-              dayIndex: colIdx,
-              minutesFromMidnight: snapped,
-              moved,
-            }
-          : null
-      );
+      dragRef.current = next;
+      setDrag(next);
     };
 
     const handleUp = () => {
-      const final = drag;
+      const final = dragRef.current;
+      dragRef.current = null;
       setDrag(null);
+      if (!final) return;
+
       if (!final.moved) {
         onSelectCalendarItem({
           taskId: final.task.id,
@@ -218,6 +200,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
         return;
       }
       const targetDay = days[final.dayIndex];
+      if (!targetDay) return;
       const newDate = buildZonedDate(
         targetDay.dateKey,
         Math.floor(final.minutesFromMidnight / 60),
@@ -227,13 +210,20 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
       onRescheduleTask(final.task, newDate);
     };
 
+    const handleCancel = () => {
+      dragRef.current = null;
+      setDrag(null);
+    };
+
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleCancel);
     return () => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleCancel);
     };
-  }, [drag, days, tz, onSelectCalendarItem, onRescheduleTask]);
+  }, [isDragging, days, tz, onSelectCalendarItem, onRescheduleTask]);
 
   const nowTop = (getZonedMinutesOfDay(now, tz) / 60) * HOUR_HEIGHT;
   const hasActiveChainFocus =
@@ -260,14 +250,14 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                 className="flex flex-col items-center justify-center py-2.5 border-r last:border-r-0 linda-border"
               >
                 <span className="text-[11px] font-medium linda-muted">
-                  {format(day.date, "EEE", { locale: ko })}
+                  {day.weekdayLabel}
                 </span>
                 <span
                   className={`mt-0.5 inline-flex h-7 w-7 items-center justify-center rounded-full text-sm font-semibold ${
                     isToday ? "bg-indigo-600 text-white" : ""
                   }`}
                 >
-                  {format(day.date, "d")}
+                  {day.dayNumberLabel}
                 </span>
               </div>
             );
@@ -301,30 +291,9 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
           >
             {days.map((day, dayIndex) => {
               const isToday = day.dateKey === todayKey;
-              const dayProjected = projected.filter(
-                (p) => p.dayIndex === dayIndex
-              );
-              const dayLogs = visibleLogs.filter(
-                (l) => l.dayIndex === dayIndex
-              );
-              const dayActive = isToday ? activeRuns : [];
-
-              // Track vertical placement across both executed logs and projected slots to prevent overlap
-              const placedBottoms: number[] = [];
-              const placeTop = (idealTop: number): number => {
-                let top = idealTop;
-                for (const prevBottom of placedBottoms) {
-                  if (top < prevBottom + CHIP_GAP) {
-                    top = prevBottom + CHIP_GAP;
-                  }
-                }
-                placedBottoms.push(top + CHIP_HEIGHT);
-                return top;
-              };
-
-              const sortedLogs = [...dayLogs].sort(
-                (a, b) => a.date.getTime() - b.date.getTime()
-              );
+              const dayLogs = logsByDay[dayIndex];
+              const dayProjected = laidOutProjectedByDay[dayIndex];
+              const dayActive = isToday ? laidOutActiveRuns : [];
 
               return (
                 <div
@@ -339,7 +308,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                       onClick={() =>
                         onSlotClick(buildZonedDate(day.dateKey, hour, 0, tz))
                       }
-                      aria-label={`${format(day.date, "M월 d일")} ${hour}시에 새 작업 추가`}
+                      aria-label={`${day.monthDayLabel} ${hour}시에 새 작업 추가`}
                       className="block w-full border-b linda-border hover:bg-indigo-500/[0.04] transition-colors cursor-crosshair"
                       style={{
                         height: HOUR_HEIGHT,
@@ -360,9 +329,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                   ) : null}
 
                   {/* Executed run chips (1-line solid) */}
-                  {sortedLogs.map((entry) => {
-                    const startMin = getZonedMinutesOfDay(entry.date, tz);
-                    const top = placeTop((startMin / 60) * HOUR_HEIGHT + 2);
+                  {dayLogs.map((entry) => {
                     const taskColor =
                       taskMap.get(entry.log.taskId)?.color ||
                       entry.log.color ||
@@ -400,17 +367,14 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                               : "z-15 hover:brightness-95"
                         } ${isDimmed ? "opacity-30" : ""}`}
                         style={{
-                          top,
+                          top: entry.top,
                           height: CHIP_HEIGHT,
                           borderColor: isFail ? "#f43f5e" : taskColor,
                           backgroundColor: isFail
                             ? "rgba(244, 63, 94, 0.14)"
                             : `${taskColor}22`,
                         }}
-                        title={`${entry.log.taskTitle} (${formatTimeInTimezone(
-                          entry.date,
-                          tz
-                        )} · ${isFail ? "실패" : "성공"})`}
+                        title={`${entry.log.taskTitle} (${entry.timeLabel} · ${isFail ? "실패" : "성공"})`}
                       >
                         <span
                           className="h-2 w-2 shrink-0 rounded-full"
@@ -419,7 +383,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                           }}
                         />
                         <span className="font-mono text-[10px] linda-secondary shrink-0">
-                          {formatTimeInTimezone(entry.date, tz)}
+                          {entry.timeLabel}
                         </span>
                         <span className="text-[11px] font-medium truncate">
                           {entry.log.taskTitle}
@@ -430,21 +394,6 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
 
                   {/* Projected schedule & chained after_task chips (1-line dashed) */}
                   {dayProjected.map((item) => {
-                    const startMin = getZonedMinutesOfDay(item.start, tz);
-                    const isPastSlot = item.start < now;
-
-                    // Skip rendering duplicate projected slot when a completed log already exists for this task on the same day
-                    const coveredByLog = dayLogs.some(
-                      (l) =>
-                        l.log.taskId === item.task.id &&
-                        (item.isChainedProjection ||
-                          Math.abs(getZonedMinutesOfDay(l.date, tz) - startMin) < 45)
-                    );
-                    if (coveredByLog && (isPastSlot || item.isChainedProjection)) {
-                      return null;
-                    }
-
-                    const top = placeTop((startMin / 60) * HOUR_HEIGHT + 2);
                     const isSyncing = Boolean(syncingTaskIds?.has(item.task.id));
                     const isSelected =
                       selectedTaskId === item.task.id &&
@@ -476,15 +425,17 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                             });
                             return;
                           }
-                          setDrag({
+                          const initialDrag: WeekDragState = {
                             task: item.task,
                             dayIndex,
                             dateKey: day.dateKey,
-                            minutesFromMidnight: startMin,
+                            minutesFromMidnight: item.startMin,
                             pointerStartY: e.clientY,
-                            initialMinutes: startMin,
+                            initialMinutes: item.startMin,
                             moved: false,
-                          });
+                          };
+                          dragRef.current = initialDrag;
+                          setDrag(initialDrag);
                         }}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" || e.key === " ") {
@@ -508,7 +459,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                               : "z-10 hover:shadow-xs"
                         } ${isDimmed ? "opacity-30" : isSyncing ? "opacity-80" : ""}`}
                         style={{
-                          top,
+                          top: item.top,
                           height: CHIP_HEIGHT,
                           borderColor: item.task.color,
                           backgroundColor: `${item.task.color}14`,
@@ -536,7 +487,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                           />
                         )}
                         <span className="font-mono text-[10px] linda-muted shrink-0">
-                          {formatTimeInTimezone(item.start, tz)}
+                          {item.timeLabel}
                         </span>
                         <span
                           className="text-[11px] font-medium truncate"
@@ -554,11 +505,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                   })}
 
                   {/* Active running CI jobs (1-line pulsing) */}
-                  {dayActive.map((run) => {
-                    const startDate = new Date(run.startedAt);
-                    const top =
-                      (getZonedMinutesOfDay(startDate, tz) / 60) * HOUR_HEIGHT +
-                      2;
+                  {dayActive.map(({ run, top, timeLabel }) => {
                     const task = taskMap.get(run.taskId);
                     return (
                       <div
@@ -568,7 +515,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                       >
                         <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-600 dark:text-indigo-300" />
                         <span className="font-mono text-[10px] text-indigo-600 dark:text-indigo-300 shrink-0">
-                          {formatTimeInTimezone(startDate, tz)}
+                          {timeLabel}
                         </span>
                         <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 truncate">
                           {task?.title || run.taskId}
@@ -593,11 +540,7 @@ export const WeekTimeGrid = memo(function WeekTimeGrid({
                         style={{ backgroundColor: drag.task.color }}
                       />
                       <span className="font-mono text-[10px] shrink-0">
-                        {String(Math.floor(drag.minutesFromMidnight / 60)).padStart(
-                          2,
-                          "0"
-                        )}
-                        :{String(drag.minutesFromMidnight % 60).padStart(2, "0")}
+                        {formatMinutesAsHHMM(drag.minutesFromMidnight)}
                       </span>
                       <span className="text-[11px] font-semibold truncate">
                         {drag.task.title}
