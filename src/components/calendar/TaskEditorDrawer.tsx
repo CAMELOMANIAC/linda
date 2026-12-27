@@ -22,11 +22,12 @@ import {
 } from "lucide-react";
 import {
   CODING_AGENT_CLI_PRESETS,
-  MODEL_CATALOG,
   TASK_COLORS,
 } from "@/lib/constants";
+import { ModelSelector } from "@/components/shared/ModelSelector";
 import { tzCronToUtcCron } from "@/lib/cron-utils";
 import { syncGitTokenSecret } from "@/lib/git-token-sync";
+import { isCatalogModel } from "@/lib/model-selection";
 import {
   hasOpenModalDialog,
   resolveTaskDrawerEscapeAction,
@@ -306,10 +307,9 @@ export function TaskEditorDrawer({
       const ca = editingTask.codingAgent;
       const nextManualModelId =
         editingTask.model.provider !== "custom" &&
-        !MODEL_CATALOG.some(
-          (m) =>
-            m.provider === editingTask.model.provider &&
-            m.modelId === editingTask.model.modelId
+        !isCatalogModel(
+          editingTask.model.provider,
+          editingTask.model.modelId
         );
       const nextExecutionMode: ExecutionMode =
         editingTask.model.provider === "custom"
@@ -441,10 +441,9 @@ export function TaskEditorDrawer({
           : null;
       const defaultManualModelId =
         config.defaultModel.provider !== "custom" &&
-        !MODEL_CATALOG.some(
-          (m) =>
-            m.provider === config.defaultModel.provider &&
-            m.modelId === config.defaultModel.modelId
+        !isCatalogModel(
+          config.defaultModel.provider,
+          config.defaultModel.modelId
         );
 
       initialDraft = {
@@ -1001,30 +1000,6 @@ export function TaskEditorDrawer({
     onClose();
   };
 
-  const handleModelSelect = (value: string) => {
-    if (value.startsWith("custom::")) {
-      const epId = value.slice("custom::".length);
-      setProvider("custom");
-      setCustomEndpointId(epId);
-      setManualModelId(false);
-      setExecutionMode("realtime");
-      setWebSearch(false);
-      return;
-    }
-    if (value.startsWith("custom_id::")) {
-      const prov = value.slice("custom_id::".length) as AiProvider;
-      setProvider(prov);
-      setCustomEndpointId(null);
-      setManualModelId(true);
-      return;
-    }
-    const [prov, mId] = value.split("::");
-    setProvider(prov as AiProvider);
-    setModelId(mId);
-    setCustomEndpointId(null);
-    setManualModelId(false);
-  };
-
   return (
     <div className="fixed inset-0 z-40 flex justify-end">
       <div
@@ -1399,67 +1374,27 @@ export function TaskEditorDrawer({
                 </label>
               </div>
 
-              <select
-                value={
-                  provider === "custom" && customEndpointId
-                    ? `custom::${customEndpointId}`
-                    : manualModelId ||
-                        !MODEL_CATALOG.some(
-                          (m) => m.provider === provider && m.modelId === modelId
-                        )
-                      ? `custom_id::${provider}`
-                      : `${provider}::${modelId}`
-                }
-                onChange={(e) => handleModelSelect(e.target.value)}
-                className="w-full rounded-xl border linda-border linda-panel px-3 py-2.5 text-xs font-medium outline-none focus:border-indigo-500"
-              >
-                {MODEL_CATALOG.map((m) => (
-                  <option
-                    key={`${m.provider}::${m.modelId}`}
-                    value={`${m.provider}::${m.modelId}`}
-                  >
-                    {m.label} ({m.provider}){m.badge ? ` — ${m.badge}` : ""}
-                  </option>
-                ))}
-                {(config.customEndpoints || []).map((ep) => (
-                  <option key={`custom::${ep.id}`} value={`custom::${ep.id}`}>
-                    [커스텀] {ep.name} ({ep.baseUrl})
-                  </option>
-                ))}
-                <option value="custom_id::gemini">
-                  [직접 입력] Gemini 모델 ID...
-                </option>
-                <option value="custom_id::openai">
-                  [직접 입력] OpenAI 모델 ID...
-                </option>
-                <option value="custom_id::anthropic">
-                  [직접 입력] Anthropic 모델 ID...
-                </option>
-              </select>
-
-              {provider === "custom" || manualModelId ? (
-                <div>
-                  <label className="block text-[11px] linda-muted mb-1">
-                    {provider === "custom"
-                      ? "커스텀 모델 ID (예: anthropic/claude-sonnet-4, qwen2.5-72b)"
-                      : `${provider} 모델 ID 직접 입력`}
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={modelId}
-                    onChange={(e) => setModelId(e.target.value)}
-                    placeholder={
-                      provider === "gemini"
-                        ? "예: gemini-2.5-pro"
-                        : provider === "openai"
-                          ? "예: gpt-4.1"
-                          : "예: claude-sonnet-4-5"
-                    }
-                    className="w-full rounded-lg border linda-border bg-transparent px-3 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
-                  />
-                </div>
-              ) : null}
+              <ModelSelector
+                provider={provider}
+                modelId={modelId}
+                customEndpointId={customEndpointId}
+                isManual={manualModelId}
+                manualMode="per-provider"
+                customEndpoints={config.customEndpoints}
+                onProviderChange={setProvider}
+                onModelIdChange={setModelId}
+                onCustomEndpointIdChange={setCustomEndpointId}
+                onManualChange={setManualModelId}
+                onSelectCustomEndpoint={() => {
+                  setExecutionMode("realtime");
+                  setWebSearch(false);
+                }}
+                showManualLabel
+                requiredManualInput
+                manualOptionSuffix="..."
+                selectClassName="w-full rounded-xl border linda-border linda-panel px-3 py-2.5 text-xs font-medium outline-none focus:border-indigo-500"
+                inputClassName="w-full rounded-lg border linda-border bg-transparent px-3 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
+              />
 
               <div className="space-y-1.5">
                 <div className="grid grid-cols-2 gap-1 rounded-lg border linda-border linda-elevated p-1">

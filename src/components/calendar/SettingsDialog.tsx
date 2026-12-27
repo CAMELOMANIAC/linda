@@ -23,12 +23,13 @@ import {
   validateWebhookUrl,
   verifySecret,
 } from "@/lib/client-secrets";
+import { ModelSelector } from "@/components/shared/ModelSelector";
 import {
-  MODEL_CATALOG,
   STANDARD_SECRETS,
   TIMEZONE_OPTIONS,
 } from "@/lib/constants";
 import { syncGitTokenSecret } from "@/lib/git-token-sync";
+import { isCatalogModel } from "@/lib/model-selection";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import type { RepoDescriptor } from "@/lib/providers/types";
 import type { AiProvider, LindaConfig, LogEntry } from "@/lib/schemas";
@@ -139,10 +140,9 @@ export function SettingsDialog({
       setDefaultModelId(config.defaultModel.modelId);
       setManualDefaultModel(
         config.defaultModel.provider === "custom" ||
-          !MODEL_CATALOG.some(
-            (m) =>
-              m.provider === config.defaultModel.provider &&
-              m.modelId === config.defaultModel.modelId
+          !isCatalogModel(
+            config.defaultModel.provider,
+            config.defaultModel.modelId
           )
       );
       setTimezone(config.timezone);
@@ -741,64 +741,16 @@ export function SettingsDialog({
                 <label className="block text-xs font-semibold">
                   기본 AI 모델
                 </label>
-                <select
-                  value={
-                    manualDefaultModel ||
-                    defaultProvider === "custom" ||
-                    !MODEL_CATALOG.some(
-                      (m) =>
-                        m.provider === defaultProvider &&
-                        m.modelId === defaultModelId
-                    )
-                      ? "__manual__"
-                      : `${defaultProvider}::${defaultModelId}`
-                  }
-                  onChange={(e) => {
-                    if (e.target.value === "__manual__") {
-                      setManualDefaultModel(true);
-                    } else {
-                      const [prov, mId] = e.target.value.split("::");
-                      setDefaultProvider(prov as AiProvider);
-                      setDefaultModelId(mId);
-                      setManualDefaultModel(false);
-                    }
-                  }}
-                  className="w-full rounded-xl border linda-border linda-panel px-3 py-2.5 text-sm outline-none focus:border-indigo-500"
-                >
-                  {MODEL_CATALOG.map((m) => (
-                    <option
-                      key={`${m.provider}::${m.modelId}`}
-                      value={`${m.provider}::${m.modelId}`}
-                    >
-                      {m.label} ({m.provider})
-                      {m.badge ? ` — ${m.badge}` : ""}
-                    </option>
-                  ))}
-                  <option value="__manual__">직접 입력...</option>
-                </select>
-                {manualDefaultModel || defaultProvider === "custom" ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <select
-                      value={defaultProvider}
-                      onChange={(e) =>
-                        setDefaultProvider(e.target.value as AiProvider)
-                      }
-                      className="rounded-lg border linda-border linda-panel px-3 py-2 text-xs outline-none focus:border-indigo-500"
-                    >
-                      <option value="gemini">Gemini</option>
-                      <option value="openai">OpenAI</option>
-                      <option value="anthropic">Anthropic</option>
-                      <option value="custom">커스텀 LLM</option>
-                    </select>
-                    <input
-                      type="text"
-                      value={defaultModelId}
-                      onChange={(e) => setDefaultModelId(e.target.value)}
-                      placeholder="모델 ID (예: gemini-2.5-pro)"
-                      className="sm:col-span-2 rounded-lg border linda-border linda-panel px-3 py-2 text-xs font-mono outline-none focus:border-indigo-500"
-                    />
-                  </div>
-                ) : null}
+                <ModelSelector
+                  provider={defaultProvider}
+                  modelId={defaultModelId}
+                  isManual={manualDefaultModel}
+                  manualMode="single"
+                  onProviderChange={setDefaultProvider}
+                  onModelIdChange={setDefaultModelId}
+                  onManualChange={setManualDefaultModel}
+                  selectClassName="w-full rounded-xl border linda-border linda-panel px-3 py-2.5 text-sm outline-none focus:border-indigo-500"
+                />
                 <p className="text-[11px] linda-muted">
                   새 작업 생성 및 온보딩 시 기본으로 선택되는 모델입니다.
                 </p>
