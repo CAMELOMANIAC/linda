@@ -2217,6 +2217,31 @@ function extractIssueDraft(markdown, fallbackTitle, skipMarker, titlePrefix) {
   return { skip: false, title, body };
 }
 
+function parseTrustedGitLabOrigin() {
+  const rawTrusted = (
+    process.env.LINDA_GITLAB_BASE_URL ||
+    process.env.CI_SERVER_URL ||
+    "https://gitlab.com"
+  ).trim();
+  let parsed;
+  try {
+    parsed = new URL(rawTrusted);
+  } catch {
+    throw new Error("유효하지 않은 GitLab 기본 URL(LINDA_GITLAB_BASE_URL / CI_SERVER_URL)입니다.");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("신뢰할 수 있는 GitLab 기본 URL은 https:// 스킴이어야 합니다.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("GitLab 기본 URL에 인증 정보를 포함할 수 없습니다.");
+  }
+  const basePath = parsed.pathname.replace(/\\/+$/, "");
+  return {
+    origin: parsed.origin,
+    baseUrl: \`\${parsed.origin}\${basePath}\`,
+  };
+}
+
 function resolveGitBaseAndToken(provider, baseUrlOverride) {
   const normalized = provider === "gitlab" ? "gitlab" : "github";
   if (normalized === "github") {
@@ -2226,15 +2251,36 @@ function resolveGitBaseAndToken(provider, baseUrlOverride) {
       token: process.env.LINDA_GIT_TOKEN || process.env.GITHUB_TOKEN || "",
     };
   }
-  const glBase = (
-    baseUrlOverride ||
-    process.env.LINDA_GITLAB_BASE_URL ||
-    process.env.CI_SERVER_URL ||
-    "https://gitlab.com"
-  ).replace(/\\/+$/, "");
+  const trusted = parseTrustedGitLabOrigin();
+  const trimmedOverride = typeof baseUrlOverride === "string" ? baseUrlOverride.trim() : "";
+  if (!trimmedOverride) {
+    return {
+      provider: "gitlab",
+      apiBase: trusted.baseUrl,
+      token: process.env.LINDA_GIT_TOKEN || "",
+    };
+  }
+  let parsedOverride;
+  try {
+    parsedOverride = new URL(trimmedOverride);
+  } catch {
+    throw new Error("유효하지 않은 GitLab baseUrl 형식입니다.");
+  }
+  if (parsedOverride.protocol !== "https:") {
+    throw new Error("보안 정책상 GitLab baseUrl은 https:// 스킴만 허용됩니다.");
+  }
+  if (parsedOverride.username || parsedOverride.password) {
+    throw new Error("보안 정책상 GitLab baseUrl에 인증 정보를 포함할 수 없습니다.");
+  }
+  if (parsedOverride.origin !== trusted.origin) {
+    throw new Error(
+      \`보안 정책상 신뢰된 GitLab 오리진(\${trusted.origin})과 일치하지 않는 baseUrl(\${parsedOverride.origin})에는 토큰을 전송할 수 없습니다.\`
+    );
+  }
+  const overridePath = parsedOverride.pathname.replace(/\\/+$/, "");
   return {
     provider: "gitlab",
-    apiBase: glBase,
+    apiBase: \`\${parsedOverride.origin}\${overridePath}\`,
     token: process.env.LINDA_GIT_TOKEN || "",
   };
 }
@@ -2288,7 +2334,16 @@ async function runCreateIssueActions({ task, status, resultText, secretValues })
     const labels = Array.isArray(action.labels)
       ? action.labels.map((l) => String(l).trim()).filter(Boolean).slice(0, 10)
       : [];
-    const { provider, apiBase, token } = resolveGitBaseAndToken(action.provider, action.baseUrl);
+    let resolvedGit;
+    try {
+      resolvedGit = resolveGitBaseAndToken(action.provider, action.baseUrl);
+    } catch (err) {
+      warnings.push(
+        maskSecrets(\`자동 이슈 생성 실패(\${repo}): \${err?.message || err}\`, secretValues)
+      );
+      continue;
+    }
+    const { provider, apiBase, token } = resolvedGit;
     if (!token) {
       warnings.push(
         \`자동 이슈 생성 실패(\${repo}): \${provider === "gitlab" ? "LINDA_GIT_TOKEN" : "LINDA_GIT_TOKEN 또는 GITHUB_TOKEN"} 시크릿이 없습니다.\`
@@ -2472,10 +2527,10 @@ async function runCreateIssueActions({ task, status, resultText, secretValues })
 
 async function postLinkedIssueComment(linkedIssue, body, baseUrlOverride, secretValues) {
   if (!linkedIssue || !linkedIssue.repo || !linkedIssue.number) return;
-  const { provider, apiBase, token } = resolveGitBaseAndToken(linkedIssue.provider, baseUrlOverride);
-  if (!token) return;
-  const headers = buildGitApiHeaders(provider, token);
   try {
+    const { provider, apiBase, token } = resolveGitBaseAndToken(linkedIssue.provider, baseUrlOverride);
+    if (!token) return;
+    const headers = buildGitApiHeaders(provider, token);
     if (provider === "github") {
       await fetch(
         \`\${apiBase}/repos/\${linkedIssue.repo}/issues/\${linkedIssue.number}/comments\`,
@@ -2626,21 +2681,40 @@ function buildCloneUrl(provider, targetRepo, apiBase) {
   if (provider === "github") {
     return \`https://github.com/\${targetRepo}.git\`;
   }
-  let host = "gitlab.com";
-  let protocol = "https:";
+  let parsed;
   try {
-    const parsed = new URL(apiBase);
-    host = parsed.host;
-    protocol = parsed.protocol;
+    parsed = new URL(apiBase);
   } catch {
-    // Keep defaults
+    throw new Error("유효하지 않은 GitLab 저장소 URL입니다.");
   }
-  return \`\${protocol}//\${host}/\${targetRepo}.git\`;
+  if (parsed.protocol !== "https:") {
+    throw new Error("보안 정책상 GitLab 저장소 clone URL은 https:// 스킴만 허용됩니다.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("보안 정책상 GitLab 저장소 URL에 인증 정보를 포함할 수 없습니다.");
+  }
+  const basePath = parsed.pathname.replace(/\\/+$/, "");
+  return \`https://\${parsed.host}\${basePath}/\${targetRepo}.git\`;
 }
 
 function buildGitHttpAuthArgs(provider, cloneUrl, token) {
   if (!token || !/^https?:\\/\\//i.test(String(cloneUrl || ""))) {
     return { args: [], secretValue: null };
+  }
+  if (provider === "gitlab" && !process.env.LINDA_GIT_CLONE_BASE_URL?.trim()) {
+    let parsed;
+    try {
+      parsed = new URL(cloneUrl);
+    } catch {
+      return { args: [], secretValue: null };
+    }
+    if (parsed.protocol !== "https:") {
+      return { args: [], secretValue: null };
+    }
+    const trusted = parseTrustedGitLabOrigin();
+    if (parsed.origin !== trusted.origin) {
+      return { args: [], secretValue: null };
+    }
   }
   const username = provider === "github" ? "x-access-token" : "oauth2";
   const basic = Buffer.from(\`\${username}:\${token}\`, "utf8").toString("base64");

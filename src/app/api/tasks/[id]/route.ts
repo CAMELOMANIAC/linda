@@ -2,6 +2,10 @@ import { NextResponse } from "next/server";
 import { createProviderFromSession } from "@/lib/providers/factory";
 import { LindaTaskSchema, TASK_ID_REGEX } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
+import {
+  assertSafeTaskAutomationUrls,
+  UnsafeOutboundUrlError,
+} from "@/lib/url-guard";
 
 export async function PUT(
   request: Request,
@@ -47,9 +51,14 @@ export async function PUT(
       );
     }
 
+    await assertSafeTaskAutomationUrls(parsed.data);
+
     const saved = await provider.upsertTask(session.repo, parsed.data, prevTask);
     return NextResponse.json({ task: saved });
   } catch (err) {
+    if (err instanceof UnsafeOutboundUrlError) {
+      return NextResponse.json({ error: err.message }, { status: 400 });
+    }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "작업 수정 실패" },
       { status: 500 }

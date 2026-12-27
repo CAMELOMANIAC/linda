@@ -422,7 +422,7 @@ describe("FEAT-01: auto create_issue & headless coding_agent", () => {
       LINDA_WEBHOOK_URL: "https://hooks.example.test/canary-webhook",
     };
     const SELECTED_LLM_KEY = "sk-ant-canary-selected-cli-key";
-    const expectedBasicAuth = `Basic ${Buffer.from(`oauth2:${CANARY_SECRETS.LINDA_GIT_TOKEN}`).toString("base64")}`;
+    const expectedBasicAuth = `Basic ${Buffer.from(`x-access-token:${CANARY_SECRETS.LINDA_GIT_TOKEN}`).toString("base64")}`;
 
     const { stdout: gitExecPathRaw } = await execFileAsync("git", ["--exec-path"]);
     const gitHttpBackend = path.join(gitExecPathRaw.trim(), "git-http-backend");
@@ -438,9 +438,9 @@ describe("FEAT-01: auto create_issue & headless coding_agent", () => {
         return;
       }
 
-      if (pathname.startsWith("/api/v4/projects/") && req.method === "POST") {
+      if (pathname === "/repos/acme/sec-app/pulls" && req.method === "POST") {
         res.writeHead(201, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ iid: 77, title: "Draft: Sec Test", web_url: "http://127.0.0.1/mr/77" }));
+        res.end(JSON.stringify({ number: 77, title: "Draft: Sec Test", html_url: "http://127.0.0.1/pr/77" }));
         return;
       }
 
@@ -540,10 +540,9 @@ fs.writeFileSync(path.join(process.cwd(), "app.js"), "export const ok = () => tr
           contextSources: [{ type: "url", url: `${gitHttpBase}/untrusted-context.txt` }],
           codingAgent: {
             cli: "claude",
-            provider: "gitlab",
+            provider: "github",
             targetRepo: "acme/sec-app",
             baseBranch: "main",
-            baseUrl: gitHttpBase,
             branchPrefix: "linda/",
             draftPr: true,
             testCommand: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(
@@ -566,6 +565,8 @@ fs.writeFileSync(path.join(process.cwd(), "app.js"), "export const ok = () => tr
             ...process.env,
             PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
             ...CANARY_SECRETS,
+            LINDA_GITHUB_API_BASE: gitHttpBase,
+            LINDA_GIT_CLONE_BASE_URL: gitHttpBase,
             ANTHROPIC_API_KEY: SELECTED_LLM_KEY,
           },
         }
@@ -606,6 +607,7 @@ fs.writeFileSync(path.join(process.cwd(), "app.js"), "export const ok = () => tr
 
       // 5) No plaintext Git token in .git/config, and clone + push used ephemeral HTTP auth
       expect(report.gitConfig).not.toContain(CANARY_SECRETS.LINDA_GIT_TOKEN);
+      expect(report.gitConfig).not.toContain("x-access-token:");
       expect(report.gitConfig).not.toContain("oauth2:");
       expect(authHeadersReceived.length).toBeGreaterThanOrEqual(2);
 
