@@ -18,8 +18,8 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
-  ArrowRight,
   CalendarClock,
   Check,
   CheckCircle2,
@@ -979,15 +979,20 @@ export function TaskDetailView({
               </div>
             </div>
 
-            {/* SECONDARY BOTTOM SECTION: Task Chain Pipeline */}
+            {/* SECONDARY BOTTOM SECTION: Vertical Task Chain Pipeline */}
             <section
               data-testid="detail-chain-pipeline-bottom"
-              className="rounded-2xl border linda-border linda-panel p-5 shadow-xs space-y-3"
+              className="rounded-2xl border linda-border linda-panel p-5 shadow-xs space-y-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <GitBranch className="h-4 w-4 text-indigo-500" />
                   <h2 className="text-xs font-semibold">작업 체이닝 파이프라인</h2>
+                  {chain.hasChain ? (
+                    <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                      {chain.orderedTaskIds.length}단계
+                    </span>
+                  ) : null}
                 </div>
                 <span className="text-[11px] linda-muted">
                   {chain.hasChain
@@ -997,7 +1002,11 @@ export function TaskDetailView({
               </div>
 
               {chain.hasChain ? (
-                <div className="flex flex-wrap items-center gap-2 overflow-x-auto pb-1">
+                <div
+                  data-testid="detail-chain-pipeline-vertical"
+                  data-orientation="vertical"
+                  className="flex flex-col"
+                >
                   {chain.orderedTaskIds.map((nodeId, idx) => {
                     const nodeTask = taskMap.get(nodeId);
                     if (!nodeTask) return null;
@@ -1020,11 +1029,13 @@ export function TaskDetailView({
                     const handoff = hasEdgeToNext
                       ? getHandoffInfo(nodeId, allLogs, selectedDateKey)
                       : null;
+                    const handoffFileName = handoff ? `${nodeId}.md` : null;
 
                     return (
-                      <div key={nodeId} className="flex items-center gap-2 shrink-0">
+                      <div key={nodeId} className="flex flex-col">
                         <button
                           type="button"
+                          data-testid={`chain-pipeline-node-${nodeId}`}
                           onClick={() =>
                             onSelectTaskAndLog(
                               nodeId,
@@ -1032,67 +1043,120 @@ export function TaskDetailView({
                               selectedDateKey
                             )
                           }
-                          className={`flex flex-col rounded-xl border px-3.5 py-2.5 text-left transition cursor-pointer min-w-[170px] max-w-[220px] ${
+                          className={`flex w-full items-center justify-between gap-3 rounded-xl border px-4 py-3 text-left transition cursor-pointer ${
                             isCurrent
                               ? "border-indigo-500 bg-indigo-500/10 ring-1 ring-indigo-500/30"
-                              : "linda-border linda-elevated hover:border-indigo-500/50"
+                              : "linda-border linda-elevated hover:border-indigo-500/50 hover:bg-[var(--surface-panel)]"
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5 min-w-0">
-                              <span
-                                className="h-2 w-2 shrink-0 rounded-full"
-                                style={{ backgroundColor: nodeTask.color }}
-                              />
-                              <span className="text-xs font-semibold truncate">
-                                {nodeTask.title}
-                              </span>
-                            </span>
+                          <div className="flex items-center gap-3 min-w-0">
                             <span
-                              className={`rounded-full px-1.5 py-0.2 text-[9px] font-semibold shrink-0 ${
+                              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold ${
                                 isCurrent
                                   ? "bg-indigo-600 text-white"
-                                  : isUpstream
-                                    ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                                    : isDownstream
-                                      ? "bg-sky-500/15 text-sky-600 dark:text-sky-400"
-                                      : "linda-panel linda-muted"
+                                  : "border linda-border linda-panel linda-secondary"
                               }`}
                             >
-                              {isCurrent
-                                ? "현재"
-                                : isUpstream
-                                  ? "선행"
-                                  : isDownstream
-                                    ? "후속"
-                                    : `#${idx + 1}`}
+                              {idx + 1}
                             </span>
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full"
+                              style={{ backgroundColor: nodeTask.color }}
+                            />
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-xs sm:text-sm font-semibold">
+                                  {nodeTask.title}
+                                </span>
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold shrink-0 ${
+                                    isCurrent
+                                      ? "bg-indigo-600 text-white"
+                                      : isUpstream
+                                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                        : isDownstream
+                                          ? "bg-sky-500/15 text-sky-600 dark:text-sky-400"
+                                          : "linda-panel linda-muted"
+                                  }`}
+                                >
+                                  {isCurrent
+                                    ? "현재 작업"
+                                    : isUpstream
+                                      ? "선행"
+                                      : isDownstream
+                                        ? "후속"
+                                        : `#${idx + 1}`}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono linda-muted">
+                                <span>@{nodeTask.id}</span>
+                                <span>·</span>
+                                <span>{nodeTask.model.modelId}</span>
+                                {latestNodeLog ? (
+                                  <>
+                                    <span>·</span>
+                                    <span>
+                                      {format(new Date(latestNodeLog.startedAt), "MM/dd HH:mm")}
+                                    </span>
+                                  </>
+                                ) : null}
+                              </div>
+                            </div>
                           </div>
-                          <div className="mt-1 flex items-center justify-between gap-2 text-[10px] font-mono linda-muted">
-                            <span className="truncate">{nodeTask.model.modelId}</span>
+
+                          <div className="flex items-center gap-2 shrink-0">
                             {latestNodeLog ? (
                               <span
-                                className={
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
                                   latestNodeLog.status === "failure"
-                                    ? "text-rose-500"
-                                    : "text-emerald-500"
-                                }
+                                    ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                                    : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                }`}
                               >
+                                {latestNodeLog.status === "failure" ? (
+                                  <XCircle className="h-3 w-3" />
+                                ) : (
+                                  <CheckCircle2 className="h-3 w-3" />
+                                )}
                                 {latestNodeLog.status === "failure" ? "실패" : "성공"}
                               </span>
                             ) : (
-                              <span>대기</span>
+                              <span className="inline-flex items-center gap-1 rounded-full linda-panel border linda-border px-2 py-0.5 text-[10px] font-medium linda-muted">
+                                <Clock className="h-3 w-3" />
+                                대기
+                              </span>
                             )}
+                            {!isCurrent ? (
+                              <ChevronRight className="h-4 w-4 linda-muted" />
+                            ) : null}
                           </div>
                         </button>
 
-                        {handoff ? (
-                          <div className="flex items-center gap-1 shrink-0">
-                            <span className="rounded-full border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
-                              {handoff.badgeLabel}
+                        {handoff && handoffFileName ? (
+                          <div
+                            data-testid={`chain-pipeline-handoff-${nodeId}`}
+                            className="flex items-center gap-2.5 pl-[27px] py-1.5"
+                          >
+                            <div className="flex flex-col items-center">
+                              <div className="h-2.5 w-0.5 bg-indigo-500/40" />
+                              <ArrowDown className="h-3.5 w-3.5 text-indigo-500 -my-0.5 shrink-0" />
+                              <div className="h-2.5 w-0.5 bg-indigo-500/40" />
+                            </div>
+                            <span
+                              title={handoff.outputPath || handoffFileName}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-indigo-600 dark:text-indigo-300"
+                            >
+                              <FileText className="h-3 w-3 shrink-0" />
+                              {handoffFileName}
                             </span>
-                            <ArrowRight className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                            {handoff.outputPath ? (
+                              <span className="hidden sm:inline text-[10px] font-mono linda-muted truncate">
+                                {handoff.outputPath}
+                              </span>
+                            ) : null}
                           </div>
+                        ) : idx < chain.orderedTaskIds.length - 1 ? (
+                          <div className="h-2" />
                         ) : null}
                       </div>
                     );
