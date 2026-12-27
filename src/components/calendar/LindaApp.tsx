@@ -16,6 +16,7 @@ import {
 } from "date-fns";
 import { ko } from "date-fns/locale";
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowUpCircle,
   CalendarClock,
@@ -34,6 +35,7 @@ import { buildChainGraph, getConnectedChain } from "@/lib/chain-utils";
 import { getZonedDateKey, rescheduleTaskCron } from "@/lib/cron-utils";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import {
+  canShowOnboarding,
   computeOnboardingProgress,
   getOnboardingStorageKey,
   readOnboardingPrefs,
@@ -56,6 +58,8 @@ import {
   rollbackCreatedTask,
   rollbackDeletedTask,
   rollbackUpdatedTask,
+  toWorkspaceLoadError,
+  type WorkspaceLoadError,
 } from "@/lib/optimistic-tasks";
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "@/lib/schemas";
@@ -120,6 +124,12 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   );
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const hasLoadedOnceRef = useRef(false);
+  hasLoadedOnceRef.current = hasLoadedOnce;
+  const [loadError, setLoadError] = useState<WorkspaceLoadError | null>(null);
+  const [pollingWarning, setPollingWarning] = useState<string | null>(null);
+  const pollFailureCountRef = useRef(0);
   const [syncingTaskIds, setSyncingTaskIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -294,7 +304,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             );
             addToastRef.current(
               "error",
-              meta?.errorMessage || error.message || "작업 삭제에 실패했습니다."
+              error.message || meta?.errorMessage || "작업 삭제에 실패했습니다."
             );
           },
           onLocalCancel: (_optimisticId, meta) => {
@@ -326,7 +336,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const fetchLogs = useCallback(
     async (
       months: string = monthsParamRef.current,
-      options?: { silent?: boolean }
+      options?: { silent?: boolean; isPoll?: boolean }
     ) => {
       const reqId = ++logsRequestIdRef.current;
       try {
@@ -335,8 +345,19 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         setLogs(logsData.logs);
         setActiveRuns(logsData.activeRuns);
         setPendingBatches(logsData.pendingBatches);
+        pollFailureCountRef.current = 0;
+        setPollingWarning(null);
       } catch (err) {
-        if (!options?.silent) {
+        if (options?.isPoll) {
+          pollFailureCountRef.current += 1;
+          if (pollFailureCountRef.current >= 2) {
+            setPollingWarning(
+              err instanceof Error
+                ? err.message
+                : "실행 상태 자동 갱신에 실패했습니다."
+            );
+          }
+        } else if (!options?.silent) {
           addToast(
             "error",
             err instanceof Error ? err.message : "실행 이력 로딩 실패"
@@ -371,17 +392,20 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         if (Array.isArray(workspace.secretNames)) {
           setSecretNames(workspace.secretNames);
         }
+        setHasLoadedOnce(true);
+        setLoadError(null);
+        pollFailureCountRef.current = 0;
+        setPollingWarning(null);
       } catch (err) {
-        addToast(
-          "error",
-          err instanceof Error ? err.message : "데이터 로딩 실패"
+        setLoadError(
+          toWorkspaceLoadError(err, "워크스페이스 데이터를 불러오지 못했습니다.")
         );
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [addToast, getMutationQueue]
+    [getMutationQueue]
   );
 
   useEffect(() => {
@@ -392,13 +416,20 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     }
     if (prevMonthsParamRef.current !== monthsParam) {
       prevMonthsParamRef.current = monthsParam;
-      void fetchLogs(monthsParam);
+      if (hasLoadedOnceRef.current) {
+        void fetchLogs(monthsParam);
+      }
     }
   }, [monthsParam, fetchAll, fetchLogs]);
 
   // Read onboarding prefs and auto-open wizard once for real repos missing key or first task
   useEffect(() => {
-    if (loading || autoPromptedRef.current) return;
+    if (
+      !canShowOnboarding({ loading, hasLoadedOnce, loadError }) ||
+      autoPromptedRef.current
+    ) {
+      return;
+    }
     autoPromptedRef.current = true;
     const prefs = readOnboardingPrefs(storageKey);
     setChecklistDismissed(prefs.checklistDismissed);
@@ -412,6 +443,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     }
   }, [
     loading,
+    hasLoadedOnce,
+    loadError,
     isDemo,
     storageKey,
     onboardingProgress.hasAiKey,
@@ -420,9 +453,13 @@ export function LindaApp({ initialSession }: LindaAppProps) {
 
   // Poll logs every 10s when CI runs are active
   useEffect(() => {
-    if (activeRuns.length === 0) return;
+    if (activeRuns.length === 0) {
+      pollFailureCountRef.current = 0;
+      setPollingWarning(null);
+      return;
+    }
     const id = setInterval(() => {
-      void fetchLogs(monthsParam, { silent: true });
+      void fetchLogs(monthsParam, { silent: true, isPoll: true });
     }, 10_000);
     return () => clearInterval(id);
   }, [activeRuns.length, monthsParam, fetchLogs]);
@@ -650,11 +687,18 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const handleConnectRealRepo = async () => {
     setConnectingRealRepo(true);
     try {
-      await fetch("/api/auth/logout", { method: "POST" });
+      const res = await fetch("/api/auth/logout", { method: "POST" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "로그아웃에 실패했습니다.");
+      }
       router.refresh();
-    } catch {
+    } catch (err) {
       setConnectingRealRepo(false);
-      addToast("error", "로그아웃에 실패했습니다.");
+      addToast(
+        "error",
+        err instanceof Error ? err.message : "로그아웃에 실패했습니다."
+      );
     }
   };
 
@@ -735,6 +779,23 @@ export function LindaApp({ initialSession }: LindaAppProps) {
 
   const handleSelectCalendarItem = useCallback((item: SelectedCalendarItem) => {
     setSelectedCalendarItem(item);
+  }, []);
+
+  const handleSelectDayToWeek = useCallback((dt: Date) => {
+    setSelectedDate(dt);
+    setViewMode("week");
+  }, []);
+
+  const handleAddTaskOnDate = useCallback((dt: Date) => {
+    setEditingTask(null);
+    setInitialSlotDate(dt);
+    setEditorOpen(true);
+  }, []);
+
+  const handleEditTask = useCallback((task: LindaTask) => {
+    setEditingTask(task);
+    setInitialSlotDate(null);
+    setEditorOpen(true);
   }, []);
 
   const handleSelectChainTask = useCallback(
@@ -1034,8 +1095,88 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         </div>
       ) : null}
 
+      {/* Persistent refresh failure warning bar (when existing data is already loaded) */}
+      {hasLoadedOnce && loadError ? (
+        <div
+          role="alert"
+          data-testid="workspace-refresh-error-bar"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/35 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="break-words">
+              {loadError.status === 401
+                ? "세션이 만료되어 최신 데이터를 동기화하지 못했습니다."
+                : "워크스페이스 동기화에 실패했습니다."}{" "}
+              <code className="font-mono text-[11px] opacity-90">
+                {loadError.status ? `HTTP ${loadError.status} · ` : ""}
+                {loadError.endpoint ? `${loadError.endpoint} · ` : ""}
+                {loadError.message}
+              </code>
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => fetchAll(false)}
+              className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-500 disabled:opacity-60 cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`}
+              />
+              다시 시도
+            </button>
+            {loadError.status === 401 ? (
+              <button
+                type="button"
+                disabled={connectingRealRepo}
+                onClick={handleConnectRealRepo}
+                className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/15 disabled:opacity-60 cursor-pointer"
+              >
+                {connectingRealRepo ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <GitBranch className="h-3 w-3" />
+                )}
+                저장소 다시 연결
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Subtle active-run polling warning bar */}
+      {pollingWarning && !loadError ? (
+        <div
+          role="status"
+          data-testid="polling-warning-bar"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">
+              실행 상태 자동 갱신이 일시적으로 지연되고 있습니다 ({pollingWarning})
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              void fetchLogs(monthsParamRef.current, { isPoll: true })
+            }
+            className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 px-2.5 py-0.5 text-[11px] font-medium hover:bg-amber-500/15 cursor-pointer shrink-0"
+          >
+            <RefreshCw className="h-3 w-3" />
+            다시 시도
+          </button>
+        </div>
+      ) : null}
+
       {/* Mobile compact onboarding banner */}
-      {!isDemo && !loading && !checklistDismissed && !onboardingProgress.allCoreDone ? (
+      {!isDemo &&
+      canShowOnboarding({ loading, hasLoadedOnce, loadError }) &&
+      !checklistDismissed &&
+      !onboardingProgress.allCoreDone ? (
         <div className="flex lg:hidden items-center justify-between gap-2 border-b border-indigo-500/25 bg-indigo-500/10 px-4 py-2 text-xs">
           <span className="flex items-center gap-1.5 font-medium text-indigo-700 dark:text-indigo-300">
             <Sparkles className="h-3.5 w-3.5 shrink-0" />
@@ -1159,11 +1300,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           onRunNow={async (taskId) => {
             await handleRunNow(taskId).catch(() => {});
           }}
-          onEditTask={(task) => {
-            setEditingTask(task);
-            setInitialSlotDate(null);
-            setEditorOpen(true);
-          }}
+          onEditTask={handleEditTask}
         />
       ) : (
         <div className="flex flex-1 min-h-0 overflow-hidden">
@@ -1177,15 +1314,16 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             collectingBatches={collectingBatches}
             onCollectBatches={handleCollectBatches}
             isDemo={isDemo}
+            hasLoadError={Boolean(loadError && !hasLoadedOnce)}
             onboardingProgress={onboardingProgress}
-            showChecklist={!loading && !checklistDismissed && !onboardingProgress.allCoreDone}
+            showChecklist={
+              canShowOnboarding({ loading, hasLoadedOnce, loadError }) &&
+              !checklistDismissed &&
+              !onboardingProgress.allCoreDone
+            }
             onOpenWizard={handleOpenWizard}
             onDismissChecklist={handleDismissChecklist}
-            onEditTask={(task) => {
-              setEditingTask(task);
-              setInitialSlotDate(null);
-              setEditorOpen(true);
-            }}
+            onEditTask={handleEditTask}
             onToggleTask={handleToggleTask}
             onOpenOutput={(log) => {
               const dt = new Date(log.startedAt);
@@ -1205,6 +1343,67 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               <Loader2 className="h-4 w-4 animate-spin" />
               Git 저장소에서 캘린더를 불러오는 중...
             </div>
+          ) : !hasLoadedOnce && loadError ? (
+            <main
+              data-testid="workspace-recovery-card"
+              className="flex flex-1 items-center justify-center p-6 overflow-auto"
+            >
+              <section
+                role="alert"
+                className="w-full max-w-[480px] rounded-2xl border border-rose-500/30 linda-panel p-8 text-center shadow-sm"
+              >
+                <div className="mx-auto mb-5 flex h-12 w-12 items-center justify-center rounded-full border border-rose-500/25 bg-rose-500/10 text-rose-500">
+                  <AlertCircle className="h-6 w-6" />
+                </div>
+                <h2 className="mb-2.5 text-lg font-bold tracking-tight">
+                  {loadError.status === 401
+                    ? "인증 세션이 만료되었습니다"
+                    : "워크스페이스 데이터를 불러오지 못했습니다"}
+                </h2>
+                <p className="mb-5 text-sm leading-relaxed linda-secondary">
+                  {loadError.status === 401
+                    ? "Git 저장소 접근 권한이 만료되었거나 해제되었습니다. 저장소를 다시 연결하거나 다시 시도해 주세요. 초기 설정 마법사는 열리지 않으며, 연결이 복구되면 기존 작업이 그대로 표시됩니다."
+                    : "Git 저장소와 통신하는 중 오류가 발생했습니다. 초기 설정 마법사는 열리지 않으며, 연결이 복구되면 기존 작업이 그대로 표시됩니다."}
+                </p>
+                <div className="mb-6 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3.5 py-2.5 text-left">
+                  <code className="block break-words font-mono text-xs leading-relaxed text-rose-700 dark:text-rose-300">
+                    {loadError.status ? `HTTP ${loadError.status} · ` : ""}
+                    {loadError.endpoint ? `${loadError.endpoint} 요청 실패 · ` : ""}
+                    {loadError.message}
+                  </code>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    disabled={refreshing}
+                    onClick={() => fetchAll(false)}
+                    className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-indigo-500 disabled:opacity-60 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`}
+                    />
+                    다시 시도
+                  </button>
+                  <button
+                    type="button"
+                    disabled={connectingRealRepo}
+                    onClick={handleConnectRealRepo}
+                    className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-semibold transition-colors disabled:opacity-60 cursor-pointer ${
+                      loadError.status === 401
+                        ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
+                        : "linda-border linda-panel linda-secondary hover:bg-[var(--surface-elevated)]"
+                    }`}
+                  >
+                    {connectingRealRepo ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <GitBranch className="h-4 w-4" />
+                    )}
+                    저장소 다시 연결
+                  </button>
+                </div>
+              </section>
+            </main>
           ) : viewMode === "agenda" ? (
             <AgendaView
               selectedDate={selectedDate}
@@ -1212,11 +1411,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               tasks={tasks}
               syncingTaskIds={syncingTaskIds}
               logs={logs}
-              onEditTask={(task) => {
-                setEditingTask(task);
-                setInitialSlotDate(null);
-                setEditorOpen(true);
-              }}
+              onEditTask={handleEditTask}
               onOpenOutput={setViewingLog}
             />
           ) : viewMode === "month" ? (
@@ -1234,15 +1429,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               chainEdges={calendarChainEdges}
               subtleChainMode={calendarSubtleChainMode}
               layoutVersion={selectedCalendarItem ? "preview-open" : "preview-closed"}
-              onSelectDayToWeek={(dt) => {
-                setSelectedDate(dt);
-                setViewMode("week");
-              }}
-              onAddTaskOnDate={(dt) => {
-                setEditingTask(null);
-                setInitialSlotDate(dt);
-                setEditorOpen(true);
-              }}
+              onSelectDayToWeek={handleSelectDayToWeek}
+              onAddTaskOnDate={handleAddTaskOnDate}
               onSelectCalendarItem={handleSelectCalendarItem}
             />
           ) : (
@@ -1260,11 +1448,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               chainEdges={calendarChainEdges}
               subtleChainMode={calendarSubtleChainMode}
               layoutVersion={selectedCalendarItem ? "preview-open" : "preview-closed"}
-              onSlotClick={(dt) => {
-                setEditingTask(null);
-                setInitialSlotDate(dt);
-                setEditorOpen(true);
-              }}
+              onSlotClick={handleAddTaskOnDate}
               onSelectCalendarItem={handleSelectCalendarItem}
               onRescheduleTask={handleRescheduleTask}
             />
@@ -1286,11 +1470,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               onRunNow={async (taskId) => {
                 await handleRunNow(taskId).catch(() => {});
               }}
-              onEditTask={(task) => {
-                setEditingTask(task);
-                setInitialSlotDate(null);
-                setEditorOpen(true);
-              }}
+              onEditTask={handleEditTask}
               onDeleteTask={handleDeleteTask}
             />
           ) : null}

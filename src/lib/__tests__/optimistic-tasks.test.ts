@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   TaskMutationQueue,
+  WorkspaceFetchError,
   applyOptimisticCreate,
   applyOptimisticDelete,
   applyOptimisticUpdate,
@@ -16,6 +17,7 @@ import {
   rollbackCreatedTask,
   rollbackDeletedTask,
   rollbackUpdatedTask,
+  toWorkspaceLoadError,
   type PendingTaskMutation,
 } from "../optimistic-tasks";
 import { TASK_ID_REGEX, type LindaTask } from "../schemas";
@@ -138,6 +140,97 @@ describe("partial fetchWorkspaceLogs vs fetchFullWorkspace", () => {
     ]);
     expect(workspace.tasks).toEqual([serverTask]);
     expect(workspace.secretNames).toEqual(["LINDA_GEMINI_API_KEY"]);
+  });
+
+  it("fetchFullWorkspace throws WorkspaceFetchError with parsed server detail and HTTP status on /api/tasks 401/500", async () => {
+    const mock401 = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/tasks") {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ logs: [], activeRuns: [], pendingBatches: [], names: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await expect(fetchFullWorkspace("2026-04", mock401)).rejects.toMatchObject({
+      name: "WorkspaceFetchError",
+      message: "Unauthorized",
+      status: 401,
+      endpoint: "/api/tasks",
+    });
+
+    const mock500 = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/tasks") {
+        return new Response(JSON.stringify({ error: "GitHub API 일시적 응답 지연" }), { status: 500 });
+      }
+      return new Response(JSON.stringify({ logs: [], activeRuns: [], pendingBatches: [], names: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await expect(fetchFullWorkspace("2026-04", mock500)).rejects.toMatchObject({
+      name: "WorkspaceFetchError",
+      message: "GitHub API 일시적 응답 지연",
+      status: 500,
+      endpoint: "/api/tasks",
+    });
+  });
+
+  it("fetchFullWorkspace reports non-OK /api/secrets explicitly instead of coercing to empty", async () => {
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/tasks") {
+        return new Response(JSON.stringify({ tasks: [] }), { status: 200 });
+      }
+      if (url.startsWith("/api/logs")) {
+        return new Response(
+          JSON.stringify({ logs: [], activeRuns: [], pendingBatches: [] }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/secrets") {
+        return new Response(
+          JSON.stringify({ error: "시크릿 권한이 없습니다." }),
+          { status: 500 }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    await expect(fetchFullWorkspace("2026-04", mockFetch)).rejects.toMatchObject({
+      name: "WorkspaceFetchError",
+      message: "시크릿 권한이 없습니다.",
+      status: 500,
+      endpoint: "/api/secrets",
+    });
+  });
+
+  it("fetchWorkspaceLogs parses JSON error payload and status", async () => {
+    const mockFetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 })
+    ) as unknown as typeof fetch;
+
+    await expect(fetchWorkspaceLogs("2026-04", mockFetch)).rejects.toMatchObject({
+      name: "WorkspaceFetchError",
+      message: "Unauthorized",
+      status: 401,
+      endpoint: "/api/logs",
+    });
+  });
+
+  it("toWorkspaceLoadError normalizes WorkspaceFetchError and network TypeErrors", () => {
+    expect(
+      toWorkspaceLoadError(
+        new WorkspaceFetchError("Session expired", 401, "/api/tasks")
+      )
+    ).toEqual({
+      message: "Session expired",
+      status: 401,
+      endpoint: "/api/tasks",
+    });
+    expect(toWorkspaceLoadError(new TypeError("Failed to fetch"))).toEqual({
+      message: "Failed to fetch",
+      status: null,
+    });
   });
 });
 

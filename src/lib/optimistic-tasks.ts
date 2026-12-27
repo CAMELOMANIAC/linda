@@ -864,6 +864,62 @@ export class TaskMutationQueue {
   }
 }
 
+export interface WorkspaceLoadError {
+  message: string;
+  status: number | null;
+  endpoint?: string;
+}
+
+export class WorkspaceFetchError extends Error {
+  readonly status: number | null;
+  readonly endpoint?: string;
+
+  constructor(message: string, status: number | null = null, endpoint?: string) {
+    super(message);
+    this.name = "WorkspaceFetchError";
+    this.status = status;
+    this.endpoint = endpoint;
+  }
+}
+
+export async function parseResponseErrorMessage(
+  res: Response,
+  fallback: string
+): Promise<string> {
+  try {
+    const data = (await res.json()) as { error?: unknown };
+    if (typeof data?.error === "string" && data.error.trim().length > 0) {
+      return data.error.trim();
+    }
+  } catch {
+    // Non-JSON error response; fall back to default message
+  }
+  return fallback;
+}
+
+export function toWorkspaceLoadError(
+  err: unknown,
+  fallback: string = "워크스페이스 데이터를 불러오지 못했습니다."
+): WorkspaceLoadError {
+  if (err instanceof WorkspaceFetchError) {
+    return {
+      message: err.message || fallback,
+      status: err.status,
+      endpoint: err.endpoint,
+    };
+  }
+  if (err instanceof Error) {
+    return {
+      message: err.message || fallback,
+      status: null,
+    };
+  }
+  return {
+    message: fallback,
+    status: null,
+  };
+}
+
 export interface LogsPayload {
   logs: LogEntry[];
   activeRuns: ActiveRunStatus[];
@@ -888,7 +944,11 @@ export async function fetchWorkspaceLogs(
     `/api/logs?months=${encodeURIComponent(monthsParam)}`
   );
   if (!res.ok) {
-    throw new Error("실행 이력을 불러오지 못했습니다.");
+    const message = await parseResponseErrorMessage(
+      res,
+      "실행 이력을 불러오지 못했습니다."
+    );
+    throw new WorkspaceFetchError(message, res.status, "/api/logs");
   }
   const data = await res.json();
   return {
@@ -911,13 +971,31 @@ export async function fetchFullWorkspace(
     fetchImpl(`/api/logs?months=${encodeURIComponent(monthsParam)}`),
     fetchImpl("/api/secrets"),
   ]);
-  if (!tasksRes.ok || !logsRes.ok) {
-    throw new Error("워크스페이스 데이터를 불러오지 못했습니다.");
+  if (!tasksRes.ok) {
+    const message = await parseResponseErrorMessage(
+      tasksRes,
+      "워크스페이스 데이터를 불러오지 못했습니다."
+    );
+    throw new WorkspaceFetchError(message, tasksRes.status, "/api/tasks");
+  }
+  if (!logsRes.ok) {
+    const message = await parseResponseErrorMessage(
+      logsRes,
+      "실행 이력을 불러오지 못했습니다."
+    );
+    throw new WorkspaceFetchError(message, logsRes.status, "/api/logs");
+  }
+  if (!secretsRes.ok) {
+    const message = await parseResponseErrorMessage(
+      secretsRes,
+      "시크릿 목록을 불러오지 못했습니다."
+    );
+    throw new WorkspaceFetchError(message, secretsRes.status, "/api/secrets");
   }
   const [tasksData, logsData, secretsData] = await Promise.all([
     tasksRes.json(),
     logsRes.json(),
-    secretsRes.ok ? secretsRes.json() : Promise.resolve({ names: undefined }),
+    secretsRes.json(),
   ]);
   return {
     config: tasksData.config,
@@ -928,8 +1006,6 @@ export async function fetchFullWorkspace(
     pendingBatches: Array.isArray(logsData.pendingBatches)
       ? logsData.pendingBatches
       : [],
-    secretNames: Array.isArray(secretsData.names)
-      ? secretsData.names
-      : undefined,
+    secretNames: Array.isArray(secretsData.names) ? secretsData.names : [],
   };
 }

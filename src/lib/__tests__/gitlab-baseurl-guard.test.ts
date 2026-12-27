@@ -273,6 +273,13 @@ describe("GitLab automation baseUrl HTTPS & trusted origin guardrails", () => {
         assertSafeTaskAutomationUrls({
           codingAgent: { baseUrl: "https://127.0.0.1:8443" },
         })
+      ).rejects.toThrow(UnsafeOutboundUrlError);
+
+      process.env.LINDA_BLOCK_PRIVATE_URLS = "false";
+      await expect(
+        assertSafeTaskAutomationUrls({
+          codingAgent: { baseUrl: "https://127.0.0.1:8443" },
+        })
       ).resolves.toBeUndefined();
     });
   });

@@ -332,5 +332,76 @@ describe("workspace-store", () => {
         hasRemainingBatchUsage(reader, MOCK_REPO, { getTasks })
       ).resolves.toBe(true);
     });
+
+    it("supports preloaded loadedTasks without calling readDirectoryFiles or listFiles on .linda/tasks", async () => {
+      const batchTask = makeTask({
+        id: "batch-1",
+        enabled: true,
+        status: "active",
+        model: {
+          provider: "openai",
+          modelId: "gpt-4.1-mini",
+          customEndpointId: null,
+          executionMode: "batch",
+          temperature: 0.3,
+          maxTokens: 4096,
+          webSearch: false,
+        },
+      });
+      const { reader, listFiles, readFile } = makeReader(
+        {},
+        { ".linda/pending-batches": [] }
+      );
+      const readDirectoryFiles = vi.fn(async () => []);
+      const batchReader: WorkspaceFileReader = {
+        ...reader,
+        readDirectoryFiles,
+      };
+
+      await expect(
+        hasRemainingBatchUsage(batchReader, MOCK_REPO, {
+          excludeTaskId: "batch-1",
+          loadedTasks: [batchTask],
+        })
+      ).resolves.toBe(false);
+      expect(readDirectoryFiles).not.toHaveBeenCalled();
+      expect(readFile).not.toHaveBeenCalled();
+      expect(listFiles).toHaveBeenCalledTimes(1);
+
+      await expect(
+        hasRemainingBatchUsage(batchReader, MOCK_REPO, {
+          loadedTasks: [batchTask],
+        })
+      ).resolves.toBe(true);
+    });
+  });
+
+  describe("loadAllTasks with readDirectoryFiles", () => {
+    it("uses readDirectoryFiles when available, applies excludeTaskId, and skips invalid JSON", async () => {
+      const taskA = makeTask({ id: "task-a", title: "Task A" });
+      const taskB = makeTask({ id: "task-b", title: "Task B" });
+      const { reader, listFiles, readFile } = makeReader({});
+      const readDirectoryFiles = vi.fn(async () => [
+        { path: ".linda/tasks/task-a.json", content: JSON.stringify(taskA) },
+        { path: ".linda/tasks/broken.json", content: "{invalid" },
+        { path: ".linda/tasks/bad-schema.json", content: JSON.stringify({ id: "x" }) },
+        { path: ".linda/tasks/task-b.json", content: JSON.stringify(taskB) },
+      ]);
+      const batchReader: WorkspaceFileReader = {
+        ...reader,
+        readDirectoryFiles,
+      };
+
+      const tasks = await loadAllTasks(batchReader, MOCK_REPO, {
+        excludeTaskId: "task-a",
+      });
+
+      expect(tasks.map((t) => t.id)).toEqual(["task-b"]);
+      expect(readDirectoryFiles).toHaveBeenCalledWith(MOCK_REPO, ".linda/tasks", {
+        extension: ".json",
+      });
+      expect(listFiles).not.toHaveBeenCalled();
+      expect(readFile).not.toHaveBeenCalled();
+    });
   });
 });

@@ -10,20 +10,27 @@ import {
   mergeGitAttributes,
 } from "../runner-template";
 import type { LindaConfig, LindaTask } from "../schemas";
-import {
-  assertSafeOutboundUrl,
-  isPrivateUrlBlockingEnabled,
-} from "../url-guard";
+import { safeFetch } from "../url-guard";
 import type {
   ActiveRunStatus,
+  DirectoryFileEntry,
   FileChange,
+  ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
 } from "./types";
 import {
+  DIRECTORY_READ_CONCURRENCY,
   hasRemainingBatchUsage,
+  readDirectoryFilesViaRest,
   readWorkspaceConfig,
 } from "./workspace-store";
+import {
+  mapWithConcurrency,
+  PAGINATION_CONCURRENCY,
+  PAGINATION_MAX_PAGES,
+  parsePositiveIntHeader,
+} from "./pagination";
 
 interface GitLabProjectRaw {
   id: number;
@@ -37,6 +44,45 @@ interface GitLabProjectRaw {
 }
 
 const COMMIT_MAX_RETRIES = 2;
+const GITLAB_GRAPHQL_BLOB_CHUNK_SIZE = 100;
+const GITLAB_GRAPHQL_TREE_MAX_PAGES = 10;
+
+const GITLAB_LIST_DIRECTORY_TREE_QUERY = `
+query ListDirectoryTree($fullPath: ID!, $ref: String!, $path: String!, $after: String) {
+  project(fullPath: $fullPath) {
+    repository {
+      tree(path: $path, ref: $ref) {
+        blobs(first: 100, after: $after) {
+          nodes {
+            path
+            sha
+          }
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+const GITLAB_READ_DIRECTORY_BLOBS_QUERY = `
+query ReadDirectoryBlobs($fullPath: ID!, $ref: String!, $paths: [String!]!) {
+  project(fullPath: $fullPath) {
+    repository {
+      blobs(paths: $paths, ref: $ref) {
+        nodes {
+          path
+          sha
+          rawBlob
+        }
+      }
+    }
+  }
+}
+`;
 
 function defaultCommitRetryDelay(attempt: number): Promise<void> {
   const delayMs = 100 * (attempt + 1) + Math.floor(Math.random() * 100);
@@ -85,13 +131,8 @@ export class GitLabCIProvider implements SchedulerProvider {
     path: string,
     init: RequestInit = {}
   ): Promise<{ status: number; data: T; headers: Headers }> {
-    const blockPrivate = isPrivateUrlBlockingEnabled();
-    if (blockPrivate) {
-      await assertSafeOutboundUrl(this.baseUrl);
-    }
-    const res = await fetch(`${this.baseUrl}/api/v4${path}`, {
+    const res = await safeFetch(`${this.baseUrl}/api/v4${path}`, {
       ...init,
-      ...(blockPrivate ? { redirect: "error" as const } : {}),
       headers: {
         ...this.getAuthHeaders(),
         "Content-Type": "application/json",
@@ -123,6 +164,50 @@ export class GitLabCIProvider implements SchedulerProvider {
       throw err;
     }
     return { status: res.status, data: json as T, headers: res.headers };
+  }
+
+  private async graphql<T>(
+    query: string,
+    variables: Record<string, unknown>
+  ): Promise<{ data?: T; errors?: Array<{ message?: string }>; status: number }> {
+    const res = await safeFetch(`${this.baseUrl}/api/graphql`, {
+      method: "POST",
+      headers: {
+        ...this.getAuthHeaders(),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ query, variables }),
+      cache: "no-store",
+    });
+
+    const text = await res.text();
+    let json:
+      | { data?: T; errors?: Array<{ message?: string }>; message?: string }
+      | undefined;
+    try {
+      json = text ? JSON.parse(text) : undefined;
+    } catch {
+      json = undefined;
+    }
+
+    if (!res.ok) {
+      const msg = json?.message || text || `HTTP ${res.status}`;
+      const err = new Error(`GitLab GraphQL API ${res.status}: ${msg}`) as Error & {
+        status?: number;
+      };
+      err.status = res.status;
+      throw err;
+    }
+
+    if (!json || typeof json !== "object") {
+      throw new Error("GitLab GraphQL API returned invalid JSON payload");
+    }
+
+    return {
+      status: res.status,
+      data: json.data,
+      errors: json.errors,
+    };
   }
 
   private projectId(repo: RepoDescriptor): string {
@@ -192,26 +277,68 @@ export class GitLabCIProvider implements SchedulerProvider {
     };
   }
 
+  private async fetchPaginatedPages<T>(
+    buildPath: (page: number) => string
+  ): Promise<T[]> {
+    const first = await this.request<T>(buildPath(1));
+    const pages: T[] = [first.data];
+
+    const totalPages = parsePositiveIntHeader(
+      first.headers.get("x-total-pages")
+    );
+    if (totalPages !== null) {
+      if (totalPages <= 1) return pages;
+      const targetLastPage = Math.min(totalPages, PAGINATION_MAX_PAGES);
+      const pageNumbers: number[] = [];
+      for (let p = 2; p <= targetLastPage; p++) {
+        pageNumbers.push(p);
+      }
+
+      const remaining = await mapWithConcurrency(
+        pageNumbers,
+        PAGINATION_CONCURRENCY,
+        async (pageNum) => {
+          const res = await this.request<T>(buildPath(pageNum));
+          return res.data;
+        }
+      );
+
+      for (const data of remaining) {
+        pages.push(data);
+      }
+      return pages;
+    }
+
+    let page = 1;
+    let nextHeader = first.headers.get("x-next-page");
+    for (let i = 1; i < PAGINATION_MAX_PAGES; i++) {
+      const nextPage = nextHeader?.trim() || "";
+      if (!nextPage) break;
+      const parsedNext = Number.parseInt(nextPage, 10);
+      if (!Number.isFinite(parsedNext) || parsedNext <= page) break;
+      page = parsedNext;
+      const { data, headers } = await this.request<T>(buildPath(page));
+      pages.push(data);
+      nextHeader = headers.get("x-next-page");
+    }
+
+    return pages;
+  }
+
   async listRepositories(): Promise<RepoDescriptor[]> {
-    const MAX_PAGES = 10;
     const seen = new Set<string>();
     const results: RepoDescriptor[] = [];
-    let page = 1;
-
-    for (let i = 0; i < MAX_PAGES; i++) {
-      const { data, headers } = await this.request<GitLabProjectRaw[]>(
+    const pages = await this.fetchPaginatedPages<GitLabProjectRaw[]>(
+      (page) =>
         `/projects?membership=true&simple=true&per_page=100&order_by=last_activity_at&page=${page}`
-      );
+    );
+
+    for (const data of pages) {
       for (const p of data || []) {
         if (seen.has(p.path_with_namespace)) continue;
         seen.add(p.path_with_namespace);
         results.push(this.toRepoDescriptor(p));
       }
-      const nextPage = headers.get("x-next-page")?.trim() || "";
-      if (!nextPage) break;
-      const parsedNext = Number.parseInt(nextPage, 10);
-      if (!Number.isFinite(parsedNext) || parsedNext <= page) break;
-      page = parsedNext;
     }
     return results;
   }
@@ -254,17 +381,26 @@ export class GitLabCIProvider implements SchedulerProvider {
     repo: RepoDescriptor
   ): Promise<"existing" | "pat" | "project_token" | "oauth_fallback" | "skipped"> {
     if (!this.accessToken) return "skipped";
+    let knownAbsent = false;
     try {
-      const names = await this.listSecretNames(repo);
-      if (names.includes("LINDA_GIT_TOKEN")) {
+      if (await this.hasVariable(repo, "LINDA_GIT_TOKEN")) {
         return "existing";
       }
+      knownAbsent = true;
     } catch {
       // Proceed to attempt storing token
     }
 
+    const saveToken = async (token: string) => {
+      if (knownAbsent) {
+        await this.writeVariable(repo, "LINDA_GIT_TOKEN", token, false);
+      } else {
+        await this.upsertSecret(repo, "LINDA_GIT_TOKEN", token);
+      }
+    };
+
     if (this.authType === "pat") {
-      await this.upsertSecret(repo, "LINDA_GIT_TOKEN", this.accessToken);
+      await saveToken(this.accessToken);
       return "pat";
     }
 
@@ -285,13 +421,13 @@ export class GitLabCIProvider implements SchedulerProvider {
           }
         );
         if (created?.token) {
-          await this.upsertSecret(repo, "LINDA_GIT_TOKEN", created.token);
+          await saveToken(created.token);
           return "project_token";
         }
       } catch {
         // Fallback for plans without Project Access Tokens (e.g., GitLab.com Free)
       }
-      await this.upsertSecret(repo, "LINDA_GIT_TOKEN", this.accessToken);
+      await saveToken(this.accessToken);
       return "oauth_fallback";
     }
 
@@ -355,6 +491,182 @@ export class GitLabCIProvider implements SchedulerProvider {
     } catch (err) {
       if ((err as { status?: number }).status === 404) return [];
       throw err;
+    }
+  }
+
+  async readDirectoryFiles(
+    repo: RepoDescriptor,
+    dirPath: string,
+    options?: ReadDirectoryFilesOptions
+  ): Promise<DirectoryFileEntry[]> {
+    const normalizedDir = dirPath.replace(/^\/+|\/+$/g, "");
+    const ref = repo.defaultBranch || "main";
+    const extension = options?.extension;
+
+    if (!repo.fullName) {
+      return readDirectoryFilesViaRest(
+        this,
+        repo,
+        dirPath,
+        options,
+        DIRECTORY_READ_CONCURRENCY
+      );
+    }
+
+    try {
+      const collectedPaths: string[] = [];
+      let after: string | null = null;
+
+      type GitLabTreeData = {
+        project?: {
+          repository?: {
+            tree?: {
+              blobs?: {
+                nodes?: Array<{ path?: string | null; sha?: string | null }> | null;
+                pageInfo?: {
+                  hasNextPage?: boolean | null;
+                  endCursor?: string | null;
+                } | null;
+              } | null;
+            } | null;
+          } | null;
+        } | null;
+      };
+
+      for (let page = 0; page < GITLAB_GRAPHQL_TREE_MAX_PAGES; page++) {
+        const treeRes: {
+          data?: GitLabTreeData;
+          errors?: Array<{ message?: string }>;
+          status: number;
+        } = await this.graphql<GitLabTreeData>(GITLAB_LIST_DIRECTORY_TREE_QUERY, {
+          fullPath: repo.fullName,
+          ref,
+          path: normalizedDir,
+          after,
+        });
+
+        if (treeRes.errors && treeRes.errors.length > 0) {
+          throw new Error(
+            treeRes.errors.map((e) => e.message).filter(Boolean).join("; ") ||
+              "GitLab GraphQL tree query error"
+          );
+        }
+
+        const project = treeRes.data?.project;
+        if (!project) {
+          throw new Error("GitLab GraphQL tree query returned no project");
+        }
+
+        const tree = project.repository?.tree;
+        if (!tree) {
+          return [];
+        }
+
+        const nodes = tree.blobs?.nodes;
+        if (!Array.isArray(nodes)) {
+          throw new Error("GitLab GraphQL tree query returned unexpected blobs payload");
+        }
+
+        for (const node of nodes) {
+          if (typeof node.path === "string" && node.path.length > 0) {
+            collectedPaths.push(node.path);
+          }
+        }
+
+        const pageInfo = tree.blobs?.pageInfo;
+        if (!pageInfo?.hasNextPage || !pageInfo.endCursor) {
+          break;
+        }
+        after = pageInfo.endCursor;
+      }
+
+      const matchingPaths = extension
+        ? collectedPaths.filter((p) => p.endsWith(extension))
+        : collectedPaths;
+
+      if (matchingPaths.length === 0) {
+        return [];
+      }
+
+      const byPath = new Map<string, DirectoryFileEntry>();
+
+      for (let i = 0; i < matchingPaths.length; i += GITLAB_GRAPHQL_BLOB_CHUNK_SIZE) {
+        const chunk = matchingPaths.slice(i, i + GITLAB_GRAPHQL_BLOB_CHUNK_SIZE);
+        const blobsRes = await this.graphql<{
+          project?: {
+            repository?: {
+              blobs?: {
+                nodes?: Array<{
+                  path?: string | null;
+                  sha?: string | null;
+                  rawBlob?: string | null;
+                }> | null;
+              } | null;
+            } | null;
+          } | null;
+        }>(GITLAB_READ_DIRECTORY_BLOBS_QUERY, {
+          fullPath: repo.fullName,
+          ref,
+          paths: chunk,
+        });
+
+        if (blobsRes.errors && blobsRes.errors.length > 0) {
+          throw new Error(
+            blobsRes.errors.map((e) => e.message).filter(Boolean).join("; ") ||
+              "GitLab GraphQL blobs query error"
+          );
+        }
+
+        const blobNodes = blobsRes.data?.project?.repository?.blobs?.nodes;
+        if (!Array.isArray(blobNodes)) {
+          throw new Error("GitLab GraphQL blobs query returned unexpected payload");
+        }
+
+        for (const node of blobNodes) {
+          if (typeof node.path === "string" && typeof node.rawBlob === "string") {
+            byPath.set(node.path, {
+              path: node.path,
+              content: node.rawBlob,
+              ...(node.sha ? { sha: node.sha } : {}),
+            });
+          }
+        }
+      }
+
+      const missingPaths = matchingPaths.filter((p) => !byPath.has(p));
+      if (missingPaths.length > 0) {
+        await mapWithConcurrency(
+          missingPaths,
+          DIRECTORY_READ_CONCURRENCY,
+          async (p) => {
+            const file = await this.readFile(repo, p);
+            if (file) {
+              byPath.set(p, {
+                path: p,
+                content: file.content,
+                ...(file.sha !== undefined ? { sha: file.sha } : {}),
+              });
+            }
+          }
+        );
+      }
+
+      const results: DirectoryFileEntry[] = [];
+      for (const p of matchingPaths) {
+        const entry = byPath.get(p);
+        if (entry) {
+          results.push(entry);
+        }
+      }
+      return results;
+    } catch {
+      return readDirectoryFilesViaRest(
+        this,
+        repo,
+        dirPath,
+        options,
+        DIRECTORY_READ_CONCURRENCY
+      );
     }
   }
 
@@ -732,34 +1044,43 @@ export class GitLabCIProvider implements SchedulerProvider {
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {
-    const MAX_PAGES = 10;
     const names = new Set<string>();
-    let page = 1;
-
-    for (let i = 0; i < MAX_PAGES; i++) {
-      const { data, headers } = await this.request<Array<{ key: string }>>(
+    const pages = await this.fetchPaginatedPages<Array<{ key: string }>>(
+      (page) =>
         `/projects/${this.projectId(repo)}/variables?per_page=100&page=${page}`
-      );
+    );
+
+    for (const data of pages) {
       for (const v of data || []) {
         names.add(v.key);
       }
-      const nextPage = headers.get("x-next-page")?.trim() || "";
-      if (!nextPage) break;
-      const parsedNext = Number.parseInt(nextPage, 10);
-      if (!Number.isFinite(parsedNext) || parsedNext <= page) break;
-      page = parsedNext;
     }
     return Array.from(names);
   }
 
-  async upsertSecret(
+  private async hasVariable(
+    repo: RepoDescriptor,
+    name: string
+  ): Promise<boolean> {
+    try {
+      await this.request(
+        `/projects/${this.projectId(repo)}/variables/${encodeURIComponent(name)}`
+      );
+      return true;
+    } catch (err) {
+      if ((err as { status?: number } | null)?.status === 404) {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  private async writeVariable(
     repo: RepoDescriptor,
     name: string,
-    value: string
+    value: string,
+    exists: boolean
   ): Promise<void> {
-    const existing = await this.listSecretNames(repo);
-    const exists = existing.includes(name);
-
     const sendVar = async (masked: boolean) => {
       const payload = {
         key: name,
@@ -788,6 +1109,15 @@ export class GitLabCIProvider implements SchedulerProvider {
       // GitLab rejects masked=true for values < 8 chars or containing certain chars
       await sendVar(false);
     }
+  }
+
+  async upsertSecret(
+    repo: RepoDescriptor,
+    name: string,
+    value: string
+  ): Promise<void> {
+    const exists = await this.hasVariable(repo, name);
+    await this.writeVariable(repo, name, value, exists);
   }
 
   async deleteSecret(repo: RepoDescriptor, name: string): Promise<void> {

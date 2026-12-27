@@ -4,6 +4,7 @@ import {
   buildGitHubPatUrl,
   buildGitLabPatUrl,
   buildTaskPayloadFromPreset,
+  canShowOnboarding,
   computeOnboardingProgress,
   getRequiredSecretForTaskModel,
   translateOAuthError,
@@ -313,5 +314,31 @@ describe("onboarding helpers", () => {
       warnThresholdPct: 80,
       pauseOnExceed: false,
     });
+  });
+
+  it("gates onboarding auto-open and checklist visibility on successful load without errors", () => {
+    expect(
+      canShowOnboarding({ loading: true, hasLoadedOnce: false, loadError: null })
+    ).toBe(false);
+    expect(
+      canShowOnboarding({ loading: false, hasLoadedOnce: false, loadError: null })
+    ).toBe(false);
+    expect(
+      canShowOnboarding({
+        loading: false,
+        hasLoadedOnce: false,
+        loadError: { message: "Server error", status: 500 },
+      })
+    ).toBe(false);
+    expect(
+      canShowOnboarding({
+        loading: false,
+        hasLoadedOnce: true,
+        loadError: { message: "Refresh failed", status: 500 },
+      })
+    ).toBe(false);
+    expect(
+      canShowOnboarding({ loading: false, hasLoadedOnce: true, loadError: null })
+    ).toBe(true);
   });
 });

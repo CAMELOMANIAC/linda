@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertCircle,
@@ -23,12 +23,13 @@ import {
   validateWebhookUrl,
   verifySecret,
 } from "@/lib/client-secrets";
+import { ModelSelector } from "@/components/shared/ModelSelector";
 import {
-  MODEL_CATALOG,
   STANDARD_SECRETS,
   TIMEZONE_OPTIONS,
 } from "@/lib/constants";
 import { syncGitTokenSecret } from "@/lib/git-token-sync";
+import { isCatalogModel } from "@/lib/model-selection";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import type { RepoDescriptor } from "@/lib/providers/types";
 import type { AiProvider, LindaConfig, LogEntry } from "@/lib/schemas";
@@ -76,6 +77,8 @@ export function SettingsDialog({
   const [savingSecret, setSavingSecret] = useState<string | null>(null);
   const [verifyingSecret, setVerifyingSecret] = useState<string | null>(null);
   const [secretErrors, setSecretErrors] = useState<Record<string, string>>({});
+  const [loadingSecrets, setLoadingSecrets] = useState(false);
+  const [secretsLoadError, setSecretsLoadError] = useState<string | null>(null);
   const [syncingGitToken, setSyncingGitToken] = useState(false);
   const [confirmDeleteSecret, setConfirmDeleteSecret] = useState<string | null>(null);
 
@@ -116,6 +119,7 @@ export function SettingsDialog({
   // Workspace repos
   const [repos, setRepos] = useState<RepoDescriptor[]>([]);
   const [loadingRepos, setLoadingRepos] = useState(false);
+  const [reposError, setReposError] = useState<string | null>(null);
   const [switchingRepo, setSwitchingRepo] = useState<string | null>(null);
   const [updatingRunner, setUpdatingRunner] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -128,6 +132,48 @@ export function SettingsDialog({
     setConfirmLogout(false);
   }, [open, tab]);
 
+  const loadSecrets = useCallback(async () => {
+    setLoadingSecrets(true);
+    setSecretsLoadError(null);
+    try {
+      const res = await fetch("/api/secrets");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "시크릿 목록을 불러오지 못했습니다.");
+      }
+      if (Array.isArray(data.names)) {
+        onSecretNamesChange(data.names);
+      }
+    } catch (err) {
+      setSecretsLoadError(
+        err instanceof Error ? err.message : "시크릿 목록을 불러오지 못했습니다."
+      );
+    } finally {
+      setLoadingSecrets(false);
+    }
+  }, [onSecretNamesChange]);
+
+  const loadRepos = useCallback(async () => {
+    setLoadingRepos(true);
+    setReposError(null);
+    try {
+      const res = await fetch("/api/workspace/repos");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "저장소 목록을 불러오지 못했습니다.");
+      }
+      if (Array.isArray(data.repos)) {
+        setRepos(data.repos);
+      }
+    } catch (err) {
+      setReposError(
+        err instanceof Error ? err.message : "저장소 목록을 불러오지 못했습니다."
+      );
+    } finally {
+      setLoadingRepos(false);
+    }
+  }, []);
+
   // Sync native <dialog> showModal / close
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -139,10 +185,9 @@ export function SettingsDialog({
       setDefaultModelId(config.defaultModel.modelId);
       setManualDefaultModel(
         config.defaultModel.provider === "custom" ||
-          !MODEL_CATALOG.some(
-            (m) =>
-              m.provider === config.defaultModel.provider &&
-              m.modelId === config.defaultModel.modelId
+          !isCatalogModel(
+            config.defaultModel.provider,
+            config.defaultModel.modelId
           )
       );
       setTimezone(config.timezone);
@@ -156,16 +201,14 @@ export function SettingsDialog({
       setWarnThresholdPct(config.budget?.warnThresholdPct || 80);
       setPauseOnExceed(Boolean(config.budget?.pauseOnExceed));
       setSecretErrors({});
-      fetch("/api/secrets")
-        .then((r) => r.json())
-        .then((d) => {
-          if (Array.isArray(d.names)) onSecretNamesChange(d.names);
-        })
-        .catch(() => {});
+      setReposError(null);
+      void loadSecrets();
     } else if (dialog.open) {
+      setSecretsLoadError(null);
+      setReposError(null);
       dialog.close();
     }
-  }, [open, initialTab, config, onSecretNamesChange]);
+  }, [open, initialTab, config, loadSecrets]);
 
   // Light-dismiss fallback for browsers without closedBy
   useEffect(() => {
@@ -203,17 +246,10 @@ export function SettingsDialog({
   }, [onClose]);
 
   useEffect(() => {
-    if (open && tab === "workspace" && repos.length === 0) {
-      setLoadingRepos(true);
-      fetch("/api/workspace/repos")
-        .then((r) => r.json())
-        .then((d) => {
-          if (Array.isArray(d.repos)) setRepos(d.repos);
-        })
-        .catch(() => {})
-        .finally(() => setLoadingRepos(false));
+    if (open && tab === "workspace" && repos.length === 0 && !reposError) {
+      void loadRepos();
     }
-  }, [open, tab, repos.length]);
+  }, [open, tab, repos.length, reposError, loadRepos]);
 
   const monthStats = useMemo(() => {
     const currentMonth = new Date().toISOString().slice(0, 7);
@@ -361,9 +397,18 @@ export function SettingsDialog({
   const handleLogout = async () => {
     setLoggingOut(true);
     try {
-      await fetch("/api/auth/logout", { method: "POST" });
+      const res = await fetch("/api/auth/logout", { method: "POST" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "연결 해제에 실패했습니다.");
+      }
       onClose();
       router.refresh();
+    } catch (err) {
+      onToast(
+        "error",
+        err instanceof Error ? err.message : "연결 해제에 실패했습니다."
+      );
     } finally {
       setLoggingOut(false);
       setConfirmLogout(false);
@@ -440,6 +485,29 @@ export function SettingsDialog({
                 </strong>
                 로 즉시 암호화 전송됩니다. (저장된 값은 다시 조회할 수 없습니다.)
               </p>
+
+              {secretsLoadError ? (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-400"
+                >
+                  <span className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span className="break-words">{secretsLoadError}</span>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loadingSecrets}
+                    onClick={() => void loadSecrets()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-60 cursor-pointer shrink-0"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${loadingSecrets ? "animate-spin" : ""}`}
+                    />
+                    다시 시도
+                  </button>
+                </div>
+              ) : null}
 
               {[...STANDARD_SECRETS, ...customSecretItems].map((item) => {
                 const isSet = secretNames.includes(item.name);
@@ -741,64 +809,16 @@ export function SettingsDialog({
                 <label className="block text-xs font-semibold">
                   기본 AI 모델
                 </label>
-                <select
-                  value={
-                    manualDefaultModel ||
-                    defaultProvider === "custom" ||
-                    !MODEL_CATALOG.some(
-                      (m) =>
-                        m.provider === defaultProvider &&
-                        m.modelId === defaultModelId
-                    )
-                      ? "__manual__"
-                      : `${defaultProvider}::${defaultModelId}`
-                  }
-                  onChange={(e) => {
-                    if (e.target.value === "__manual__") {
-                      setManualDefaultModel(true);
-                    } else {
-                      const [prov, mId] = e.target.value.split("::");
-                      setDefaultProvider(prov as AiProvider);
-                      setDefaultModelId(mId);
-                      setManualDefaultModel(false);
-                    }
-                  }}
-                  className="w-full rounded-xl border linda-border linda-panel px-3 py-2.5 text-sm outline-none focus:border-indigo-500"
-                >
-                  {MODEL_CATALOG.map((m) => (
-                    <option
-                      key={`${m.provider}::${m.modelId}`}
-                      value={`${m.provider}::${m.modelId}`}
-                    >
-                      {m.label} ({m.provider})
-                      {m.badge ? ` — ${m.badge}` : ""}
-                    </option>
-                  ))}
-                  <option value="__manual__">직접 입력...</option>
-                </select>
-                {manualDefaultModel || defaultProvider === "custom" ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <select
-                      value={defaultProvider}
-                      onChange={(e) =>
-                        setDefaultProvider(e.target.value as AiProvider)
-                      }
-                      className="rounded-lg border linda-border linda-panel px-3 py-2 text-xs outline-none focus:border-indigo-500"
-                    >
-                      <option value="gemini">Gemini</option>
-                      <option value="openai">OpenAI</option>
-                      <option value="anthropic">Anthropic</option>
-                      <option value="custom">커스텀 LLM</option>
-                    </select>
-                    <input
-                      type="text"
-                      value={defaultModelId}
-                      onChange={(e) => setDefaultModelId(e.target.value)}
-                      placeholder="모델 ID (예: gemini-2.5-pro)"
-                      className="sm:col-span-2 rounded-lg border linda-border linda-panel px-3 py-2 text-xs font-mono outline-none focus:border-indigo-500"
-                    />
-                  </div>
-                ) : null}
+                <ModelSelector
+                  provider={defaultProvider}
+                  modelId={defaultModelId}
+                  isManual={manualDefaultModel}
+                  manualMode="single"
+                  onProviderChange={setDefaultProvider}
+                  onModelIdChange={setDefaultModelId}
+                  onManualChange={setManualDefaultModel}
+                  selectClassName="w-full rounded-xl border linda-border linda-panel px-3 py-2.5 text-sm outline-none focus:border-indigo-500"
+                />
                 <p className="text-[11px] linda-muted">
                   새 작업 생성 및 온보딩 시 기본으로 선택되는 모델입니다.
                 </p>
@@ -1091,6 +1111,25 @@ export function SettingsDialog({
                   <div className="flex items-center gap-2 text-xs linda-muted py-4">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     저장소 목록을 불러오는 중...
+                  </div>
+                ) : reposError ? (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-400"
+                  >
+                    <span className="flex items-start gap-2 min-w-0">
+                      <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                      <span className="break-words">{reposError}</span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingRepos}
+                      onClick={() => void loadRepos()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 disabled:opacity-60 cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      다시 시도
+                    </button>
                   </div>
                 ) : (
                   <div className="space-y-1.5">

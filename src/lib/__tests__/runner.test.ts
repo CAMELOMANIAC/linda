@@ -28,6 +28,7 @@ describe("runner.mjs end-to-end", () => {
     event?: string;
   }> = [];
   const commitListQueries: string[] = [];
+  const gitlabRequests: Array<{ url: string; privateToken?: string; userAgent?: string }> = [];
   let transientGeminiFailuresLeft = 0;
   let lastGeminiKeyHeader: string | undefined;
   let geminiMockMode: "normal" | "max_tokens_then_ok" | "safety_block" = "normal";
@@ -441,6 +442,125 @@ describe("runner.mjs end-to-end", () => {
           })
         );
         return;
+      }
+
+      if (req.url?.startsWith("/api/v4/projects/group%2Fapp/")) {
+        gitlabRequests.push({
+          url: req.url,
+          privateToken: req.headers["private-token"] as string | undefined,
+          userAgent: req.headers["user-agent"] as string | undefined,
+        });
+
+        if (req.url.startsWith("/api/v4/projects/group%2Fapp/repository/commits?")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              {
+                id: "glcommit1234567890",
+                short_id: "glcomm1",
+                title: "feat: gitlab audit handler",
+                author_name: "Grace",
+                committed_date: "2026-12-26T10:00:00Z",
+              },
+            ])
+          );
+          return;
+        }
+
+        if (req.url === "/api/v4/projects/group%2Fapp/repository/commits/glcommit1234567890/diff") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              {
+                new_path: "src/service.ts",
+                old_path: "src/service.ts",
+                new_file: true,
+                deleted_file: false,
+                renamed_file: false,
+                diff: "@@ -0,0 +1,50 @@\n+export const auditMarker = true;\n+" + "A".repeat(2200),
+              },
+              {
+                new_path: "pnpm-lock.yaml",
+                old_path: "pnpm-lock.yaml",
+                new_file: false,
+                deleted_file: false,
+                renamed_file: false,
+                diff: "@@ -1,1 +1,50 @@\n+gitlab-huge-lockfile-diff",
+              },
+              {
+                new_path: "src/after-limit.ts",
+                old_path: "src/after-limit.ts",
+                new_file: false,
+                deleted_file: false,
+                renamed_file: false,
+                diff: "@@ -1,1 +1,2 @@\n+export const omittedAfterLimit = true;",
+              },
+            ])
+          );
+          return;
+        }
+
+        if (req.url.startsWith("/api/v4/projects/group%2Fapp/issues?")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              {
+                iid: 301,
+                title: "GitLab cache invalidation bug",
+                state: "opened",
+                author: { username: "grace" },
+                labels: ["bug", "backend"],
+                description: "X".repeat(650),
+                updated_at: "2026-12-26T09:30:00Z",
+                web_url: "https://gitlab.example/group/app/-/issues/301",
+              },
+            ])
+          );
+          return;
+        }
+
+        if (req.url.startsWith("/api/v4/projects/group%2Fapp/merge_requests?")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              {
+                iid: 402,
+                title: "feat: harden webhook retries",
+                state: "opened",
+                author: { name: "Heidi" },
+                labels: ["reliability"],
+                description: "Adds exponential backoff.",
+                updated_at: "2026-12-26T10:30:00Z",
+                web_url: "https://gitlab.example/group/app/-/merge_requests/402",
+              },
+            ])
+          );
+          return;
+        }
+
+        if (req.url.startsWith("/api/v4/projects/group%2Fapp/issues/301/notes?")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              { system: true, author: { username: "bot" }, body: "assigned to @grace" },
+              { system: false, author: { username: "u1" }, body: "First user note" },
+              { system: false, author: { username: "u2" }, body: "Second user note" },
+              { system: false, author: { username: "u3" }, body: "Third user note" },
+              { system: false, author: { username: "u4" }, body: "Fourth user note should be omitted" },
+            ])
+          );
+          return;
+        }
+
+        if (req.url.startsWith("/api/v4/projects/group%2Fapp/merge_requests/402/notes?")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify([
+              { system: false, author: { username: "reviewer" }, body: "Looks solid after backoff fix." },
+            ])
+          );
+          return;
+        }
       }
 
       res.writeHead(404);
@@ -1828,6 +1948,215 @@ describe("runner.mjs end-to-end", () => {
       fs.rmSync(budgetDir, { recursive: true, force: true });
     }
   });
+
+  it("fetches GitLab git_commits diff, skips lockfiles, and enforces maxDiffChars truncation", async () => {
+    gitlabRequests.length = 0;
+    const beforeCalls = llmCalls.length;
+    const glCommitTask = {
+      id: "gitlab-commit-audit",
+      title: "GitLab 커밋 diff 점검",
+      color: "#f97316",
+      enabled: true,
+      status: "active",
+      trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * *" },
+      model: { provider: "custom", modelId: "mock-gl-commits", customEndpointId: "mock-llm", temperature: 0.1, maxTokens: 500, webSearch: false },
+      prompt: { system: "", body: "Audit GitLab commits." },
+      contextSources: [
+        {
+          type: "git_commits",
+          provider: "gitlab",
+          baseUrl,
+          repo: "group/app",
+          branch: "main",
+          sinceHours: 24,
+          maxCommits: 5,
+          includeDiff: true,
+          maxDiffChars: 2000,
+        },
+      ],
+      notifications: { enabled: false, onSuccess: false, onFailure: false },
+    };
+
+    fs.writeFileSync(
+      path.join(tmpDir, ".linda", "tasks", "gitlab-commit-audit.json"),
+      JSON.stringify(glCommitTask, null, 2)
+    );
+
+    await execFileAsync(
+      process.execPath,
+      [path.join(tmpDir, ".linda", "runner.mjs"), "--task", "gitlab-commit-audit", "--no-git", "--cwd", tmpDir],
+      {
+        env: {
+          ...process.env,
+          LINDA_MOCK_KEY: "secret-mock-key",
+          LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
+          LINDA_TRUSTED_GITLAB_ORIGINS: baseUrl,
+          LINDA_GIT_TOKEN: "glpat_test_token_123456",
+        },
+      }
+    );
+
+    expect(llmCalls.length).toBe(beforeCalls + 1);
+    const call = llmCalls[llmCalls.length - 1];
+    expect(call.model).toBe("mock-gl-commits");
+    expect(call.prompt).toContain('provider="gitlab"');
+    expect(call.prompt).toContain("### Commit glcomm1 — feat: gitlab audit handler");
+    expect(call.prompt).toContain("- File: src/service.ts (added)");
+    expect(call.prompt).toContain("export const auditMarker = true;");
+    expect(call.prompt).toContain("... (이하 생략됨)");
+    expect(call.prompt).toContain("- File: pnpm-lock.yaml (modified)\n  (lockfile/minified diff 생략)");
+    expect(call.prompt).not.toContain("gitlab-huge-lockfile-diff");
+    expect(call.prompt).toContain("- File: src/after-limit.ts (modified)\n  (전체 diff 길이 제한 2000자 초과로 생략됨)");
+    expect(call.prompt).not.toContain("omittedAfterLimit");
+    expect(call.prompt).toContain("(참고: 일부 diff는 최대 2000자 제한으로 생략되었습니다)");
+
+    expect(gitlabRequests.length).toBe(2);
+    for (const req of gitlabRequests) {
+      expect(req.privateToken).toBe("glpat_test_token_123456");
+      expect(req.userAgent).toBe("Linda-Runner/0.2");
+    }
+  });
+
+  it("fetches GitLab git_items with note formatting, system-note filtering, and last_run cutoff fallback", async () => {
+    const glDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-gitlab-items-"));
+    try {
+      fs.mkdirSync(path.join(glDir, ".linda", "tasks"), { recursive: true });
+      fs.mkdirSync(path.join(glDir, "outputs", "gl-items-lr"), { recursive: true });
+      fs.writeFileSync(path.join(glDir, ".linda", "runner.mjs"), generateRunnerScript(), "utf8");
+      fs.writeFileSync(
+        path.join(glDir, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.6.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            { id: "mock-llm", name: "Mock", baseUrl: `${baseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+          ],
+        })
+      );
+
+      const recentSuccessIso = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
+      const newerFailureIso = new Date(Date.now() - 12 * 3600 * 1000).toISOString();
+      fs.writeFileSync(
+        path.join(glDir, "outputs", "gl-items-lr", "2026-12-20_0900.md"),
+        `---\nstatus: "success"\nstartedAt: "${recentSuccessIso}"\n---\n\nOK\n`
+      );
+      fs.writeFileSync(
+        path.join(glDir, "outputs", "gl-items-lr", "2026-12-26_0900.md"),
+        `---\nstatus: "failure"\nstartedAt: "${newerFailureIso}"\n---\n\nFAIL\n`
+      );
+
+      const buildTask = (id: string) => ({
+        id,
+        title: `GitLab Items ${id}`,
+        color: "#0ea5e9",
+        enabled: true,
+        status: "active",
+        trigger: { type: "schedule", mode: "recurring", timezone: "Asia/Seoul", cron: "0 9 * * *" },
+        model: { provider: "custom", modelId: `mock-${id}`, customEndpointId: "mock-llm", temperature: 0.2, maxTokens: 500, webSearch: false },
+        prompt: { system: "", body: "Triage GitLab issues and MRs" },
+        contextSources: [
+          {
+            type: "git_items",
+            provider: "gitlab",
+            baseUrl,
+            repo: "group/app",
+            itemKind: "both",
+            state: "open",
+            sinceMode: "last_run",
+            sinceHours: 48,
+            maxItems: 10,
+            includeComments: true,
+          },
+        ],
+        notifications: { enabled: false, onSuccess: false, onFailure: false },
+      });
+
+      fs.writeFileSync(path.join(glDir, ".linda", "tasks", "gl-items-lr.json"), JSON.stringify(buildTask("gl-items-lr")));
+      fs.writeFileSync(path.join(glDir, ".linda", "tasks", "gl-items-first.json"), JSON.stringify(buildTask("gl-items-first")));
+
+      const env = {
+        ...process.env,
+        LINDA_MOCK_KEY: "secret-mock-key",
+        LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
+        LINDA_TRUSTED_GITLAB_ORIGINS: baseUrl,
+        LINDA_GIT_TOKEN: "glpat_items_token",
+      };
+
+      // Run 1: with prior successful output -> uses recentSuccessIso
+      gitlabRequests.length = 0;
+      const beforeCalls = llmCalls.length;
+      await execFileAsync(
+        process.execPath,
+        [path.join(glDir, ".linda", "runner.mjs"), "--task", "gl-items-lr", "--no-git", "--cwd", glDir],
+        { env }
+      );
+
+      expect(llmCalls.length).toBe(beforeCalls + 1);
+      const call = llmCalls[llmCalls.length - 1];
+      expect(call.prompt).toContain('provider="gitlab"');
+      expect(call.prompt).toContain('sinceMode="last_run"');
+      expect(call.prompt).toContain(`since="${recentSuccessIso}"`);
+      expect(call.prompt).toContain("### [MR] !402 — feat: harden webhook retries");
+      expect(call.prompt).toContain("- State: opened | Author: Heidi | Updated: 2026-12-26T10:30:00Z");
+      expect(call.prompt).toContain("  - reviewer: Looks solid after backoff fix.");
+      expect(call.prompt).toContain("### [Issue] #301 — GitLab cache invalidation bug");
+      expect(call.prompt).toContain("- Labels: bug, backend");
+      expect(call.prompt).toContain(`- Body: ${"X".repeat(600)}…`);
+      expect(call.prompt).toContain("  - u1: First user note");
+      expect(call.prompt).toContain("  - u2: Second user note");
+      expect(call.prompt).toContain("  - u3: Third user note");
+      expect(call.prompt).not.toContain("assigned to @grace");
+      expect(call.prompt).not.toContain("Fourth user note should be omitted");
+
+      const listReqs = gitlabRequests.filter((r) => r.url.includes("/issues?") || r.url.includes("/merge_requests?"));
+      expect(listReqs).toHaveLength(2);
+      for (const req of listReqs) {
+        const parsed = new URL(req.url, "http://127.0.0.1");
+        expect(parsed.searchParams.get("updated_after")).toBe(recentSuccessIso);
+        expect(req.privateToken).toBe("glpat_items_token");
+        expect(req.userAgent).toBe("Linda-Runner/0.6");
+      }
+
+      // Run 2: without prior successful output -> falls back to sinceHours (48h)
+      gitlabRequests.length = 0;
+      const beforeMs = Date.now();
+      await execFileAsync(
+        process.execPath,
+        [path.join(glDir, ".linda", "runner.mjs"), "--task", "gl-items-first", "--no-git", "--cwd", glDir],
+        { env }
+      );
+      const fallbackCall = llmCalls[llmCalls.length - 1];
+      expect(fallbackCall.prompt).toContain('sinceMode="hours"');
+      const fallbackListReqs = gitlabRequests.filter((r) => r.url.includes("/issues?") || r.url.includes("/merge_requests?"));
+      expect(fallbackListReqs).toHaveLength(2);
+      for (const req of fallbackListReqs) {
+        const parsed = new URL(req.url, "http://127.0.0.1");
+        const updatedAfterMs = new Date(parsed.searchParams.get("updated_after") || "").getTime();
+        expect(Math.abs(beforeMs - 48 * 3600 * 1000 - updatedAfterMs)).toBeLessThan(60_000);
+      }
+    } finally {
+      fs.rmSync(glDir, { recursive: true, force: true });
+    }
+  });
+
+  it("generates a zero-dependency ESM runner script that parses cleanly under Node.js", async () => {
+    const script = generateRunnerScript();
+    const importMatches = [...script.matchAll(/^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["'];?\s*$/gm)];
+    expect(importMatches.length).toBeGreaterThan(0);
+    for (const match of importMatches) {
+      expect(match[1].startsWith("node:")).toBe(true);
+    }
+
+    const checkDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-syntax-check-"));
+    try {
+      const scriptPath = path.join(checkDir, "runner.mjs");
+      fs.writeFileSync(scriptPath, script, "utf8");
+      await execFileAsync(process.execPath, ["--check", scriptPath]);
+    } finally {
+      fs.rmSync(checkDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("runner.mjs bounded concurrency and early budget stops", () => {
@@ -2790,3 +3119,333 @@ describe("GitLab baseUrl restriction and CI token scoping", () => {
     }
   });
 });
+
+describe("task ID validation and path confinement", () => {
+  it("rejects traversal and invalid --task / LINDA_TASK_ID values without reading outside .linda/tasks/", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-path-confine-cli-"));
+    const workspaceDir = path.join(rootDir, "workspace");
+    const tasksDir = path.join(workspaceDir, ".linda", "tasks");
+    fs.mkdirSync(tasksDir, { recursive: true });
+    const runnerPath = path.join(workspaceDir, ".linda", "runner.mjs");
+    fs.writeFileSync(runnerPath, generateRunnerScript(), "utf8");
+
+    // Place decoy task files outside .linda/tasks/ (both one level up and outside workspace)
+    const decoyTask = {
+      id: "../../escaped-output",
+      title: "Outside Decoy",
+      enabled: true,
+      status: "active",
+      trigger: { type: "schedule", mode: "recurring", cron: "0 9 * * *", timezone: "Asia/Seoul" },
+      model: { provider: "custom", modelId: "mock", customEndpointId: "mock-llm" },
+      prompt: { body: "Should never run" },
+    };
+    fs.writeFileSync(path.join(workspaceDir, ".linda", "outside-task.json"), JSON.stringify(decoyTask), "utf8");
+    fs.writeFileSync(path.join(rootDir, "outside-task.json"), JSON.stringify(decoyTask), "utf8");
+
+    const invalidTaskIds = [
+      "../outside-task",
+      "../../../outside-task",
+      "InvalidUpper",
+      "bad/slash",
+      "bad\\backslash",
+      "a",
+    ];
+
+    try {
+      for (const badId of invalidTaskIds) {
+        let failed = false;
+        let stderr = "";
+        try {
+          await execFileAsync(
+            process.execPath,
+            [runnerPath, "--task", badId, "--no-git", "--cwd", workspaceDir],
+            { env: { ...process.env } }
+          );
+        } catch (err) {
+          failed = true;
+          stderr = (err as { stderr?: string }).stderr || "";
+        }
+        expect(failed, `expected --task ${badId} to fail`).toBe(true);
+        expect(stderr).toContain("유효하지 않은 taskId");
+      }
+
+      // Also verify LINDA_TASK_ID environment variable is rejected
+      let envFailed = false;
+      let envStderr = "";
+      try {
+        await execFileAsync(
+          process.execPath,
+          [runnerPath, "--no-git", "--cwd", workspaceDir],
+          { env: { ...process.env, LINDA_TASK_ID: "../outside-task" } }
+        );
+      } catch (err) {
+        envFailed = true;
+        envStderr = (err as { stderr?: string }).stderr || "";
+      }
+      expect(envFailed).toBe(true);
+      expect(envStderr).toContain("유효하지 않은 taskId");
+
+      // Confirm zero files were written to outputs/ or escaped paths
+      expect(fs.existsSync(path.join(workspaceDir, "outputs"))).toBe(false);
+      expect(fs.existsSync(path.join(rootDir, "escaped-output"))).toBe(false);
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects task JSON with traversal or mismatched id before writing to outputs/", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-path-confine-taskid-"));
+    const workspaceDir = path.join(rootDir, "workspace");
+    const tasksDir = path.join(workspaceDir, ".linda", "tasks");
+    fs.mkdirSync(tasksDir, { recursive: true });
+    const runnerPath = path.join(workspaceDir, ".linda", "runner.mjs");
+    fs.writeFileSync(runnerPath, generateRunnerScript(), "utf8");
+
+    let llmHitCount = 0;
+    const server = http.createServer((_req, res) => {
+      llmHitCount++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "should not run" } }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const mockBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+    try {
+      fs.writeFileSync(
+        path.join(workspaceDir, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.6.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            { id: "mock-llm", name: "Mock", baseUrl: `${mockBaseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+          ],
+        }),
+        "utf8"
+      );
+
+      // Case 1: task.id contains path traversal
+      fs.writeFileSync(
+        path.join(tasksDir, "evil-id-task.json"),
+        JSON.stringify({
+          id: "../../escaped-output",
+          title: "Evil ID Task",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", cron: "0 9 * * *", timezone: "Asia/Seoul" },
+          model: { provider: "custom", modelId: "mock", customEndpointId: "mock-llm" },
+          prompt: { body: "Hello" },
+        }),
+        "utf8"
+      );
+
+      // Case 2: task.id is syntactically valid but mismatches requested filename
+      fs.writeFileSync(
+        path.join(tasksDir, "mismatched-task.json"),
+        JSON.stringify({
+          id: "other-valid-task",
+          title: "Mismatched ID Task",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", cron: "0 9 * * *", timezone: "Asia/Seoul" },
+          model: { provider: "custom", modelId: "mock", customEndpointId: "mock-llm" },
+          prompt: { body: "Hello" },
+        }),
+        "utf8"
+      );
+
+      let evilFailed = false;
+      let evilStderr = "";
+      try {
+        await execFileAsync(
+          process.execPath,
+          [runnerPath, "--task", "evil-id-task", "--no-git", "--cwd", workspaceDir],
+          { env: { ...process.env, LINDA_MOCK_KEY: "secret" } }
+        );
+      } catch (err) {
+        evilFailed = true;
+        evilStderr = (err as { stderr?: string }).stderr || "";
+      }
+      expect(evilFailed).toBe(true);
+      expect(evilStderr).toContain("유효하지 않은 task.id");
+
+      let mismatchFailed = false;
+      let mismatchStderr = "";
+      try {
+        await execFileAsync(
+          process.execPath,
+          [runnerPath, "--task", "mismatched-task", "--no-git", "--cwd", workspaceDir],
+          { env: { ...process.env, LINDA_MOCK_KEY: "secret" } }
+        );
+      } catch (err) {
+        mismatchFailed = true;
+        mismatchStderr = (err as { stderr?: string }).stderr || "";
+      }
+      expect(mismatchFailed).toBe(true);
+      expect(mismatchStderr).toContain("일치하지 않습니다");
+
+      expect(llmHitCount).toBe(0);
+      expect(fs.existsSync(path.join(workspaceDir, "outputs"))).toBe(false);
+      expect(fs.existsSync(path.join(rootDir, "escaped-output"))).toBe(false);
+    } finally {
+      server.close();
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips malformed pending.taskId traversal entries in --collect-batches without blocking valid batches", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-path-confine-batch-"));
+    const workspaceDir = path.join(rootDir, "workspace");
+    const tasksDir = path.join(workspaceDir, ".linda", "tasks");
+    const pendingDir = path.join(workspaceDir, ".linda", "pending-batches");
+    fs.mkdirSync(tasksDir, { recursive: true });
+    fs.mkdirSync(pendingDir, { recursive: true });
+    const runnerPath = path.join(workspaceDir, ".linda", "runner.mjs");
+    fs.writeFileSync(runnerPath, generateRunnerScript(), "utf8");
+
+    const server = http.createServer((req, res) => {
+      if (req.url === "/v1beta/batches/valid-batch-1" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            name: "batches/valid-batch-1",
+            done: true,
+            metadata: { state: "BATCH_STATE_SUCCEEDED" },
+            response: {
+              inlinedResponses: {
+                inlinedResponses: [
+                  {
+                    response: {
+                      candidates: [
+                        {
+                          finishReason: "STOP",
+                          content: { parts: [{ text: "Valid batch output OK" }] },
+                        },
+                      ],
+                      usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 20 },
+                    },
+                  },
+                ],
+              },
+            },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const mockBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+    try {
+      fs.writeFileSync(
+        path.join(workspaceDir, ".linda", "config.json"),
+        JSON.stringify({ schemaVersion: 1, runnerVersion: "0.6.0", timezone: "Asia/Seoul" }),
+        "utf8"
+      );
+
+      // 1) Malformed pending batch with traversal pending.taskId (expired so it would otherwise write immediately without API)
+      fs.writeFileSync(
+        path.join(pendingDir, "01-malformed-traversal.json"),
+        JSON.stringify({
+          runId: "run_bad_1",
+          taskId: "../../escaped-batch",
+          taskTitle: "Traversal Batch",
+          provider: "gemini",
+          modelId: "gemini-2.5-flash",
+          externalBatchId: "batches/evil-1",
+          submittedAt: "2020-01-01T00:00:00.000Z",
+        }),
+        "utf8"
+      );
+
+      // 2) Pending batch with valid taskId whose task JSON on disk has tampered traversal id
+      fs.writeFileSync(
+        path.join(tasksDir, "tampered-batch-task.json"),
+        JSON.stringify({
+          id: "../../escaped-tampered",
+          title: "Tampered Task",
+          trigger: { timezone: "Asia/Seoul", mode: "recurring" },
+        }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(pendingDir, "02-tampered-task-json.json"),
+        JSON.stringify({
+          runId: "run_bad_2",
+          taskId: "tampered-batch-task",
+          taskTitle: "Tampered Batch",
+          provider: "gemini",
+          modelId: "gemini-2.5-flash",
+          externalBatchId: "batches/evil-2",
+          submittedAt: "2020-01-01T00:00:00.000Z",
+        }),
+        "utf8"
+      );
+
+      // 3) Valid pending batch that should still succeed
+      fs.writeFileSync(
+        path.join(tasksDir, "valid-batch-task.json"),
+        JSON.stringify({
+          id: "valid-batch-task",
+          title: "Valid Batch Task",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", cron: "0 9 * * *", timezone: "Asia/Seoul" },
+          model: { provider: "gemini", modelId: "gemini-2.5-flash", executionMode: "batch" },
+          prompt: { body: "Hi" },
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(pendingDir, "03-valid-batch.json"),
+        JSON.stringify({
+          runId: "run_good_1",
+          taskId: "valid-batch-task",
+          taskTitle: "Valid Batch Task",
+          provider: "gemini",
+          modelId: "gemini-2.5-flash",
+          externalBatchId: "batches/valid-batch-1",
+          submittedAt: new Date().toISOString(),
+        }),
+        "utf8"
+      );
+
+      const { stderr } = await execFileAsync(
+        process.execPath,
+        [runnerPath, "--collect-batches", "--no-git", "--cwd", workspaceDir],
+        {
+          env: {
+            ...process.env,
+            GEMINI_API_KEY: "test-key",
+            LINDA_GEMINI_BASE_URL: mockBaseUrl,
+          },
+        }
+      );
+
+      expect(stderr).toContain("유효하지 않은 pending.taskId");
+      expect(stderr).toContain("배치 작업 파일의 task.id가 유효하지 않거나 일치하지 않아 건너뜁니다");
+
+      // Escaped directories outside workspace/outputs/ must NOT exist
+      expect(fs.existsSync(path.join(rootDir, "escaped-batch"))).toBe(false);
+      expect(fs.existsSync(path.join(rootDir, "escaped-tampered"))).toBe(false);
+
+      // Valid pending batch WAS collected into outputs/valid-batch-task/
+      const validOutDir = path.join(workspaceDir, "outputs", "valid-batch-task");
+      expect(fs.existsSync(validOutDir)).toBe(true);
+      const mdFiles = fs.readdirSync(validOutDir).filter((f) => f.endsWith(".md"));
+      expect(mdFiles).toHaveLength(1);
+      const content = fs.readFileSync(path.join(validOutDir, mdFiles[0]), "utf8");
+      expect(content).toContain("Valid batch output OK");
+      expect(fs.existsSync(path.join(pendingDir, "03-valid-batch.json"))).toBe(false);
+    } finally {
+      server.close();
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+});
+

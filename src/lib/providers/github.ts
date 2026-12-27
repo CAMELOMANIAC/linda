@@ -10,22 +10,27 @@ import {
   generateRunnerScript,
   mergeGitAttributes,
 } from "../runner-template";
-import {
-  LindaTaskSchema,
-  type LindaConfig,
-  type LindaTask,
-} from "../schemas";
+import type { LindaConfig, LindaTask } from "../schemas";
 import type {
   ActiveRunStatus,
+  DirectoryFileEntry,
   FileChange,
+  ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
 } from "./types";
 import {
+  DIRECTORY_READ_CONCURRENCY,
   hasRemainingBatchUsage,
   loadAllTasks,
+  readDirectoryFilesViaRest,
   readWorkspaceConfig,
 } from "./workspace-store";
+import {
+  mapWithConcurrency,
+  PAGINATION_CONCURRENCY,
+  PAGINATION_MAX_PAGES,
+} from "./pagination";
 
 const GITHUB_API = "https://api.github.com";
 const GITHUB_GRAPHQL_API = "https://api.github.com/graphql";
@@ -61,8 +66,10 @@ query ListTaskFiles($owner: String!, $name: String!, $expression: String!) {
         entries {
           name
           type
+          oid
           object {
             ... on Blob {
+              oid
               text
               isTruncated
             }
@@ -235,21 +242,97 @@ export class GitHubActionsProvider implements SchedulerProvider {
     };
   }
 
-  private parseNextLinkPath(linkHeader: string | null): string | null {
-    if (!linkHeader) return null;
-    for (const part of linkHeader.split(",")) {
-      const match = part.match(/<([^>]+)>\s*;\s*rel="next"/i);
-      if (!match) continue;
+  private parseLinkHeader(linkHeader: string | null): {
+    nextPath: string | null;
+    lastPath: string | null;
+  } {
+    let nextPath: string | null = null;
+    let lastPath: string | null = null;
+    if (!linkHeader) return { nextPath, lastPath };
+
+    for (const match of linkHeader.matchAll(/<([^>]+)>([^<]*)/g)) {
       const rawUrl = match[1].trim();
+      const params = match[2];
+      const relMatch = params.match(/;\s*rel="(next|last)"/i);
+      if (!relMatch) continue;
+      const rel = relMatch[1].toLowerCase();
+
       try {
         const parsed = new URL(rawUrl);
-        if (parsed.origin !== GITHUB_API) return null;
-        return `${parsed.pathname}${parsed.search}`;
+        if (parsed.origin !== GITHUB_API) continue;
+        const path = `${parsed.pathname}${parsed.search}`;
+        if (rel === "next" && !nextPath) {
+          nextPath = path;
+        } else if (rel === "last" && !lastPath) {
+          lastPath = path;
+        }
       } catch {
-        return null;
+        continue;
       }
     }
-    return null;
+    return { nextPath, lastPath };
+  }
+
+  private parseLastPageUrl(
+    lastPath: string | null
+  ): { url: URL; lastPage: number } | null {
+    if (!lastPath) return null;
+    try {
+      const url = new URL(lastPath, GITHUB_API);
+      if (url.origin !== GITHUB_API) return null;
+      const pageParam = url.searchParams.get("page")?.trim() || "";
+      if (!/^\d+$/.test(pageParam)) return null;
+      const lastPage = Number.parseInt(pageParam, 10);
+      if (!Number.isSafeInteger(lastPage) || lastPage < 2) return null;
+      return { url, lastPage };
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchPaginatedPages<T>(initialPath: string): Promise<T[]> {
+    const first = await this.request<T>(initialPath);
+    const pages: T[] = [first.data];
+
+    const { nextPath: firstNextPath, lastPath } = this.parseLinkHeader(
+      first.headers.get("link")
+    );
+    const lastInfo = this.parseLastPageUrl(lastPath);
+
+    if (lastInfo) {
+      const targetLastPage = Math.min(lastInfo.lastPage, PAGINATION_MAX_PAGES);
+      const pageNumbers: number[] = [];
+      for (let p = 2; p <= targetLastPage; p++) {
+        pageNumbers.push(p);
+      }
+
+      const remaining = await mapWithConcurrency(
+        pageNumbers,
+        PAGINATION_CONCURRENCY,
+        async (pageNum) => {
+          const pageUrl = new URL(lastInfo.url.toString());
+          pageUrl.searchParams.set("page", String(pageNum));
+          const res = await this.request<T>(
+            `${pageUrl.pathname}${pageUrl.search}`
+          );
+          return res.data;
+        }
+      );
+
+      for (const data of remaining) {
+        pages.push(data);
+      }
+      return pages;
+    }
+
+    let nextPath = firstNextPath;
+    for (let page = 1; page < PAGINATION_MAX_PAGES && nextPath; page++) {
+      const { data, headers } = await this.request<T>(nextPath);
+      pages.push(data);
+      nextPath = this.parseLinkHeader(headers.get("link")).nextPath;
+    }
+
+    return pages;
   }
 
   private toRepoDescriptor(raw: {
@@ -331,29 +414,27 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async listRepositories(): Promise<RepoDescriptor[]> {
-    const MAX_PAGES = 10;
     const seen = new Set<string>();
     const results: RepoDescriptor[] = [];
-    let nextPath: string | null =
-      "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member";
+    const pages = await this.fetchPaginatedPages<
+      Array<{
+        owner: { login: string };
+        name: string;
+        full_name: string;
+        default_branch?: string;
+        private: boolean;
+        html_url: string;
+      }>
+    >(
+      "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member"
+    );
 
-    for (let page = 0; page < MAX_PAGES && nextPath; page++) {
-      const { data, headers } = await this.request<
-        Array<{
-          owner: { login: string };
-          name: string;
-          full_name: string;
-          default_branch?: string;
-          private: boolean;
-          html_url: string;
-        }>
-      >(nextPath);
+    for (const data of pages) {
       for (const r of data || []) {
         if (seen.has(r.full_name)) continue;
         seen.add(r.full_name);
         results.push(this.toRepoDescriptor(r));
       }
-      nextPath = this.parseNextLinkPath(headers.get("link"));
     }
     return results;
   }
@@ -725,9 +806,16 @@ export class GitHubActionsProvider implements SchedulerProvider {
     );
   }
 
-  async listTasks(repo: RepoDescriptor): Promise<LindaTask[]> {
+  async readDirectoryFiles(
+    repo: RepoDescriptor,
+    dirPath: string,
+    options?: ReadDirectoryFilesOptions
+  ): Promise<DirectoryFileEntry[]> {
     const branch = repo.defaultBranch || "main";
     const { owner, name } = this.splitOwnerName(repo);
+    const normalizedDir = dirPath.replace(/^\/+|\/+$/g, "");
+    const expression = normalizedDir ? `${branch}:${normalizedDir}` : `${branch}:`;
+    const extension = options?.extension;
 
     try {
       const res = await this.graphql<{
@@ -736,7 +824,9 @@ export class GitHubActionsProvider implements SchedulerProvider {
             entries?: Array<{
               name: string;
               type: string;
+              oid?: string | null;
               object?: {
+                oid?: string | null;
                 text?: string | null;
                 isTruncated?: boolean | null;
               } | null;
@@ -746,18 +836,18 @@ export class GitHubActionsProvider implements SchedulerProvider {
       }>(LIST_TASK_FILES_QUERY, {
         owner,
         name,
-        expression: `${branch}:.linda/tasks`,
+        expression,
       });
 
       if (res.errors && res.errors.length > 0) {
         throw new Error(
           res.errors.map((e) => e.message).filter(Boolean).join("; ") ||
-            "GraphQL listTasks error"
+            "GraphQL readDirectoryFiles error"
         );
       }
 
       if (!res.data || !res.data.repository) {
-        throw new Error("GraphQL listTasks returned no repository data");
+        throw new Error("GraphQL readDirectoryFiles returned no repository data");
       }
 
       const treeObj = res.data.repository.object;
@@ -765,46 +855,70 @@ export class GitHubActionsProvider implements SchedulerProvider {
         return [];
       }
       if (!Array.isArray(treeObj.entries)) {
-        throw new Error("GraphQL listTasks returned unexpected tree object");
+        throw new Error("GraphQL readDirectoryFiles returned unexpected tree object");
       }
 
-      const jsonEntries = treeObj.entries.filter(
-        (entry) => entry.type === "blob" && entry.name.endsWith(".json")
+      const matchingEntries = treeObj.entries.filter(
+        (entry) =>
+          entry.type === "blob" && (!extension || entry.name.endsWith(extension))
       );
 
-      const rawContents = await Promise.all(
-        jsonEntries.map(async (entry) => {
-          const blob = entry.object;
-          if (blob && typeof blob.text === "string" && !blob.isTruncated) {
-            return blob.text;
-          }
-          const fallbackFile = await this.readFile(
-            repo,
-            `.linda/tasks/${entry.name}`
-          );
-          return fallbackFile?.content ?? null;
-        })
-      );
+      const resolvedByIndex = new Array<DirectoryFileEntry | null>(
+        matchingEntries.length
+      ).fill(null);
+      const fallbackNeeded: Array<{ index: number; path: string }> = [];
 
-      const tasks: LindaTask[] = [];
-      for (const raw of rawContents) {
-        if (raw === null) continue;
-        try {
-          const parsed = LindaTaskSchema.safeParse(JSON.parse(raw));
-          if (parsed.success) {
-            tasks.push(parsed.data);
-          }
-        } catch {
-          // Ignore invalid task JSON
+      for (let i = 0; i < matchingEntries.length; i++) {
+        const entry = matchingEntries[i];
+        const entryPath = normalizedDir
+          ? `${normalizedDir}/${entry.name}`
+          : entry.name;
+        const blob = entry.object;
+        if (blob && typeof blob.text === "string" && !blob.isTruncated) {
+          const sha = blob.oid ?? entry.oid ?? undefined;
+          resolvedByIndex[i] = {
+            path: entryPath,
+            content: blob.text,
+            ...(sha ? { sha } : {}),
+          };
+        } else {
+          fallbackNeeded.push({ index: i, path: entryPath });
         }
       }
-      return tasks;
-    } catch (err) {
-      if (err instanceof GraphQLAuthError) {
-        throw err;
+
+      if (fallbackNeeded.length > 0) {
+        await mapWithConcurrency(
+          fallbackNeeded,
+          DIRECTORY_READ_CONCURRENCY,
+          async (item) => {
+            const file = await this.readFile(repo, item.path);
+            if (file) {
+              resolvedByIndex[item.index] = {
+                path: item.path,
+                content: file.content,
+                ...(file.sha !== undefined ? { sha: file.sha } : {}),
+              };
+            }
+          }
+        );
       }
-      return await loadAllTasks(this, repo);
+
+      return resolvedByIndex.filter(
+        (entry): entry is DirectoryFileEntry => entry !== null
+      );
+    } catch {
+      return await readDirectoryFilesViaRest(
+        this,
+        repo,
+        dirPath,
+        options,
+        DIRECTORY_READ_CONCURRENCY
+      );
     }
+  }
+
+  async listTasks(repo: RepoDescriptor): Promise<LindaTask[]> {
+    return loadAllTasks(this, repo);
   }
 
   async upsertTask(
@@ -1241,18 +1355,15 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {
-    const MAX_PAGES = 10;
     const names = new Set<string>();
-    let nextPath: string | null = `/repos/${repo.fullName}/actions/secrets?per_page=100`;
+    const pages = await this.fetchPaginatedPages<{
+      secrets: Array<{ name: string }>;
+    }>(`/repos/${repo.fullName}/actions/secrets?per_page=100`);
 
-    for (let page = 0; page < MAX_PAGES && nextPath; page++) {
-      const { data, headers } = await this.request<{
-        secrets: Array<{ name: string }>;
-      }>(nextPath);
-      for (const s of data.secrets || []) {
+    for (const data of pages) {
+      for (const s of data?.secrets || []) {
         names.add(s.name);
       }
-      nextPath = this.parseNextLinkPath(headers.get("link"));
     }
     return Array.from(names);
   }
