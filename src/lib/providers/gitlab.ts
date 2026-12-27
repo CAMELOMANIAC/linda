@@ -10,10 +10,7 @@ import {
   mergeGitAttributes,
 } from "../runner-template";
 import type { LindaConfig, LindaTask } from "../schemas";
-import {
-  assertSafeOutboundUrl,
-  isPrivateUrlBlockingEnabled,
-} from "../url-guard";
+import { safeFetch } from "../url-guard";
 import type {
   ActiveRunStatus,
   FileChange,
@@ -85,13 +82,8 @@ export class GitLabCIProvider implements SchedulerProvider {
     path: string,
     init: RequestInit = {}
   ): Promise<{ status: number; data: T; headers: Headers }> {
-    const blockPrivate = isPrivateUrlBlockingEnabled();
-    if (blockPrivate) {
-      await assertSafeOutboundUrl(this.baseUrl);
-    }
-    const res = await fetch(`${this.baseUrl}/api/v4${path}`, {
+    const res = await safeFetch(`${this.baseUrl}/api/v4${path}`, {
       ...init,
-      ...(blockPrivate ? { redirect: "error" as const } : {}),
       headers: {
         ...this.getAuthHeaders(),
         "Content-Type": "application/json",

@@ -16,14 +16,16 @@ const BodySchema = z.object({
   projectId: z.string().optional(),
 });
 
+const KNOWN_PAT_ERROR_MESSAGES = new Set([
+  "GitLab PAT에 'api' 권한이 필요합니다. (CI 변수 및 스케줄 관리에 사용)",
+  "GitLab PAT 인증에 실패했습니다. 토큰과 인스턴스 URL을 확인하세요.",
+]);
+
 function formatGitLabPatError(err: unknown): { message: string; status: number } {
   const status = (err as { status?: number } | null)?.status;
-  const raw = err instanceof Error ? err.message : "GitLab 연결에 실패했습니다.";
+  const raw = err instanceof Error ? err.message : "";
 
-  if (
-    raw.includes("권한이 필요합니다") ||
-    raw.includes("인증에 실패했습니다")
-  ) {
+  if (KNOWN_PAT_ERROR_MESSAGES.has(raw)) {
     return { message: raw, status: status === 403 ? 403 : 401 };
   }
   if (status === 401) {
@@ -45,12 +47,17 @@ function formatGitLabPatError(err: unknown): { message: string; status: number }
     };
   }
   if (raw.includes("fetch failed") || raw.includes("ECONNREFUSED") || raw.includes("ENOTFOUND")) {
+    console.error("[gitlab-pat] upstream connection failed:", err);
     return {
       message: "GitLab 인스턴스 URL에 연결할 수 없습니다. URL 오타 또는 네트워크 접근을 확인하세요.",
       status: 502,
     };
   }
-  return { message: raw, status: 401 };
+  console.error("[gitlab-pat] unexpected upstream error:", err);
+  return {
+    message: "GitLab 연결 또는 인증에 실패했습니다. 인스턴스 URL과 토큰을 확인하세요.",
+    status: 401,
+  };
 }
 
 export async function POST(request: Request) {
