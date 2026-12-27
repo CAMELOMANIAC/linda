@@ -2328,6 +2328,42 @@ function findBinaryOnPath(binaryName) {
   }
 }
 
+const SAFE_SUBPROCESS_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "NODE_ENV",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "USER",
+  "SHELL",
+  "TERM",
+  "NO_COLOR",
+];
+
+function buildSanitizedSubprocessEnv({ llmSecretKey = null, extraEnv = {} } = {}) {
+  const env = {};
+  for (const key of SAFE_SUBPROCESS_ENV_KEYS) {
+    if (process.env[key] !== undefined) {
+      env[key] = process.env[key];
+    }
+  }
+  if (llmSecretKey && process.env[llmSecretKey] !== undefined) {
+    env[llmSecretKey] = process.env[llmSecretKey];
+  }
+  for (const [k, v] of Object.entries(extraEnv || {})) {
+    if (v !== undefined) env[k] = String(v);
+  }
+  return env;
+}
+
 function resolveCodingAgentCommand(cli, cfg, prompt) {
   const customCmd = process.env.LINDA_CODING_AGENT_CMD?.trim();
   if (customCmd) {
@@ -2345,12 +2381,24 @@ function resolveCodingAgentCommand(cli, cfg, prompt) {
   const modelId = cfg.modelId ? String(cfg.modelId).trim() : "";
 
   if (cli === "codex") {
-    const args = ["exec", "--full-auto", ...(modelId ? ["--model", modelId] : []), prompt];
+    const args = [
+      "exec",
+      "--sandbox",
+      "workspace-write",
+      ...(modelId ? ["--model", modelId] : []),
+      prompt,
+    ];
     if (findBinaryOnPath("codex")) return { cmd: "codex", args, extraEnv: {} };
     return { cmd: "npx", args: ["-y", "@openai/codex", ...args], extraEnv: {} };
   }
   if (cli === "gemini") {
-    const args = ["-p", prompt, "--yolo", ...(modelId ? ["-m", modelId] : [])];
+    const args = [
+      "-p",
+      prompt,
+      "--approval-mode",
+      "auto_edit",
+      ...(modelId ? ["-m", modelId] : []),
+    ];
     if (findBinaryOnPath("gemini")) return { cmd: "gemini", args, extraEnv: {} };
     return { cmd: "npx", args: ["-y", "@google/gemini-cli", ...args], extraEnv: {} };
   }
@@ -2358,7 +2406,8 @@ function resolveCodingAgentCommand(cli, cfg, prompt) {
   const args = [
     "-p",
     prompt,
-    "--dangerously-skip-permissions",
+    "--allowedTools",
+    "Read,Edit,Write,Glob,Grep",
     "--max-turns",
     maxTurns,
     ...(modelId ? ["--model", modelId] : []),
@@ -2367,19 +2416,32 @@ function resolveCodingAgentCommand(cli, cfg, prompt) {
   return { cmd: "npx", args: ["-y", "@anthropic-ai/claude-code", ...args], extraEnv: {} };
 }
 
-function buildCloneUrl(provider, targetRepo, apiBase, token) {
+function stripUrlCredentials(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      parsed.username = "";
+      parsed.password = "";
+      return parsed.toString().replace(/\\/+$/, "");
+    }
+  } catch {
+    // Keep original if not a standard URL
+  }
+  return String(rawUrl || "").replace(/\\/+$/, "");
+}
+
+function buildCloneUrl(provider, targetRepo, apiBase) {
   const overrideBase = process.env.LINDA_GIT_CLONE_BASE_URL?.trim();
   if (overrideBase) {
     if (overrideBase.startsWith("file://") || overrideBase.startsWith("/")) {
       const normalizedBase = overrideBase.replace(/\\/+$/, "");
       return normalizedBase.endsWith(".git") ? normalizedBase : \`\${normalizedBase}/\${targetRepo}.git\`;
     }
-    return \`\${overrideBase.replace(/\\/+$/, "")}/\${targetRepo}.git\`;
+    const cleanBase = stripUrlCredentials(overrideBase);
+    return cleanBase.endsWith(".git") ? cleanBase : \`\${cleanBase}/\${targetRepo}.git\`;
   }
   if (provider === "github") {
-    return token
-      ? \`https://x-access-token:\${encodeURIComponent(token)}@github.com/\${targetRepo}.git\`
-      : \`https://github.com/\${targetRepo}.git\`;
+    return \`https://github.com/\${targetRepo}.git\`;
   }
   let host = "gitlab.com";
   let protocol = "https:";
@@ -2390,9 +2452,32 @@ function buildCloneUrl(provider, targetRepo, apiBase, token) {
   } catch {
     // Keep defaults
   }
-  return token
-    ? \`\${protocol}//oauth2:\${encodeURIComponent(token)}@\${host}/\${targetRepo}.git\`
-    : \`\${protocol}//\${host}/\${targetRepo}.git\`;
+  return \`\${protocol}//\${host}/\${targetRepo}.git\`;
+}
+
+function buildGitHttpAuthArgs(provider, cloneUrl, token) {
+  if (!token || !/^https?:\\/\\//i.test(String(cloneUrl || ""))) {
+    return { args: [], secretValue: null };
+  }
+  const username = provider === "github" ? "x-access-token" : "oauth2";
+  const basic = Buffer.from(\`\${username}:\${token}\`, "utf8").toString("base64");
+  return {
+    args: ["-c", \`http.extraHeader=Authorization: Basic \${basic}\`],
+    secretValue: basic,
+  };
+}
+
+function assertNoTokenInGitConfig(repoDir, token) {
+  if (!token) return;
+  const gitConfigPath = path.join(repoDir, ".git", "config");
+  if (!fs.existsSync(gitConfigPath)) return;
+  const content = fs.readFileSync(gitConfigPath, "utf8");
+  const encoded = encodeURIComponent(token);
+  if (content.includes(token) || (encoded && content.includes(encoded))) {
+    throw new Error(
+      "보안 가드레일: .git/config에 평문 Git 토큰이 남아 있어 코딩 에이전트 실행을 중단합니다."
+    );
+  }
 }
 
 function sanitizeBranchSegment(raw) {
@@ -2433,7 +2518,9 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
   }
 
   const { provider, apiBase, token } = resolveGitBaseAndToken(cfg.provider, cfg.baseUrl);
-  const cloneUrl = buildCloneUrl(provider, targetRepo, apiBase, token);
+  const cloneUrl = buildCloneUrl(provider, targetRepo, apiBase);
+  const gitAuth = buildGitHttpAuthArgs(provider, cloneUrl, token);
+  const allSecretValues = gitAuth.secretValue ? [...secretValues, gitAuth.secretValue] : secretValues;
   const timeoutMinutes = Math.max(5, Math.min(45, Number(cfg.timeoutMinutes) || 15));
   const linkedIssue = chainContext?.linkedIssue || null;
 
@@ -2444,15 +2531,16 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-agent-"));
   const repoDir = path.join(workDir, "repo");
   try {
-    const cloneRes = spawnSync("git", ["clone", "--depth", "50", cloneUrl, repoDir], {
+    const cloneRes = spawnSync("git", [...gitAuth.args, "clone", "--depth", "50", cloneUrl, repoDir], {
       encoding: "utf8",
       timeout: 120_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     });
     if (cloneRes.status !== 0) {
       throw new Error(
         maskSecrets(
           \`저장소 clone 실패 (\${targetRepo}): \${cloneRes.stderr || cloneRes.stdout || "알 수 없는 오류"}\`,
-          secretValues
+          allSecretValues
         )
       );
     }
@@ -2494,7 +2582,13 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
     spawnSync("git", ["config", "user.name", "Linda Coding Agent"], { cwd: repoDir });
     spawnSync("git", ["config", "user.email", "linda-bot@users.noreply.github.com"], { cwd: repoDir });
 
+    assertNoTokenInGitConfig(repoDir, token);
+
     const { cmd, args, extraEnv } = resolveCodingAgentCommand(cli, cfg, fullPrompt);
+    const agentEnv = buildSanitizedSubprocessEnv({
+      llmSecretKey: cfg.allowRunnerAuth ? null : secretKeyName,
+      extraEnv,
+    });
     console.log(\`[Linda] 코딩 에이전트 실행 시작: \${cli} (\${targetRepo}, 제한 \${timeoutMinutes}분)\`);
     const agentRes = spawnSync(cmd, args, {
       cwd: repoDir,
@@ -2502,7 +2596,7 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
       timeout: timeoutMinutes * 60 * 1000,
       killSignal: "SIGTERM",
       maxBuffer: 10 * 1024 * 1024,
-      env: { ...process.env, ...extraEnv },
+      env: agentEnv,
     });
 
     const combinedOutput = maskSecrets(
@@ -2552,6 +2646,7 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
         encoding: "utf8",
         timeout: 5 * 60 * 1000,
         maxBuffer: 5 * 1024 * 1024,
+        env: buildSanitizedSubprocessEnv(),
       });
       const testOut = maskSecrets(
         \`\${testRes.stdout || ""}\\n\${testRes.stderr || ""}\`.trim().slice(-2000),
@@ -2608,14 +2703,15 @@ async function runCodingAgentTask({ task, userPrompt, ts, chainContext, secretVa
     const activeBranch = (activeBranchRes.stdout || "").trim();
     assertSafeTargetBranch(activeBranch, baseBranch);
 
-    const pushRes = spawnSync("git", ["push", "-u", "origin", activeBranch], {
+    const pushRes = spawnSync("git", [...gitAuth.args, "push", "-u", "origin", activeBranch], {
       cwd: repoDir,
       encoding: "utf8",
       timeout: 120_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     });
     if (pushRes.status !== 0) {
       throw new Error(
-        maskSecrets(\`브랜치 푸시 실패 (\${activeBranch}): \${pushRes.stderr || pushRes.stdout || ""}\`, secretValues)
+        maskSecrets(\`브랜치 푸시 실패 (\${activeBranch}): \${pushRes.stderr || pushRes.stdout || ""}\`, allSecretValues)
       );
     }
 
@@ -3005,10 +3101,20 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
   try {
     const mentionResult = resolveMentions(cwd, task.prompt?.body || "", allTasks, task.mentionOptions);
     resolvedMentions = mentionResult.resolvedMentions;
-    const contextBlock = await fetchContextSources(task.contextSources || [], {
-      cwd,
-      taskId: task.id,
-    });
+    const hasExternalContextSources =
+      Array.isArray(task.contextSources) && task.contextSources.length > 0;
+    const allowExternalContext = Boolean(task.codingAgent?.allowExternalContext);
+    let contextBlock = "";
+    if (taskKind === "coding_agent" && hasExternalContextSources && !allowExternalContext) {
+      console.warn(
+        \`[Linda] 보안 가드레일: 코딩 에이전트 작업(\${task.id})의 외부 컨텍스트 소스(\${task.contextSources.length}개)는 allowExternalContext가 비활성화되어 있어 프롬프트에 포함하지 않습니다.\`
+      );
+    } else {
+      contextBlock = await fetchContextSources(task.contextSources || [], {
+        cwd,
+        taskId: task.id,
+      });
+    }
     const userPrompt = contextBlock
       ? \`\${mentionResult.promptBody}\\n\\n---\\n참고 외부 컨텍스트:\\n\${contextBlock}\`
       : mentionResult.promptBody;
