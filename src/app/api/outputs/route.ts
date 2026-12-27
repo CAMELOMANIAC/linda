@@ -1,5 +1,8 @@
-import matter from "gray-matter";
 import { NextResponse } from "next/server";
+import {
+  parseOutputFrontmatter,
+  UnsafeFrontmatterError,
+} from "@/lib/output-frontmatter";
 import { createProviderFromSession } from "@/lib/providers/factory";
 import type { OutputDocument } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
@@ -34,14 +37,20 @@ export async function GET(request: Request) {
       );
     }
 
-    const parsed = matter(file.content);
+    const { frontmatter, content } = parseOutputFrontmatter(file.content);
     const doc: OutputDocument = {
       path: filePath,
-      frontmatter: parsed.data as OutputDocument["frontmatter"],
-      content: parsed.content.trim(),
+      frontmatter,
+      content,
     };
     return NextResponse.json(doc);
   } catch (err) {
+    if (err instanceof UnsafeFrontmatterError) {
+      return NextResponse.json(
+        { error: "허용되지 않는 frontmatter 형식입니다." },
+        { status: 422 }
+      );
+    }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "결과물 로드 실패" },
       { status: 500 }
