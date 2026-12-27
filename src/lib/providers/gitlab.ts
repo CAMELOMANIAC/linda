@@ -16,12 +16,17 @@ import {
 } from "../url-guard";
 import type {
   ActiveRunStatus,
+  DirectoryFileEntry,
   FileChange,
+  ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
 } from "./types";
 import {
+  DIRECTORY_READ_CONCURRENCY,
   hasRemainingBatchUsage,
+  mapWithConcurrency,
+  readDirectoryFilesViaRest,
   readWorkspaceConfig,
 } from "./workspace-store";
 
@@ -37,6 +42,45 @@ interface GitLabProjectRaw {
 }
 
 const COMMIT_MAX_RETRIES = 2;
+const GITLAB_GRAPHQL_BLOB_CHUNK_SIZE = 100;
+const GITLAB_GRAPHQL_TREE_MAX_PAGES = 10;
+
+const GITLAB_LIST_DIRECTORY_TREE_QUERY = `
+query ListDirectoryTree($fullPath: ID!, $ref: String!, $path: String!, $after: String) {
+  project(fullPath: $fullPath) {
+    repository {
+      tree(path: $path, ref: $ref) {
+        blobs(first: 100, after: $after) {
+          nodes {
+            path
+            sha
+          }
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+const GITLAB_READ_DIRECTORY_BLOBS_QUERY = `
+query ReadDirectoryBlobs($fullPath: ID!, $ref: String!, $paths: [String!]!) {
+  project(fullPath: $fullPath) {
+    repository {
+      blobs(paths: $paths, ref: $ref) {
+        nodes {
+          path
+          sha
+          rawBlob
+        }
+      }
+    }
+  }
+}
+`;
 
 function defaultCommitRetryDelay(attempt: number): Promise<void> {
   const delayMs = 100 * (attempt + 1) + Math.floor(Math.random() * 100);
@@ -123,6 +167,55 @@ export class GitLabCIProvider implements SchedulerProvider {
       throw err;
     }
     return { status: res.status, data: json as T, headers: res.headers };
+  }
+
+  private async graphql<T>(
+    query: string,
+    variables: Record<string, unknown>
+  ): Promise<{ data?: T; errors?: Array<{ message?: string }>; status: number }> {
+    const blockPrivate = isPrivateUrlBlockingEnabled();
+    if (blockPrivate) {
+      await assertSafeOutboundUrl(this.baseUrl);
+    }
+    const res = await fetch(`${this.baseUrl}/api/graphql`, {
+      method: "POST",
+      ...(blockPrivate ? { redirect: "error" as const } : {}),
+      headers: {
+        ...this.getAuthHeaders(),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ query, variables }),
+      cache: "no-store",
+    });
+
+    const text = await res.text();
+    let json:
+      | { data?: T; errors?: Array<{ message?: string }>; message?: string }
+      | undefined;
+    try {
+      json = text ? JSON.parse(text) : undefined;
+    } catch {
+      json = undefined;
+    }
+
+    if (!res.ok) {
+      const msg = json?.message || text || `HTTP ${res.status}`;
+      const err = new Error(`GitLab GraphQL API ${res.status}: ${msg}`) as Error & {
+        status?: number;
+      };
+      err.status = res.status;
+      throw err;
+    }
+
+    if (!json || typeof json !== "object") {
+      throw new Error("GitLab GraphQL API returned invalid JSON payload");
+    }
+
+    return {
+      status: res.status,
+      data: json.data,
+      errors: json.errors,
+    };
   }
 
   private projectId(repo: RepoDescriptor): string {
@@ -355,6 +448,182 @@ export class GitLabCIProvider implements SchedulerProvider {
     } catch (err) {
       if ((err as { status?: number }).status === 404) return [];
       throw err;
+    }
+  }
+
+  async readDirectoryFiles(
+    repo: RepoDescriptor,
+    dirPath: string,
+    options?: ReadDirectoryFilesOptions
+  ): Promise<DirectoryFileEntry[]> {
+    const normalizedDir = dirPath.replace(/^\/+|\/+$/g, "");
+    const ref = repo.defaultBranch || "main";
+    const extension = options?.extension;
+
+    if (!repo.fullName) {
+      return readDirectoryFilesViaRest(
+        this,
+        repo,
+        dirPath,
+        options,
+        DIRECTORY_READ_CONCURRENCY
+      );
+    }
+
+    try {
+      const collectedPaths: string[] = [];
+      let after: string | null = null;
+
+      type GitLabTreeData = {
+        project?: {
+          repository?: {
+            tree?: {
+              blobs?: {
+                nodes?: Array<{ path?: string | null; sha?: string | null }> | null;
+                pageInfo?: {
+                  hasNextPage?: boolean | null;
+                  endCursor?: string | null;
+                } | null;
+              } | null;
+            } | null;
+          } | null;
+        } | null;
+      };
+
+      for (let page = 0; page < GITLAB_GRAPHQL_TREE_MAX_PAGES; page++) {
+        const treeRes: {
+          data?: GitLabTreeData;
+          errors?: Array<{ message?: string }>;
+          status: number;
+        } = await this.graphql<GitLabTreeData>(GITLAB_LIST_DIRECTORY_TREE_QUERY, {
+          fullPath: repo.fullName,
+          ref,
+          path: normalizedDir,
+          after,
+        });
+
+        if (treeRes.errors && treeRes.errors.length > 0) {
+          throw new Error(
+            treeRes.errors.map((e) => e.message).filter(Boolean).join("; ") ||
+              "GitLab GraphQL tree query error"
+          );
+        }
+
+        const project = treeRes.data?.project;
+        if (!project) {
+          throw new Error("GitLab GraphQL tree query returned no project");
+        }
+
+        const tree = project.repository?.tree;
+        if (!tree) {
+          return [];
+        }
+
+        const nodes = tree.blobs?.nodes;
+        if (!Array.isArray(nodes)) {
+          throw new Error("GitLab GraphQL tree query returned unexpected blobs payload");
+        }
+
+        for (const node of nodes) {
+          if (typeof node.path === "string" && node.path.length > 0) {
+            collectedPaths.push(node.path);
+          }
+        }
+
+        const pageInfo = tree.blobs?.pageInfo;
+        if (!pageInfo?.hasNextPage || !pageInfo.endCursor) {
+          break;
+        }
+        after = pageInfo.endCursor;
+      }
+
+      const matchingPaths = extension
+        ? collectedPaths.filter((p) => p.endsWith(extension))
+        : collectedPaths;
+
+      if (matchingPaths.length === 0) {
+        return [];
+      }
+
+      const byPath = new Map<string, DirectoryFileEntry>();
+
+      for (let i = 0; i < matchingPaths.length; i += GITLAB_GRAPHQL_BLOB_CHUNK_SIZE) {
+        const chunk = matchingPaths.slice(i, i + GITLAB_GRAPHQL_BLOB_CHUNK_SIZE);
+        const blobsRes = await this.graphql<{
+          project?: {
+            repository?: {
+              blobs?: {
+                nodes?: Array<{
+                  path?: string | null;
+                  sha?: string | null;
+                  rawBlob?: string | null;
+                }> | null;
+              } | null;
+            } | null;
+          } | null;
+        }>(GITLAB_READ_DIRECTORY_BLOBS_QUERY, {
+          fullPath: repo.fullName,
+          ref,
+          paths: chunk,
+        });
+
+        if (blobsRes.errors && blobsRes.errors.length > 0) {
+          throw new Error(
+            blobsRes.errors.map((e) => e.message).filter(Boolean).join("; ") ||
+              "GitLab GraphQL blobs query error"
+          );
+        }
+
+        const blobNodes = blobsRes.data?.project?.repository?.blobs?.nodes;
+        if (!Array.isArray(blobNodes)) {
+          throw new Error("GitLab GraphQL blobs query returned unexpected payload");
+        }
+
+        for (const node of blobNodes) {
+          if (typeof node.path === "string" && typeof node.rawBlob === "string") {
+            byPath.set(node.path, {
+              path: node.path,
+              content: node.rawBlob,
+              ...(node.sha ? { sha: node.sha } : {}),
+            });
+          }
+        }
+      }
+
+      const missingPaths = matchingPaths.filter((p) => !byPath.has(p));
+      if (missingPaths.length > 0) {
+        await mapWithConcurrency(
+          missingPaths,
+          DIRECTORY_READ_CONCURRENCY,
+          async (p) => {
+            const file = await this.readFile(repo, p);
+            if (file) {
+              byPath.set(p, {
+                path: p,
+                content: file.content,
+                ...(file.sha !== undefined ? { sha: file.sha } : {}),
+              });
+            }
+          }
+        );
+      }
+
+      const results: DirectoryFileEntry[] = [];
+      for (const p of matchingPaths) {
+        const entry = byPath.get(p);
+        if (entry) {
+          results.push(entry);
+        }
+      }
+      return results;
+    } catch {
+      return readDirectoryFilesViaRest(
+        this,
+        repo,
+        dirPath,
+        options,
+        DIRECTORY_READ_CONCURRENCY
+      );
     }
   }
 

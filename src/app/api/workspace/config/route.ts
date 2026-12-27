@@ -40,9 +40,7 @@ export async function PUT(request: Request) {
           session.repo,
           ".github/workflows/linda-batch-collector.yml"
         ),
-        provider.listTasks
-          ? provider.listTasks(session.repo)
-          : loadAllTasks(provider, session.repo),
+        loadAllTasks(provider, session.repo),
       ]);
 
       for (const task of allTasks) {
