@@ -26,6 +26,11 @@ import {
   loadAllTasks,
   readWorkspaceConfig,
 } from "./workspace-store";
+import {
+  mapWithConcurrency,
+  PAGINATION_CONCURRENCY,
+  PAGINATION_MAX_PAGES,
+} from "./pagination";
 
 const GITHUB_API = "https://api.github.com";
 const GITHUB_GRAPHQL_API = "https://api.github.com/graphql";
@@ -235,21 +240,97 @@ export class GitHubActionsProvider implements SchedulerProvider {
     };
   }
 
-  private parseNextLinkPath(linkHeader: string | null): string | null {
-    if (!linkHeader) return null;
-    for (const part of linkHeader.split(",")) {
-      const match = part.match(/<([^>]+)>\s*;\s*rel="next"/i);
-      if (!match) continue;
+  private parseLinkHeader(linkHeader: string | null): {
+    nextPath: string | null;
+    lastPath: string | null;
+  } {
+    let nextPath: string | null = null;
+    let lastPath: string | null = null;
+    if (!linkHeader) return { nextPath, lastPath };
+
+    for (const match of linkHeader.matchAll(/<([^>]+)>([^<]*)/g)) {
       const rawUrl = match[1].trim();
+      const params = match[2];
+      const relMatch = params.match(/;\s*rel="(next|last)"/i);
+      if (!relMatch) continue;
+      const rel = relMatch[1].toLowerCase();
+
       try {
         const parsed = new URL(rawUrl);
-        if (parsed.origin !== GITHUB_API) return null;
-        return `${parsed.pathname}${parsed.search}`;
+        if (parsed.origin !== GITHUB_API) continue;
+        const path = `${parsed.pathname}${parsed.search}`;
+        if (rel === "next" && !nextPath) {
+          nextPath = path;
+        } else if (rel === "last" && !lastPath) {
+          lastPath = path;
+        }
       } catch {
-        return null;
+        continue;
       }
     }
-    return null;
+    return { nextPath, lastPath };
+  }
+
+  private parseLastPageUrl(
+    lastPath: string | null
+  ): { url: URL; lastPage: number } | null {
+    if (!lastPath) return null;
+    try {
+      const url = new URL(lastPath, GITHUB_API);
+      if (url.origin !== GITHUB_API) return null;
+      const pageParam = url.searchParams.get("page")?.trim() || "";
+      if (!/^\d+$/.test(pageParam)) return null;
+      const lastPage = Number.parseInt(pageParam, 10);
+      if (!Number.isSafeInteger(lastPage) || lastPage < 2) return null;
+      return { url, lastPage };
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchPaginatedPages<T>(initialPath: string): Promise<T[]> {
+    const first = await this.request<T>(initialPath);
+    const pages: T[] = [first.data];
+
+    const { nextPath: firstNextPath, lastPath } = this.parseLinkHeader(
+      first.headers.get("link")
+    );
+    const lastInfo = this.parseLastPageUrl(lastPath);
+
+    if (lastInfo) {
+      const targetLastPage = Math.min(lastInfo.lastPage, PAGINATION_MAX_PAGES);
+      const pageNumbers: number[] = [];
+      for (let p = 2; p <= targetLastPage; p++) {
+        pageNumbers.push(p);
+      }
+
+      const remaining = await mapWithConcurrency(
+        pageNumbers,
+        PAGINATION_CONCURRENCY,
+        async (pageNum) => {
+          const pageUrl = new URL(lastInfo.url.toString());
+          pageUrl.searchParams.set("page", String(pageNum));
+          const res = await this.request<T>(
+            `${pageUrl.pathname}${pageUrl.search}`
+          );
+          return res.data;
+        }
+      );
+
+      for (const data of remaining) {
+        pages.push(data);
+      }
+      return pages;
+    }
+
+    let nextPath = firstNextPath;
+    for (let page = 1; page < PAGINATION_MAX_PAGES && nextPath; page++) {
+      const { data, headers } = await this.request<T>(nextPath);
+      pages.push(data);
+      nextPath = this.parseLinkHeader(headers.get("link")).nextPath;
+    }
+
+    return pages;
   }
 
   private toRepoDescriptor(raw: {
@@ -331,29 +412,27 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async listRepositories(): Promise<RepoDescriptor[]> {
-    const MAX_PAGES = 10;
     const seen = new Set<string>();
     const results: RepoDescriptor[] = [];
-    let nextPath: string | null =
-      "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member";
+    const pages = await this.fetchPaginatedPages<
+      Array<{
+        owner: { login: string };
+        name: string;
+        full_name: string;
+        default_branch?: string;
+        private: boolean;
+        html_url: string;
+      }>
+    >(
+      "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member"
+    );
 
-    for (let page = 0; page < MAX_PAGES && nextPath; page++) {
-      const { data, headers } = await this.request<
-        Array<{
-          owner: { login: string };
-          name: string;
-          full_name: string;
-          default_branch?: string;
-          private: boolean;
-          html_url: string;
-        }>
-      >(nextPath);
+    for (const data of pages) {
       for (const r of data || []) {
         if (seen.has(r.full_name)) continue;
         seen.add(r.full_name);
         results.push(this.toRepoDescriptor(r));
       }
-      nextPath = this.parseNextLinkPath(headers.get("link"));
     }
     return results;
   }
@@ -1241,18 +1320,15 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {
-    const MAX_PAGES = 10;
     const names = new Set<string>();
-    let nextPath: string | null = `/repos/${repo.fullName}/actions/secrets?per_page=100`;
+    const pages = await this.fetchPaginatedPages<{
+      secrets: Array<{ name: string }>;
+    }>(`/repos/${repo.fullName}/actions/secrets?per_page=100`);
 
-    for (let page = 0; page < MAX_PAGES && nextPath; page++) {
-      const { data, headers } = await this.request<{
-        secrets: Array<{ name: string }>;
-      }>(nextPath);
-      for (const s of data.secrets || []) {
+    for (const data of pages) {
+      for (const s of data?.secrets || []) {
         names.add(s.name);
       }
-      nextPath = this.parseNextLinkPath(headers.get("link"));
     }
     return Array.from(names);
   }
