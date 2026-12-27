@@ -68,26 +68,12 @@ export const AiProviderSchema = z.enum([
 ]);
 export type AiProvider = z.infer<typeof AiProviderSchema>;
 
-export const UrlContextSourceSchema = z.object({
-  type: z.literal("url"),
-  url: z.string().url(),
-  label: z.string().min(1).max(80).optional(),
-  maxItems: z.number().int().min(1).max(30).optional(),
-});
-
-export const RssContextSourceSchema = z.object({
-  type: z.literal("rss"),
-  url: z.string().url(),
-  label: z.string().min(1).max(80).optional(),
-  maxItems: z.number().int().min(1).max(30).optional(),
-});
-
-const BLOCKED_GIT_BASE_HOSTNAMES = new Set([
+const BLOCKED_OUTBOUND_HOSTNAMES = new Set([
   "localhost",
   "ip6-localhost",
   "ip6-loopback",
 ]);
-const BLOCKED_GIT_BASE_HOST_SUFFIXES = [".localhost"];
+const BLOCKED_OUTBOUND_HOST_SUFFIXES = [".localhost"];
 const GIT_REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
 
 function parseIpv4Octets(ip: string): number[] | null {
@@ -166,15 +152,15 @@ function isPrivateOrReservedIpv6(ip: string): boolean {
   return false;
 }
 
-function isBlockedGitBaseHost(rawHostname: string): boolean {
+export function isBlockedOutboundHost(rawHostname: string): boolean {
   const host = rawHostname
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
     .replace(/\.+$/, "");
   if (!host) return true;
   if (
-    BLOCKED_GIT_BASE_HOSTNAMES.has(host) ||
-    BLOCKED_GIT_BASE_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
+    BLOCKED_OUTBOUND_HOSTNAMES.has(host) ||
+    BLOCKED_OUTBOUND_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
   ) {
     return true;
   }
@@ -187,42 +173,63 @@ function isBlockedGitBaseHost(rawHostname: string): boolean {
   return false;
 }
 
-export const GitBaseUrlSchema = z
-  .string()
-  .trim()
-  .superRefine((val, ctx) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(val);
-    } catch {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "유효한 HTTPS baseUrl을 입력하세요.",
-      });
-      return;
-    }
-    if (parsed.protocol !== "https:") {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "baseUrl은 https:// 스킴만 허용됩니다.",
-      });
-      return;
-    }
-    if (parsed.username || parsed.password) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "baseUrl에는 인증 정보(username/password)를 포함할 수 없습니다.",
-      });
-      return;
-    }
-    if (isBlockedGitBaseHost(parsed.hostname)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "baseUrl에는 루프백 또는 사설/링크-로컬 IP 주소를 사용할 수 없습니다.",
-      });
-    }
-  })
-  .transform((val) => new URL(val).origin);
+export function createOutboundUrlSchema(fieldLabel = "URL") {
+  return z
+    .string()
+    .trim()
+    .superRefine((val, ctx) => {
+      let parsed: URL;
+      try {
+        parsed = new URL(val);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `유효한 HTTPS ${fieldLabel}을(를) 입력하세요.`,
+        });
+        return;
+      }
+      if (parsed.protocol !== "https:") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${fieldLabel}은(는) https:// 스킴만 허용됩니다.`,
+        });
+        return;
+      }
+      if (parsed.username || parsed.password) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${fieldLabel}에는 인증 정보(username/password)를 포함할 수 없습니다.`,
+        });
+        return;
+      }
+      if (isBlockedOutboundHost(parsed.hostname)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${fieldLabel}에는 루프백 또는 사설/링크-로컬 IP 주소를 사용할 수 없습니다.`,
+        });
+      }
+    });
+}
+
+export const SafeOutboundUrlSchema = createOutboundUrlSchema("URL");
+
+export const UrlContextSourceSchema = z.object({
+  type: z.literal("url"),
+  url: SafeOutboundUrlSchema,
+  label: z.string().min(1).max(80).optional(),
+  maxItems: z.number().int().min(1).max(30).optional(),
+});
+
+export const RssContextSourceSchema = z.object({
+  type: z.literal("rss"),
+  url: SafeOutboundUrlSchema,
+  label: z.string().min(1).max(80).optional(),
+  maxItems: z.number().int().min(1).max(30).optional(),
+});
+
+export const GitBaseUrlSchema = createOutboundUrlSchema("baseUrl").transform(
+  (val) => new URL(val).origin
+);
 
 export const GitRepoSlugSchema = z
   .string()
@@ -474,7 +481,7 @@ export type LindaTask = z.infer<typeof LindaTaskSchema>;
 export const CustomEndpointSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/),
   name: z.string().min(1).max(60),
-  baseUrl: z.string().url(),
+  baseUrl: createOutboundUrlSchema("baseUrl"),
   apiKeySecretName: z.string().regex(/^LINDA_[A-Z0-9_]+$/),
 });
 export type CustomEndpoint = z.infer<typeof CustomEndpointSchema>;

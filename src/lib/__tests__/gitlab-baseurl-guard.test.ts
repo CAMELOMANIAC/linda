@@ -593,6 +593,7 @@ describe("GitLab automation baseUrl HTTPS & trusted origin guardrails", () => {
       const env: NodeJS.ProcessEnv = {
         ...process.env,
         LINDA_MOCK_KEY: "test-mock-key",
+        LINDA_ALLOWED_PRIVATE_HOSTS: llmBaseUrl,
         CI_SERVER_URL: "https://gitlab.example.test",
         LINDA_GITLAB_BASE_URL: "https://gitlab.example.test",
         LINDA_GIT_TOKEN: MARKER_TOKEN,

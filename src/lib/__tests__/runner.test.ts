@@ -526,6 +526,7 @@ describe("runner.mjs end-to-end", () => {
           ...process.env,
           LINDA_MOCK_KEY: "secret-mock-key",
           LINDA_WEBHOOK_URL: `${baseUrl}/webhook`,
+          LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
         },
       }
     );
@@ -592,7 +593,7 @@ describe("runner.mjs end-to-end", () => {
       process.execPath,
       [path.join(tmpDir, ".linda", "runner.mjs"), "--task", "once-release", "--no-git", "--cwd", tmpDir],
       {
-        env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" },
+        env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key", LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl },
       }
     );
 
@@ -616,7 +617,7 @@ describe("runner.mjs end-to-end", () => {
         tmpDir,
       ],
       {
-        env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" },
+        env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key", LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl },
       }
     );
     expect(llmCalls.length).toBe(beforeCalls + 1);
@@ -662,6 +663,7 @@ describe("runner.mjs end-to-end", () => {
           LINDA_MOCK_KEY: "secret-mock-key",
           LINDA_GITHUB_API_BASE: baseUrl,
           LINDA_GIT_TOKEN: "ghp_test_token_123456",
+          LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
         },
       }
     );
@@ -886,6 +888,7 @@ describe("runner.mjs end-to-end", () => {
         GEMINI_API_KEY: "AIzaBatchKey",
         LINDA_MOCK_KEY: "secret-mock",
         LINDA_GEMINI_BASE_URL: baseUrl,
+        LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
       };
       const runnerPath = path.join(batchDir, ".linda", "runner.mjs");
 
@@ -1055,7 +1058,7 @@ describe("runner.mjs end-to-end", () => {
       await execFileAsync(
         process.execPath,
         [path.join(workDir, ".linda", "runner.mjs"), "--task", "git-once", "--cwd", workDir],
-        { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" } }
+        { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key", LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl } }
       );
 
       const { stdout: changedFiles } = await execFileAsync(
@@ -1138,14 +1141,14 @@ describe("runner.mjs end-to-end", () => {
       await execFileAsync(
         process.execPath,
         [path.join(cloneA, ".linda", "runner.mjs"), "--task", "task-a", "--cwd", cloneA],
-        { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" } }
+        { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key", LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl } }
       );
 
       // Clone B (stale base) executes task-b -> triggers real rebase conflict on YYYY-MM.jsonl
       await execFileAsync(
         process.execPath,
         [path.join(cloneB, ".linda", "runner.mjs"), "--task", "task-b", "--cwd", cloneB],
-        { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" } }
+        { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key", LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl } }
       );
 
       // Verify bare remote has all 3 log entries and both outputs
@@ -1230,7 +1233,7 @@ describe("runner.mjs end-to-end", () => {
         execFileAsync(
           process.execPath,
           [path.join(cloneB, ".linda", "runner.mjs"), "--task", "shared-once", "--cwd", cloneB],
-          { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" } }
+          { env: { ...process.env, LINDA_MOCK_KEY: "secret-mock-key", LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl } }
         )
       ).rejects.toThrow();
 
@@ -1389,6 +1392,7 @@ describe("runner.mjs end-to-end", () => {
         ...process.env,
         LINDA_MOCK_KEY: "secret-mock-key",
         LINDA_WEBHOOK_URL: `${baseUrl}/webhook`,
+        LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
         GITHUB_REPOSITORY: "owner/linda-workspace",
         GITHUB_REF_NAME: "main",
       };
@@ -1493,6 +1497,7 @@ describe("runner.mjs end-to-end", () => {
             LINDA_MOCK_KEY: "secret-mock-key",
             LINDA_GITHUB_API_BASE: baseUrl,
             LINDA_GIT_TOKEN: "ghp_test_token_123456",
+            LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
           },
         }
       );
@@ -1539,6 +1544,7 @@ describe("runner.mjs end-to-end", () => {
             LINDA_MOCK_KEY: "secret-mock-key",
             LINDA_GITHUB_API_BASE: baseUrl,
             LINDA_GIT_TOKEN: "ghp_test_token_123456",
+            LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
           },
         }
       );
@@ -1725,6 +1731,7 @@ describe("runner.mjs end-to-end", () => {
             LINDA_MOCK_KEY: "secret-mock-key",
             LINDA_GITHUB_API_BASE: baseUrl,
             LINDA_GIT_TOKEN: "ghp_test_token_123456",
+            LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
           },
         }
       );
@@ -1802,7 +1809,7 @@ describe("runner.mjs end-to-end", () => {
       );
 
       const runnerPath = path.join(budgetDir, ".linda", "runner.mjs");
-      const env = { ...process.env, LINDA_MOCK_KEY: "secret-mock-key" };
+      const env = { ...process.env, LINDA_MOCK_KEY: "secret-mock-key", LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl };
 
       const beforeCalls = llmCalls.length;
       // Scheduled run -> blocked
@@ -1959,6 +1966,7 @@ describe("runner.mjs bounded concurrency and early budget stops", () => {
             LINDA_MOCK_KEY: "secret",
             LINDA_GITHUB_API_BASE: baseUrl,
             LINDA_GIT_TOKEN: "token",
+            LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
           },
         }
       );
@@ -2142,6 +2150,7 @@ describe("runner.mjs bounded concurrency and early budget stops", () => {
             LINDA_GITHUB_API_BASE: baseUrl,
             LINDA_TRUSTED_GITLAB_ORIGINS: baseUrl,
             LINDA_GIT_TOKEN: "token",
+            LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
           },
         }
       );
@@ -2351,6 +2360,7 @@ describe("runner.mjs bounded concurrency and early budget stops", () => {
             LINDA_GITHUB_API_BASE: baseUrl,
             LINDA_TRUSTED_GITLAB_ORIGINS: baseUrl,
             LINDA_GIT_TOKEN: "token",
+            LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
           },
         }
       );
@@ -2605,6 +2615,7 @@ describe("GitLab baseUrl restriction and CI token scoping", () => {
           env: {
             ...env1,
             LINDA_MOCK_KEY: "secret",
+            LINDA_ALLOWED_PRIVATE_HOSTS: attackerBaseUrl,
             CI_SERVER_URL: "https://gitlab.example.test",
             LINDA_GIT_TOKEN: "TEST_MARKER_LINDA_GIT_TOKEN",
           },
@@ -2622,6 +2633,7 @@ describe("GitLab baseUrl restriction and CI token scoping", () => {
           env: {
             ...env2,
             LINDA_MOCK_KEY: "secret",
+            LINDA_ALLOWED_PRIVATE_HOSTS: attackerBaseUrl,
             CI_SERVER_URL: "https://gitlab.example.test",
             CI_JOB_TOKEN: "TEST_MARKER_CI_JOB_TOKEN",
           },
@@ -2760,6 +2772,7 @@ describe("GitLab baseUrl restriction and CI token scoping", () => {
           env: {
             ...process.env,
             LINDA_MOCK_KEY: "secret",
+            LINDA_ALLOWED_PRIVATE_HOSTS: mockBaseUrl,
             LINDA_TRUSTED_GITLAB_ORIGINS: mockBaseUrl,
             LINDA_GIT_TOKEN: "TEST_MARKER_REDIRECT_TOKEN",
           },
