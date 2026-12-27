@@ -737,6 +737,23 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     setSelectedCalendarItem(item);
   }, []);
 
+  const handleSelectDayToWeek = useCallback((dt: Date) => {
+    setSelectedDate(dt);
+    setViewMode("week");
+  }, []);
+
+  const handleAddTaskOnDate = useCallback((dt: Date) => {
+    setEditingTask(null);
+    setInitialSlotDate(dt);
+    setEditorOpen(true);
+  }, []);
+
+  const handleEditTask = useCallback((task: LindaTask) => {
+    setEditingTask(task);
+    setInitialSlotDate(null);
+    setEditorOpen(true);
+  }, []);
+
   const handleSelectChainTask = useCallback(
     (taskId: string) => {
       const dateKey = selectedCalendarItem?.dateKey || null;
@@ -1159,11 +1176,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           onRunNow={async (taskId) => {
             await handleRunNow(taskId).catch(() => {});
           }}
-          onEditTask={(task) => {
-            setEditingTask(task);
-            setInitialSlotDate(null);
-            setEditorOpen(true);
-          }}
+          onEditTask={handleEditTask}
         />
       ) : (
         <div className="flex flex-1 min-h-0 overflow-hidden">
@@ -1181,11 +1194,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             showChecklist={!loading && !checklistDismissed && !onboardingProgress.allCoreDone}
             onOpenWizard={handleOpenWizard}
             onDismissChecklist={handleDismissChecklist}
-            onEditTask={(task) => {
-              setEditingTask(task);
-              setInitialSlotDate(null);
-              setEditorOpen(true);
-            }}
+            onEditTask={handleEditTask}
             onToggleTask={handleToggleTask}
             onOpenOutput={(log) => {
               const dt = new Date(log.startedAt);
@@ -1212,11 +1221,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               tasks={tasks}
               syncingTaskIds={syncingTaskIds}
               logs={logs}
-              onEditTask={(task) => {
-                setEditingTask(task);
-                setInitialSlotDate(null);
-                setEditorOpen(true);
-              }}
+              onEditTask={handleEditTask}
               onOpenOutput={setViewingLog}
             />
           ) : viewMode === "month" ? (
@@ -1234,15 +1239,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               chainEdges={calendarChainEdges}
               subtleChainMode={calendarSubtleChainMode}
               layoutVersion={selectedCalendarItem ? "preview-open" : "preview-closed"}
-              onSelectDayToWeek={(dt) => {
-                setSelectedDate(dt);
-                setViewMode("week");
-              }}
-              onAddTaskOnDate={(dt) => {
-                setEditingTask(null);
-                setInitialSlotDate(dt);
-                setEditorOpen(true);
-              }}
+              onSelectDayToWeek={handleSelectDayToWeek}
+              onAddTaskOnDate={handleAddTaskOnDate}
               onSelectCalendarItem={handleSelectCalendarItem}
             />
           ) : (
@@ -1260,11 +1258,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               chainEdges={calendarChainEdges}
               subtleChainMode={calendarSubtleChainMode}
               layoutVersion={selectedCalendarItem ? "preview-open" : "preview-closed"}
-              onSlotClick={(dt) => {
-                setEditingTask(null);
-                setInitialSlotDate(dt);
-                setEditorOpen(true);
-              }}
+              onSlotClick={handleAddTaskOnDate}
               onSelectCalendarItem={handleSelectCalendarItem}
               onRescheduleTask={handleRescheduleTask}
             />
@@ -1286,11 +1280,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               onRunNow={async (taskId) => {
                 await handleRunNow(taskId).catch(() => {});
               }}
-              onEditTask={(task) => {
-                setEditingTask(task);
-                setInitialSlotDate(null);
-                setEditorOpen(true);
-              }}
+              onEditTask={handleEditTask}
               onDeleteTask={handleDeleteTask}
             />
           ) : null}
