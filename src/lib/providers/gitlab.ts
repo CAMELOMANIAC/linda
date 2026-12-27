@@ -26,6 +26,12 @@ import {
   readDirectoryFilesViaRest,
   readWorkspaceConfig,
 } from "./workspace-store";
+import {
+  mapWithConcurrency,
+  PAGINATION_CONCURRENCY,
+  PAGINATION_MAX_PAGES,
+  parsePositiveIntHeader,
+} from "./pagination";
 
 interface GitLabProjectRaw {
   id: number;
@@ -277,26 +283,68 @@ export class GitLabCIProvider implements SchedulerProvider {
     };
   }
 
+  private async fetchPaginatedPages<T>(
+    buildPath: (page: number) => string
+  ): Promise<T[]> {
+    const first = await this.request<T>(buildPath(1));
+    const pages: T[] = [first.data];
+
+    const totalPages = parsePositiveIntHeader(
+      first.headers.get("x-total-pages")
+    );
+    if (totalPages !== null) {
+      if (totalPages <= 1) return pages;
+      const targetLastPage = Math.min(totalPages, PAGINATION_MAX_PAGES);
+      const pageNumbers: number[] = [];
+      for (let p = 2; p <= targetLastPage; p++) {
+        pageNumbers.push(p);
+      }
+
+      const remaining = await mapWithConcurrency(
+        pageNumbers,
+        PAGINATION_CONCURRENCY,
+        async (pageNum) => {
+          const res = await this.request<T>(buildPath(pageNum));
+          return res.data;
+        }
+      );
+
+      for (const data of remaining) {
+        pages.push(data);
+      }
+      return pages;
+    }
+
+    let page = 1;
+    let nextHeader = first.headers.get("x-next-page");
+    for (let i = 1; i < PAGINATION_MAX_PAGES; i++) {
+      const nextPage = nextHeader?.trim() || "";
+      if (!nextPage) break;
+      const parsedNext = Number.parseInt(nextPage, 10);
+      if (!Number.isFinite(parsedNext) || parsedNext <= page) break;
+      page = parsedNext;
+      const { data, headers } = await this.request<T>(buildPath(page));
+      pages.push(data);
+      nextHeader = headers.get("x-next-page");
+    }
+
+    return pages;
+  }
+
   async listRepositories(): Promise<RepoDescriptor[]> {
-    const MAX_PAGES = 10;
     const seen = new Set<string>();
     const results: RepoDescriptor[] = [];
-    let page = 1;
-
-    for (let i = 0; i < MAX_PAGES; i++) {
-      const { data, headers } = await this.request<GitLabProjectRaw[]>(
+    const pages = await this.fetchPaginatedPages<GitLabProjectRaw[]>(
+      (page) =>
         `/projects?membership=true&simple=true&per_page=100&order_by=last_activity_at&page=${page}`
-      );
+    );
+
+    for (const data of pages) {
       for (const p of data || []) {
         if (seen.has(p.path_with_namespace)) continue;
         seen.add(p.path_with_namespace);
         results.push(this.toRepoDescriptor(p));
       }
-      const nextPage = headers.get("x-next-page")?.trim() || "";
-      if (!nextPage) break;
-      const parsedNext = Number.parseInt(nextPage, 10);
-      if (!Number.isFinite(parsedNext) || parsedNext <= page) break;
-      page = parsedNext;
     }
     return results;
   }
@@ -339,17 +387,26 @@ export class GitLabCIProvider implements SchedulerProvider {
     repo: RepoDescriptor
   ): Promise<"existing" | "pat" | "project_token" | "oauth_fallback" | "skipped"> {
     if (!this.accessToken) return "skipped";
+    let knownAbsent = false;
     try {
-      const names = await this.listSecretNames(repo);
-      if (names.includes("LINDA_GIT_TOKEN")) {
+      if (await this.hasVariable(repo, "LINDA_GIT_TOKEN")) {
         return "existing";
       }
+      knownAbsent = true;
     } catch {
       // Proceed to attempt storing token
     }
 
+    const saveToken = async (token: string) => {
+      if (knownAbsent) {
+        await this.writeVariable(repo, "LINDA_GIT_TOKEN", token, false);
+      } else {
+        await this.upsertSecret(repo, "LINDA_GIT_TOKEN", token);
+      }
+    };
+
     if (this.authType === "pat") {
-      await this.upsertSecret(repo, "LINDA_GIT_TOKEN", this.accessToken);
+      await saveToken(this.accessToken);
       return "pat";
     }
 
@@ -370,13 +427,13 @@ export class GitLabCIProvider implements SchedulerProvider {
           }
         );
         if (created?.token) {
-          await this.upsertSecret(repo, "LINDA_GIT_TOKEN", created.token);
+          await saveToken(created.token);
           return "project_token";
         }
       } catch {
         // Fallback for plans without Project Access Tokens (e.g., GitLab.com Free)
       }
-      await this.upsertSecret(repo, "LINDA_GIT_TOKEN", this.accessToken);
+      await saveToken(this.accessToken);
       return "oauth_fallback";
     }
 
@@ -993,34 +1050,43 @@ export class GitLabCIProvider implements SchedulerProvider {
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {
-    const MAX_PAGES = 10;
     const names = new Set<string>();
-    let page = 1;
-
-    for (let i = 0; i < MAX_PAGES; i++) {
-      const { data, headers } = await this.request<Array<{ key: string }>>(
+    const pages = await this.fetchPaginatedPages<Array<{ key: string }>>(
+      (page) =>
         `/projects/${this.projectId(repo)}/variables?per_page=100&page=${page}`
-      );
+    );
+
+    for (const data of pages) {
       for (const v of data || []) {
         names.add(v.key);
       }
-      const nextPage = headers.get("x-next-page")?.trim() || "";
-      if (!nextPage) break;
-      const parsedNext = Number.parseInt(nextPage, 10);
-      if (!Number.isFinite(parsedNext) || parsedNext <= page) break;
-      page = parsedNext;
     }
     return Array.from(names);
   }
 
-  async upsertSecret(
+  private async hasVariable(
+    repo: RepoDescriptor,
+    name: string
+  ): Promise<boolean> {
+    try {
+      await this.request(
+        `/projects/${this.projectId(repo)}/variables/${encodeURIComponent(name)}`
+      );
+      return true;
+    } catch (err) {
+      if ((err as { status?: number } | null)?.status === 404) {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  private async writeVariable(
     repo: RepoDescriptor,
     name: string,
-    value: string
+    value: string,
+    exists: boolean
   ): Promise<void> {
-    const existing = await this.listSecretNames(repo);
-    const exists = existing.includes(name);
-
     const sendVar = async (masked: boolean) => {
       const payload = {
         key: name,
@@ -1049,6 +1115,15 @@ export class GitLabCIProvider implements SchedulerProvider {
       // GitLab rejects masked=true for values < 8 chars or containing certain chars
       await sendVar(false);
     }
+  }
+
+  async upsertSecret(
+    repo: RepoDescriptor,
+    name: string,
+    value: string
+  ): Promise<void> {
+    const exists = await this.hasVariable(repo, name);
+    await this.writeVariable(repo, name, value, exists);
   }
 
   async deleteSecret(repo: RepoDescriptor, name: string): Promise<void> {

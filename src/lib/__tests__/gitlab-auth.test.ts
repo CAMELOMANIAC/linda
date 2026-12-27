@@ -178,9 +178,10 @@ describe("GitLab OAuth token refresh & LINDA_GIT_TOKEN provisioning", () => {
   });
 
   it("ensureGitToken preserves existing LINDA_GIT_TOKEN", async () => {
-    const fetchMock = vi.fn(async (url: RequestInfo | URL) => {
-      if (String(url).includes("/variables?")) {
-        return new Response(JSON.stringify([{ key: "LINDA_GIT_TOKEN" }]), {
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith("/variables/LINDA_GIT_TOKEN") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ key: "LINDA_GIT_TOKEN" }), {
           status: 200,
         });
       }
@@ -202,8 +203,10 @@ describe("GitLab OAuth token refresh & LINDA_GIT_TOKEN provisioning", () => {
     const savedVars: Array<{ key: string; value: string }> = [];
     globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
       const u = String(url);
-      if (u.includes("/variables?")) {
-        return new Response(JSON.stringify([]), { status: 200 });
+      if (u.endsWith("/variables/LINDA_GIT_TOKEN") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ message: "404 Variable Not Found" }), {
+          status: 404,
+        });
       }
       if (u.endsWith("/access_tokens") && init?.method === "POST") {
         return new Response(JSON.stringify({ token: "glpat-project-runner" }), {
@@ -236,8 +239,10 @@ describe("GitLab OAuth token refresh & LINDA_GIT_TOKEN provisioning", () => {
     const savedVars: Array<{ key: string; value: string }> = [];
     globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
       const u = String(url);
-      if (u.includes("/variables?")) {
-        return new Response(JSON.stringify([]), { status: 200 });
+      if (u.endsWith("/variables/LINDA_GIT_TOKEN") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ message: "404 Variable Not Found" }), {
+          status: 404,
+        });
       }
       if (u.endsWith("/access_tokens") && init?.method === "POST") {
         return new Response(JSON.stringify({ message: "403 Forbidden" }), {
