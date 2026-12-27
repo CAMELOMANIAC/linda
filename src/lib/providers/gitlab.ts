@@ -10,7 +10,11 @@ import {
   mergeGitAttributes,
 } from "../runner-template";
 import type { LindaConfig, LindaTask } from "../schemas";
-import { safeFetch } from "../url-guard";
+import {
+  assertSafeOutboundUrl,
+  isPrivateUrlBlockingEnabled,
+  safeFetch,
+} from "../url-guard";
 import type {
   ActiveRunStatus,
   DirectoryFileEntry,
@@ -22,7 +26,6 @@ import type {
 import {
   DIRECTORY_READ_CONCURRENCY,
   hasRemainingBatchUsage,
-  mapWithConcurrency,
   readDirectoryFilesViaRest,
   readWorkspaceConfig,
 } from "./workspace-store";
