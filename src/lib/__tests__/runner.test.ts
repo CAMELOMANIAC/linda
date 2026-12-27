@@ -2777,3 +2777,333 @@ describe("GitLab baseUrl restriction and CI token scoping", () => {
     }
   });
 });
+
+describe("task ID validation and path confinement", () => {
+  it("rejects traversal and invalid --task / LINDA_TASK_ID values without reading outside .linda/tasks/", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-path-confine-cli-"));
+    const workspaceDir = path.join(rootDir, "workspace");
+    const tasksDir = path.join(workspaceDir, ".linda", "tasks");
+    fs.mkdirSync(tasksDir, { recursive: true });
+    const runnerPath = path.join(workspaceDir, ".linda", "runner.mjs");
+    fs.writeFileSync(runnerPath, generateRunnerScript(), "utf8");
+
+    // Place decoy task files outside .linda/tasks/ (both one level up and outside workspace)
+    const decoyTask = {
+      id: "../../escaped-output",
+      title: "Outside Decoy",
+      enabled: true,
+      status: "active",
+      trigger: { type: "schedule", mode: "recurring", cron: "0 9 * * *", timezone: "Asia/Seoul" },
+      model: { provider: "custom", modelId: "mock", customEndpointId: "mock-llm" },
+      prompt: { body: "Should never run" },
+    };
+    fs.writeFileSync(path.join(workspaceDir, ".linda", "outside-task.json"), JSON.stringify(decoyTask), "utf8");
+    fs.writeFileSync(path.join(rootDir, "outside-task.json"), JSON.stringify(decoyTask), "utf8");
+
+    const invalidTaskIds = [
+      "../outside-task",
+      "../../../outside-task",
+      "InvalidUpper",
+      "bad/slash",
+      "bad\\backslash",
+      "a",
+    ];
+
+    try {
+      for (const badId of invalidTaskIds) {
+        let failed = false;
+        let stderr = "";
+        try {
+          await execFileAsync(
+            process.execPath,
+            [runnerPath, "--task", badId, "--no-git", "--cwd", workspaceDir],
+            { env: { ...process.env } }
+          );
+        } catch (err) {
+          failed = true;
+          stderr = (err as { stderr?: string }).stderr || "";
+        }
+        expect(failed, `expected --task ${badId} to fail`).toBe(true);
+        expect(stderr).toContain("유효하지 않은 taskId");
+      }
+
+      // Also verify LINDA_TASK_ID environment variable is rejected
+      let envFailed = false;
+      let envStderr = "";
+      try {
+        await execFileAsync(
+          process.execPath,
+          [runnerPath, "--no-git", "--cwd", workspaceDir],
+          { env: { ...process.env, LINDA_TASK_ID: "../outside-task" } }
+        );
+      } catch (err) {
+        envFailed = true;
+        envStderr = (err as { stderr?: string }).stderr || "";
+      }
+      expect(envFailed).toBe(true);
+      expect(envStderr).toContain("유효하지 않은 taskId");
+
+      // Confirm zero files were written to outputs/ or escaped paths
+      expect(fs.existsSync(path.join(workspaceDir, "outputs"))).toBe(false);
+      expect(fs.existsSync(path.join(rootDir, "escaped-output"))).toBe(false);
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects task JSON with traversal or mismatched id before writing to outputs/", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-path-confine-taskid-"));
+    const workspaceDir = path.join(rootDir, "workspace");
+    const tasksDir = path.join(workspaceDir, ".linda", "tasks");
+    fs.mkdirSync(tasksDir, { recursive: true });
+    const runnerPath = path.join(workspaceDir, ".linda", "runner.mjs");
+    fs.writeFileSync(runnerPath, generateRunnerScript(), "utf8");
+
+    let llmHitCount = 0;
+    const server = http.createServer((_req, res) => {
+      llmHitCount++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "should not run" } }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const mockBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+    try {
+      fs.writeFileSync(
+        path.join(workspaceDir, ".linda", "config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runnerVersion: "0.6.0",
+          timezone: "Asia/Seoul",
+          customEndpoints: [
+            { id: "mock-llm", name: "Mock", baseUrl: `${mockBaseUrl}/v1`, apiKeySecretName: "LINDA_MOCK_KEY" },
+          ],
+        }),
+        "utf8"
+      );
+
+      // Case 1: task.id contains path traversal
+      fs.writeFileSync(
+        path.join(tasksDir, "evil-id-task.json"),
+        JSON.stringify({
+          id: "../../escaped-output",
+          title: "Evil ID Task",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", cron: "0 9 * * *", timezone: "Asia/Seoul" },
+          model: { provider: "custom", modelId: "mock", customEndpointId: "mock-llm" },
+          prompt: { body: "Hello" },
+        }),
+        "utf8"
+      );
+
+      // Case 2: task.id is syntactically valid but mismatches requested filename
+      fs.writeFileSync(
+        path.join(tasksDir, "mismatched-task.json"),
+        JSON.stringify({
+          id: "other-valid-task",
+          title: "Mismatched ID Task",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", cron: "0 9 * * *", timezone: "Asia/Seoul" },
+          model: { provider: "custom", modelId: "mock", customEndpointId: "mock-llm" },
+          prompt: { body: "Hello" },
+        }),
+        "utf8"
+      );
+
+      let evilFailed = false;
+      let evilStderr = "";
+      try {
+        await execFileAsync(
+          process.execPath,
+          [runnerPath, "--task", "evil-id-task", "--no-git", "--cwd", workspaceDir],
+          { env: { ...process.env, LINDA_MOCK_KEY: "secret" } }
+        );
+      } catch (err) {
+        evilFailed = true;
+        evilStderr = (err as { stderr?: string }).stderr || "";
+      }
+      expect(evilFailed).toBe(true);
+      expect(evilStderr).toContain("유효하지 않은 task.id");
+
+      let mismatchFailed = false;
+      let mismatchStderr = "";
+      try {
+        await execFileAsync(
+          process.execPath,
+          [runnerPath, "--task", "mismatched-task", "--no-git", "--cwd", workspaceDir],
+          { env: { ...process.env, LINDA_MOCK_KEY: "secret" } }
+        );
+      } catch (err) {
+        mismatchFailed = true;
+        mismatchStderr = (err as { stderr?: string }).stderr || "";
+      }
+      expect(mismatchFailed).toBe(true);
+      expect(mismatchStderr).toContain("일치하지 않습니다");
+
+      expect(llmHitCount).toBe(0);
+      expect(fs.existsSync(path.join(workspaceDir, "outputs"))).toBe(false);
+      expect(fs.existsSync(path.join(rootDir, "escaped-output"))).toBe(false);
+    } finally {
+      server.close();
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips malformed pending.taskId traversal entries in --collect-batches without blocking valid batches", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "linda-path-confine-batch-"));
+    const workspaceDir = path.join(rootDir, "workspace");
+    const tasksDir = path.join(workspaceDir, ".linda", "tasks");
+    const pendingDir = path.join(workspaceDir, ".linda", "pending-batches");
+    fs.mkdirSync(tasksDir, { recursive: true });
+    fs.mkdirSync(pendingDir, { recursive: true });
+    const runnerPath = path.join(workspaceDir, ".linda", "runner.mjs");
+    fs.writeFileSync(runnerPath, generateRunnerScript(), "utf8");
+
+    const server = http.createServer((req, res) => {
+      if (req.url === "/v1beta/batches/valid-batch-1" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            name: "batches/valid-batch-1",
+            done: true,
+            metadata: { state: "BATCH_STATE_SUCCEEDED" },
+            response: {
+              inlinedResponses: {
+                inlinedResponses: [
+                  {
+                    response: {
+                      candidates: [
+                        {
+                          finishReason: "STOP",
+                          content: { parts: [{ text: "Valid batch output OK" }] },
+                        },
+                      ],
+                      usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 20 },
+                    },
+                  },
+                ],
+              },
+            },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const mockBaseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+    try {
+      fs.writeFileSync(
+        path.join(workspaceDir, ".linda", "config.json"),
+        JSON.stringify({ schemaVersion: 1, runnerVersion: "0.6.0", timezone: "Asia/Seoul" }),
+        "utf8"
+      );
+
+      // 1) Malformed pending batch with traversal pending.taskId (expired so it would otherwise write immediately without API)
+      fs.writeFileSync(
+        path.join(pendingDir, "01-malformed-traversal.json"),
+        JSON.stringify({
+          runId: "run_bad_1",
+          taskId: "../../escaped-batch",
+          taskTitle: "Traversal Batch",
+          provider: "gemini",
+          modelId: "gemini-2.5-flash",
+          externalBatchId: "batches/evil-1",
+          submittedAt: "2020-01-01T00:00:00.000Z",
+        }),
+        "utf8"
+      );
+
+      // 2) Pending batch with valid taskId whose task JSON on disk has tampered traversal id
+      fs.writeFileSync(
+        path.join(tasksDir, "tampered-batch-task.json"),
+        JSON.stringify({
+          id: "../../escaped-tampered",
+          title: "Tampered Task",
+          trigger: { timezone: "Asia/Seoul", mode: "recurring" },
+        }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(pendingDir, "02-tampered-task-json.json"),
+        JSON.stringify({
+          runId: "run_bad_2",
+          taskId: "tampered-batch-task",
+          taskTitle: "Tampered Batch",
+          provider: "gemini",
+          modelId: "gemini-2.5-flash",
+          externalBatchId: "batches/evil-2",
+          submittedAt: "2020-01-01T00:00:00.000Z",
+        }),
+        "utf8"
+      );
+
+      // 3) Valid pending batch that should still succeed
+      fs.writeFileSync(
+        path.join(tasksDir, "valid-batch-task.json"),
+        JSON.stringify({
+          id: "valid-batch-task",
+          title: "Valid Batch Task",
+          enabled: true,
+          status: "active",
+          trigger: { type: "schedule", mode: "recurring", cron: "0 9 * * *", timezone: "Asia/Seoul" },
+          model: { provider: "gemini", modelId: "gemini-2.5-flash", executionMode: "batch" },
+          prompt: { body: "Hi" },
+          notifications: { enabled: false, onSuccess: false, onFailure: false },
+        }),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(pendingDir, "03-valid-batch.json"),
+        JSON.stringify({
+          runId: "run_good_1",
+          taskId: "valid-batch-task",
+          taskTitle: "Valid Batch Task",
+          provider: "gemini",
+          modelId: "gemini-2.5-flash",
+          externalBatchId: "batches/valid-batch-1",
+          submittedAt: new Date().toISOString(),
+        }),
+        "utf8"
+      );
+
+      const { stderr } = await execFileAsync(
+        process.execPath,
+        [runnerPath, "--collect-batches", "--no-git", "--cwd", workspaceDir],
+        {
+          env: {
+            ...process.env,
+            GEMINI_API_KEY: "test-key",
+            LINDA_GEMINI_BASE_URL: mockBaseUrl,
+          },
+        }
+      );
+
+      expect(stderr).toContain("유효하지 않은 pending.taskId");
+      expect(stderr).toContain("배치 작업 파일의 task.id가 유효하지 않거나 일치하지 않아 건너뜁니다");
+
+      // Escaped directories outside workspace/outputs/ must NOT exist
+      expect(fs.existsSync(path.join(rootDir, "escaped-batch"))).toBe(false);
+      expect(fs.existsSync(path.join(rootDir, "escaped-tampered"))).toBe(false);
+
+      // Valid pending batch WAS collected into outputs/valid-batch-task/
+      const validOutDir = path.join(workspaceDir, "outputs", "valid-batch-task");
+      expect(fs.existsSync(validOutDir)).toBe(true);
+      const mdFiles = fs.readdirSync(validOutDir).filter((f) => f.endsWith(".md"));
+      expect(mdFiles).toHaveLength(1);
+      const content = fs.readFileSync(path.join(validOutDir, mdFiles[0]), "utf8");
+      expect(content).toContain("Valid batch output OK");
+      expect(fs.existsSync(path.join(pendingDir, "03-valid-batch.json"))).toBe(false);
+    } finally {
+      server.close();
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+});
+
