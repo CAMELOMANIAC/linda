@@ -5,6 +5,10 @@ import {
 } from "../constants";
 import { sealGitHubSecret } from "../crypto-seal";
 import {
+  encodeGitHubRepoPath,
+  parseGitHubRepoFullName,
+} from "../repo-path";
+import {
   generateGitHubBatchCollectorYaml,
   generateGitHubWorkflowYaml,
   generateRunnerScript,
@@ -23,7 +27,6 @@ import {
   DIRECTORY_READ_CONCURRENCY,
   hasRemainingBatchUsage,
   loadAllTasks,
-  mapWithConcurrency,
   readDirectoryFilesViaRest,
   readWorkspaceConfig,
 } from "./workspace-store";
@@ -176,11 +179,18 @@ export class GitHubActionsProvider implements SchedulerProvider {
     return { status: res.status, data: json as T, headers: res.headers };
   }
 
+  private assertValidRepo(repoFullName: string): string {
+    const { owner, repo } = parseGitHubRepoFullName(repoFullName);
+    return `${owner}/${repo}`;
+  }
+
+  private repoPath(repoFullName: string): string {
+    const cleanRepo = this.assertValidRepo(repoFullName);
+    return encodeGitHubRepoPath(cleanRepo);
+  }
+
   private splitOwnerName(repo: RepoDescriptor): { owner: string; name: string } {
-    if (repo.owner && repo.name) {
-      return { owner: repo.owner, name: repo.name };
-    }
-    const [owner = "", name = ""] = repo.fullName.split("/");
+    const { owner, repo: name } = parseGitHubRepoFullName(repo.fullName);
     return { owner, name };
   }
 
@@ -441,6 +451,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async getRepoByFullName(fullName: string): Promise<RepoDescriptor> {
+    const repoPath = this.repoPath(fullName);
     const { data } = await this.request<{
       owner: { login: string };
       name: string;
@@ -448,7 +459,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
       default_branch?: string;
       private: boolean;
       html_url: string;
-    }>(`/repos/${fullName}`);
+    }>(`/repos/${repoPath}`);
     return this.toRepoDescriptor(data);
   }
 
@@ -456,6 +467,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
     repoName: string = DEFAULT_WORKSPACE_REPO_NAME
   ): Promise<RepoDescriptor> {
     const user = await this.getCurrentUser();
+    const repoPath = this.repoPath(`${user.username}/${repoName}`);
     try {
       const { data } = await this.request<{
         owner: { login: string };
@@ -464,7 +476,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
         default_branch?: string;
         private: boolean;
         html_url: string;
-      }>(`/repos/${user.username}/${repoName}`);
+      }>(`/repos/${repoPath}`);
       return this.toRepoDescriptor(data);
     } catch (err) {
       if ((err as { status?: number }).status !== 404) throw err;
@@ -512,6 +524,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
     repo: RepoDescriptor,
     filePath: string
   ): Promise<{ content: string; sha?: string } | null> {
+    const repoPath = this.repoPath(repo.fullName);
     try {
       const encoded = filePath
         .split("/")
@@ -522,7 +535,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
         sha: string;
         encoding: string;
       }>(
-        `/repos/${repo.fullName}/contents/${encoded}?ref=${encodeURIComponent(
+        `/repos/${repoPath}/contents/${encoded}?ref=${encodeURIComponent(
           repo.defaultBranch
         )}`
       );
@@ -535,6 +548,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async listFiles(repo: RepoDescriptor, dirPath: string): Promise<string[]> {
+    const repoPath = this.repoPath(repo.fullName);
     try {
       const encoded = dirPath
         .split("/")
@@ -543,7 +557,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
       const { data } = await this.request<
         Array<{ name: string; path: string; type: string }>
       >(
-        `/repos/${repo.fullName}/contents/${encoded}?ref=${encodeURIComponent(
+        `/repos/${repoPath}/contents/${encoded}?ref=${encodeURIComponent(
           repo.defaultBranch
         )}`
       );
@@ -623,7 +637,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
         }>(CREATE_COMMIT_ON_BRANCH_MUTATION, {
           input: {
             branch: {
-              repositoryNameWithOwner: repo.fullName,
+              repositoryNameWithOwner: `${owner}/${name}`,
               branchName: branch,
             },
             message: commitMessage,
@@ -677,6 +691,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
     message: string,
     changes: FileChange[]
   ): Promise<{ commitSha: string }> {
+    const repoPath = this.repoPath(repo.fullName);
     const branch = repo.defaultBranch || "main";
     const encodedBranch = encodeURIComponent(branch);
 
@@ -687,7 +702,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
           return { path: change.path, sha: null as string | null };
         }
         const { data: blob } = await this.request<{ sha: string }>(
-          `/repos/${repo.fullName}/git/blobs`,
+          `/repos/${repoPath}/git/blobs`,
           {
             method: "POST",
             body: JSON.stringify({
@@ -714,17 +729,17 @@ export class GitHubActionsProvider implements SchedulerProvider {
 
     for (let attempt = 0; attempt <= COMMIT_MAX_RETRIES; attempt++) {
       const { data: refData } = await this.request<{ object: { sha: string } }>(
-        `/repos/${repo.fullName}/git/ref/heads/${encodedBranch}`
+        `/repos/${repoPath}/git/ref/heads/${encodedBranch}`
       );
       const parentSha = refData.object.sha;
 
       const { data: commitData } = await this.request<{ tree: { sha: string } }>(
-        `/repos/${repo.fullName}/git/commits/${parentSha}`
+        `/repos/${repoPath}/git/commits/${parentSha}`
       );
       const baseTreeSha = commitData.tree.sha;
 
       const { data: newTree } = await this.request<{ sha: string }>(
-        `/repos/${repo.fullName}/git/trees`,
+        `/repos/${repoPath}/git/trees`,
         {
           method: "POST",
           body: JSON.stringify({
@@ -735,7 +750,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
       );
 
       const { data: newCommit } = await this.request<{ sha: string }>(
-        `/repos/${repo.fullName}/git/commits`,
+        `/repos/${repoPath}/git/commits`,
         {
           method: "POST",
           body: JSON.stringify({
@@ -748,7 +763,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
 
       try {
         await this.request(
-          `/repos/${repo.fullName}/git/refs/heads/${encodedBranch}`,
+          `/repos/${repoPath}/git/refs/heads/${encodedBranch}`,
           {
             method: "PATCH",
             body: JSON.stringify({
@@ -776,6 +791,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
     message: string,
     changes: FileChange[]
   ): Promise<{ commitSha: string }> {
+    this.repoPath(repo.fullName);
     if (changes.length === 0) {
       return { commitSha: "noop" };
     }
@@ -798,9 +814,10 @@ export class GitHubActionsProvider implements SchedulerProvider {
     workflowFile: string,
     enabled: boolean
   ): Promise<void> {
+    const repoPath = this.repoPath(repo.fullName);
     const action = enabled ? "enable" : "disable";
     await this.request(
-      `/repos/${repo.fullName}/actions/workflows/${encodeURIComponent(
+      `/repos/${repoPath}/actions/workflows/${encodeURIComponent(
         workflowFile
       )}/${action}`,
       { method: "PUT" }
@@ -1167,11 +1184,12 @@ export class GitHubActionsProvider implements SchedulerProvider {
     repo: RepoDescriptor,
     task: LindaTask
   ): Promise<{ externalRunId?: string; webUrl?: string }> {
+    const repoPath = this.repoPath(repo.fullName);
     const wfFile = `linda-${task.id}.yml`;
     const wfPath = `.github/workflows/${wfFile}`;
     const dispatch = async () => {
       await this.request(
-        `/repos/${repo.fullName}/actions/workflows/${encodeURIComponent(
+        `/repos/${repoPath}/actions/workflows/${encodeURIComponent(
           wfFile
         )}/dispatches`,
         {
@@ -1242,11 +1260,12 @@ export class GitHubActionsProvider implements SchedulerProvider {
   async triggerBatchCollect(
     repo: RepoDescriptor
   ): Promise<{ externalRunId?: string; webUrl?: string; collectedCount?: number }> {
+    const repoPath = this.repoPath(repo.fullName);
     const wfFile = "linda-batch-collector.yml";
     const wfPath = `.github/workflows/${wfFile}`;
     const dispatch = async () => {
       await this.request(
-        `/repos/${repo.fullName}/actions/workflows/${encodeURIComponent(
+        `/repos/${repoPath}/actions/workflows/${encodeURIComponent(
           wfFile
         )}/dispatches`,
         {
@@ -1310,6 +1329,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async listActiveRuns(repo: RepoDescriptor): Promise<ActiveRunStatus[]> {
+    const repoPath = this.repoPath(repo.fullName);
     const [inProgress, queued] = await Promise.all([
       this.request<{
         workflow_runs: Array<{
@@ -1319,7 +1339,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
           created_at: string;
           html_url: string;
         }>;
-      }>(`/repos/${repo.fullName}/actions/runs?status=in_progress&per_page=20`).catch(
+      }>(`/repos/${repoPath}/actions/runs?status=in_progress&per_page=20`).catch(
         () => ({ status: 200, data: { workflow_runs: [] } })
       ),
       this.request<{
@@ -1330,7 +1350,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
           created_at: string;
           html_url: string;
         }>;
-      }>(`/repos/${repo.fullName}/actions/runs?status=queued&per_page=20`).catch(
+      }>(`/repos/${repoPath}/actions/runs?status=queued&per_page=20`).catch(
         () => ({ status: 200, data: { workflow_runs: [] } })
       ),
     ]);
@@ -1356,10 +1376,11 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {
+    const repoPath = this.repoPath(repo.fullName);
     const names = new Set<string>();
     const pages = await this.fetchPaginatedPages<{
       secrets: Array<{ name: string }>;
-    }>(`/repos/${repo.fullName}/actions/secrets?per_page=100`);
+    }>(`/repos/${repoPath}/actions/secrets?per_page=100`);
 
     for (const data of pages) {
       for (const s of data?.secrets || []) {
@@ -1374,15 +1395,16 @@ export class GitHubActionsProvider implements SchedulerProvider {
     name: string,
     value: string
   ): Promise<void> {
+    const repoPath = this.repoPath(repo.fullName);
     const { data: pubKey } = await this.request<{
       key_id: string;
       key: string;
-    }>(`/repos/${repo.fullName}/actions/secrets/public-key`);
+    }>(`/repos/${repoPath}/actions/secrets/public-key`);
 
     const encryptedValue = sealGitHubSecret(value, pubKey.key);
 
     await this.request(
-      `/repos/${repo.fullName}/actions/secrets/${encodeURIComponent(name)}`,
+      `/repos/${repoPath}/actions/secrets/${encodeURIComponent(name)}`,
       {
         method: "PUT",
         body: JSON.stringify({
@@ -1394,27 +1416,20 @@ export class GitHubActionsProvider implements SchedulerProvider {
   }
 
   async deleteSecret(repo: RepoDescriptor, name: string): Promise<void> {
+    const repoPath = this.repoPath(repo.fullName);
     await this.request(
-      `/repos/${repo.fullName}/actions/secrets/${encodeURIComponent(name)}`,
+      `/repos/${repoPath}/actions/secrets/${encodeURIComponent(name)}`,
       { method: "DELETE" }
     );
-  }
-
-  private assertValidRepo(repoFullName: string): string {
-    const clean = repoFullName.trim().replace(/^\/+|\/+$/g, "");
-    if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/.test(clean) || clean.includes("..")) {
-      throw new Error("유효하지 않은 저장소 경로입니다.");
-    }
-    return clean;
   }
 
   async createIssue(
     targetRepoFullName: string,
     input: { title: string; body: string; labels?: string[] }
   ): Promise<{ number: number; webUrl: string }> {
-    const cleanRepo = this.assertValidRepo(targetRepoFullName);
+    const repoPath = this.repoPath(targetRepoFullName);
     const { data } = await this.request<{ number: number; html_url: string }>(
-      `/repos/${cleanRepo}/issues`,
+      `/repos/${repoPath}/issues`,
       {
         method: "POST",
         body: JSON.stringify({
@@ -1434,9 +1449,9 @@ export class GitHubActionsProvider implements SchedulerProvider {
     targetRepoFullName: string,
     input: { number: number; targetKind: "issue" | "pr"; body: string }
   ): Promise<{ webUrl: string }> {
-    const cleanRepo = this.assertValidRepo(targetRepoFullName);
+    const repoPath = this.repoPath(targetRepoFullName);
     const { data } = await this.request<{ html_url: string }>(
-      `/repos/${cleanRepo}/issues/${input.number}/comments`,
+      `/repos/${repoPath}/issues/${input.number}/comments`,
       {
         method: "POST",
         body: JSON.stringify({ body: input.body }),

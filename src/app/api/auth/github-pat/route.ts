@@ -1,11 +1,26 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { GitHubActionsProvider } from "@/lib/providers/github";
+import {
+  INVALID_GITHUB_REPO_ERROR,
+  isValidGitHubRepoFullName,
+} from "@/lib/repo-path";
 import { setSession, toPublicSession } from "@/lib/session";
 
 const BodySchema = z.object({
   token: z.string().min(8, "유효한 GitHub Personal Access Token을 입력하세요."),
-  repoFullName: z.string().optional(),
+  repoFullName: z
+    .string()
+    .optional()
+    .transform((val) => {
+      if (val === undefined) return undefined;
+      const trimmed = val.trim();
+      return trimmed.length > 0 ? trimmed : undefined;
+    })
+    .refine(
+      (val) => val === undefined || isValidGitHubRepoFullName(val),
+      INVALID_GITHUB_REPO_ERROR
+    ),
 });
 
 function formatGitHubPatError(err: unknown): { message: string; status: number } {
