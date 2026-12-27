@@ -10,20 +10,21 @@ import {
   generateRunnerScript,
   mergeGitAttributes,
 } from "../runner-template";
-import {
-  LindaTaskSchema,
-  type LindaConfig,
-  type LindaTask,
-} from "../schemas";
+import type { LindaConfig, LindaTask } from "../schemas";
 import type {
   ActiveRunStatus,
+  DirectoryFileEntry,
   FileChange,
+  ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
 } from "./types";
 import {
+  DIRECTORY_READ_CONCURRENCY,
   hasRemainingBatchUsage,
   loadAllTasks,
+  mapWithConcurrency,
+  readDirectoryFilesViaRest,
   readWorkspaceConfig,
 } from "./workspace-store";
 
@@ -61,8 +62,10 @@ query ListTaskFiles($owner: String!, $name: String!, $expression: String!) {
         entries {
           name
           type
+          oid
           object {
             ... on Blob {
+              oid
               text
               isTruncated
             }
@@ -725,9 +728,16 @@ export class GitHubActionsProvider implements SchedulerProvider {
     );
   }
 
-  async listTasks(repo: RepoDescriptor): Promise<LindaTask[]> {
+  async readDirectoryFiles(
+    repo: RepoDescriptor,
+    dirPath: string,
+    options?: ReadDirectoryFilesOptions
+  ): Promise<DirectoryFileEntry[]> {
     const branch = repo.defaultBranch || "main";
     const { owner, name } = this.splitOwnerName(repo);
+    const normalizedDir = dirPath.replace(/^\/+|\/+$/g, "");
+    const expression = normalizedDir ? `${branch}:${normalizedDir}` : `${branch}:`;
+    const extension = options?.extension;
 
     try {
       const res = await this.graphql<{
@@ -736,7 +746,9 @@ export class GitHubActionsProvider implements SchedulerProvider {
             entries?: Array<{
               name: string;
               type: string;
+              oid?: string | null;
               object?: {
+                oid?: string | null;
                 text?: string | null;
                 isTruncated?: boolean | null;
               } | null;
@@ -746,18 +758,18 @@ export class GitHubActionsProvider implements SchedulerProvider {
       }>(LIST_TASK_FILES_QUERY, {
         owner,
         name,
-        expression: `${branch}:.linda/tasks`,
+        expression,
       });
 
       if (res.errors && res.errors.length > 0) {
         throw new Error(
           res.errors.map((e) => e.message).filter(Boolean).join("; ") ||
-            "GraphQL listTasks error"
+            "GraphQL readDirectoryFiles error"
         );
       }
 
       if (!res.data || !res.data.repository) {
-        throw new Error("GraphQL listTasks returned no repository data");
+        throw new Error("GraphQL readDirectoryFiles returned no repository data");
       }
 
       const treeObj = res.data.repository.object;
@@ -765,46 +777,70 @@ export class GitHubActionsProvider implements SchedulerProvider {
         return [];
       }
       if (!Array.isArray(treeObj.entries)) {
-        throw new Error("GraphQL listTasks returned unexpected tree object");
+        throw new Error("GraphQL readDirectoryFiles returned unexpected tree object");
       }
 
-      const jsonEntries = treeObj.entries.filter(
-        (entry) => entry.type === "blob" && entry.name.endsWith(".json")
+      const matchingEntries = treeObj.entries.filter(
+        (entry) =>
+          entry.type === "blob" && (!extension || entry.name.endsWith(extension))
       );
 
-      const rawContents = await Promise.all(
-        jsonEntries.map(async (entry) => {
-          const blob = entry.object;
-          if (blob && typeof blob.text === "string" && !blob.isTruncated) {
-            return blob.text;
-          }
-          const fallbackFile = await this.readFile(
-            repo,
-            `.linda/tasks/${entry.name}`
-          );
-          return fallbackFile?.content ?? null;
-        })
-      );
+      const resolvedByIndex = new Array<DirectoryFileEntry | null>(
+        matchingEntries.length
+      ).fill(null);
+      const fallbackNeeded: Array<{ index: number; path: string }> = [];
 
-      const tasks: LindaTask[] = [];
-      for (const raw of rawContents) {
-        if (raw === null) continue;
-        try {
-          const parsed = LindaTaskSchema.safeParse(JSON.parse(raw));
-          if (parsed.success) {
-            tasks.push(parsed.data);
-          }
-        } catch {
-          // Ignore invalid task JSON
+      for (let i = 0; i < matchingEntries.length; i++) {
+        const entry = matchingEntries[i];
+        const entryPath = normalizedDir
+          ? `${normalizedDir}/${entry.name}`
+          : entry.name;
+        const blob = entry.object;
+        if (blob && typeof blob.text === "string" && !blob.isTruncated) {
+          const sha = blob.oid ?? entry.oid ?? undefined;
+          resolvedByIndex[i] = {
+            path: entryPath,
+            content: blob.text,
+            ...(sha ? { sha } : {}),
+          };
+        } else {
+          fallbackNeeded.push({ index: i, path: entryPath });
         }
       }
-      return tasks;
-    } catch (err) {
-      if (err instanceof GraphQLAuthError) {
-        throw err;
+
+      if (fallbackNeeded.length > 0) {
+        await mapWithConcurrency(
+          fallbackNeeded,
+          DIRECTORY_READ_CONCURRENCY,
+          async (item) => {
+            const file = await this.readFile(repo, item.path);
+            if (file) {
+              resolvedByIndex[item.index] = {
+                path: item.path,
+                content: file.content,
+                ...(file.sha !== undefined ? { sha: file.sha } : {}),
+              };
+            }
+          }
+        );
       }
-      return await loadAllTasks(this, repo);
+
+      return resolvedByIndex.filter(
+        (entry): entry is DirectoryFileEntry => entry !== null
+      );
+    } catch {
+      return await readDirectoryFilesViaRest(
+        this,
+        repo,
+        dirPath,
+        options,
+        DIRECTORY_READ_CONCURRENCY
+      );
     }
+  }
+
+  async listTasks(repo: RepoDescriptor): Promise<LindaTask[]> {
+    return loadAllTasks(this, repo);
   }
 
   async upsertTask(

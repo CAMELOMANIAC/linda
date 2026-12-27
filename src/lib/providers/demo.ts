@@ -3,7 +3,9 @@ import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "../constants";
 import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "../schemas";
 import type {
   ActiveRunStatus,
+  DirectoryFileEntry,
   FileChange,
+  ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
 } from "./types";
@@ -602,6 +604,26 @@ export class DemoProvider implements SchedulerProvider {
       }
     }
     return out.sort();
+  }
+
+  async readDirectoryFiles(
+    _repo: RepoDescriptor,
+    dirPath: string,
+    options?: ReadDirectoryFilesOptions
+  ): Promise<DirectoryFileEntry[]> {
+    const store = getStore();
+    const normalizedDir = dirPath.replace(/^\/+|\/+$/g, "");
+    const prefix = normalizedDir ? `${normalizedDir}/` : "";
+    const extension = options?.extension;
+    const out: DirectoryFileEntry[] = [];
+    for (const [key, content] of store.files.entries()) {
+      if (prefix && !key.startsWith(prefix)) continue;
+      const rest = prefix ? key.slice(prefix.length) : key;
+      if (rest.includes("/")) continue;
+      if (extension && !key.endsWith(extension)) continue;
+      out.push({ path: key, content });
+    }
+    return out.sort((a, b) => a.path.localeCompare(b.path));
   }
 
   async commitChanges(

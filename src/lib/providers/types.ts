@@ -16,6 +16,16 @@ export interface FileChange {
   exists?: boolean; // optional hint to avoid redundant existence checks
 }
 
+export interface DirectoryFileEntry {
+  path: string;
+  content: string;
+  sha?: string;
+}
+
+export interface ReadDirectoryFilesOptions {
+  extension?: string;
+}
+
 export interface ActiveRunStatus {
   taskId: string;
   externalRunId: string;
@@ -39,6 +49,11 @@ export interface SchedulerProvider {
     path: string
   ): Promise<{ content: string; sha?: string } | null>;
   listFiles(repo: RepoDescriptor, dirPath: string): Promise<string[]>;
+  readDirectoryFiles(
+    repo: RepoDescriptor,
+    dirPath: string,
+    options?: ReadDirectoryFilesOptions
+  ): Promise<DirectoryFileEntry[]>;
   commitChanges(
     repo: RepoDescriptor,
     message: string,

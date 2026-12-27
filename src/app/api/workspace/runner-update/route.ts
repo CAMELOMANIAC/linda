@@ -32,9 +32,7 @@ export async function POST() {
           ? provider.readFile(session.repo, collectorPath)
           : Promise.resolve(null),
         provider.kind === "github"
-          ? provider.listTasks
-            ? provider.listTasks(session.repo)
-            : loadAllTasks(provider, session.repo)
+          ? loadAllTasks(provider, session.repo)
           : Promise.resolve([] as LindaTask[]),
       ]);
 

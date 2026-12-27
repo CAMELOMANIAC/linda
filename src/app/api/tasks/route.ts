@@ -21,9 +21,7 @@ export async function GET() {
     const provider = createProviderFromSession(session);
     const [config, loadedTasks] = await Promise.all([
       readWorkspaceConfig(provider, session.repo),
-      provider.listTasks
-        ? provider.listTasks(session.repo)
-        : loadAllTasks(provider, session.repo),
+      loadAllTasks(provider, session.repo),
     ]);
 
     const tasks = [...loadedTasks];
