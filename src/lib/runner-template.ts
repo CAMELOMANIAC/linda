@@ -544,6 +544,65 @@ async function mapWithConcurrency(items, concurrency, worker) {
 
 const BLOCKED_GITLAB_HOSTNAMES = new Set(["localhost", "ip6-localhost", "ip6-loopback"]);
 const BLOCKED_GITLAB_HOST_SUFFIXES = [".localhost", ".local", ".internal"];
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  "authorization",
+  "x-api-key",
+  "private-token",
+  "job-token",
+  "x-goog-api-key",
+  "cookie",
+  "proxy-authorization",
+]);
+
+function createBlockedUrlError(message) {
+  const err = new Error(message);
+  err.code = "LINDA_BLOCKED_URL";
+  return err;
+}
+
+function parseAllowedPrivateHosts() {
+  const allowedHosts = new Set();
+  const allowedHttpsOrigins = new Set();
+  const allowedHttpOrigins = new Set();
+  const raw = String(process.env.LINDA_ALLOWED_PRIVATE_HOSTS || "");
+  for (const token of raw.split(",")) {
+    const entry = token.trim();
+    if (!entry) continue;
+    if (entry.includes("://")) {
+      try {
+        const parsed = new URL(entry);
+        if (parsed.username || parsed.password) continue;
+        if (parsed.protocol === "https:") {
+          allowedHttpsOrigins.add(parsed.origin);
+        } else if (parsed.protocol === "http:") {
+          allowedHttpOrigins.add(parsed.origin);
+        }
+      } catch {
+        // Ignore invalid allowlist entry
+      }
+      continue;
+    }
+    const stripped = entry.toLowerCase().replace(/^\\[|\\]$/g, "").replace(/\\.+$/, "");
+    if (!stripped) continue;
+    if (net.isIP(stripped) !== 0) {
+      allowedHosts.add(stripped);
+      continue;
+    }
+    if (entry.includes(":")) {
+      try {
+        const parsed = new URL(\`https://\${entry}\`);
+        if (!parsed.username && !parsed.password) {
+          allowedHttpsOrigins.add(parsed.origin);
+        }
+      } catch {
+        // Ignore invalid host:port entry
+      }
+      continue;
+    }
+    allowedHosts.add(stripped);
+  }
+  return { allowedHosts, allowedHttpsOrigins, allowedHttpOrigins };
+}
 
 function parseIpv4Octets(ip) {
   const parts = String(ip || "").split(".");
@@ -655,17 +714,183 @@ function getTrustedGitLabOrigins() {
   return { explicitlyAllowedOrigins, ciServerOrigin };
 }
 
+async function validateOutboundUrl(rawUrl, options = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    throw createBlockedUrlError("유효하지 않은 URL 형식입니다.");
+  }
+
+  if (parsed.username || parsed.password) {
+    throw createBlockedUrlError("URL에 인증 정보(username/password)를 포함할 수 없습니다.");
+  }
+
+  const { allowedHosts, allowedHttpsOrigins, allowedHttpOrigins } = parseAllowedPrivateHosts();
+  const extraOrigins = options.allowOrigins instanceof Set ? options.allowOrigins : null;
+  const hostname = parsed.hostname
+    .toLowerCase()
+    .replace(/^\\[|\\]$/g, "")
+    .replace(/\\.+$/, "");
+
+  const isExplicitHttpAllowed =
+    allowedHttpOrigins.has(parsed.origin) || Boolean(extraOrigins && extraOrigins.has(parsed.origin));
+  const isExplicitPrivateAllowed =
+    isExplicitHttpAllowed ||
+    allowedHttpsOrigins.has(parsed.origin) ||
+    allowedHosts.has(hostname) ||
+    Boolean(extraOrigins && extraOrigins.has(parsed.origin));
+
+  if (parsed.protocol === "http:") {
+    if (!isExplicitHttpAllowed) {
+      throw createBlockedUrlError(\`안전하지 않은 URL 스킴(\${parsed.protocol})이 차단되었습니다. https://만 허용됩니다.\`);
+    }
+  } else if (parsed.protocol !== "https:") {
+    throw createBlockedUrlError(\`안전하지 않은 URL 스킴(\${parsed.protocol})이 차단되었습니다. https://만 허용됩니다.\`);
+  }
+
+  if (isExplicitPrivateAllowed) {
+    return parsed;
+  }
+
+  if (
+    !hostname ||
+    BLOCKED_GITLAB_HOSTNAMES.has(hostname) ||
+    BLOCKED_GITLAB_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
+  ) {
+    throw createBlockedUrlError("보안 정책에 따라 내부망/루프백 호스트로의 요청이 차단되었습니다.");
+  }
+
+  const ipVersion = net.isIP(hostname);
+  if (ipVersion !== 0) {
+    if (isPrivateOrReservedIp(hostname)) {
+      throw createBlockedUrlError("보안 정책에 따라 내부망/사설 IP 주소로의 요청이 차단되었습니다.");
+    }
+    return parsed;
+  }
+
+  let records;
+  try {
+    records = await dnsLookup(hostname, { all: true });
+  } catch {
+    throw createBlockedUrlError("보안 정책에 따라 대상 호스트의 DNS 주소를 확인할 수 없습니다.");
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw createBlockedUrlError("보안 정책에 따라 대상 호스트의 DNS 주소를 확인할 수 없습니다.");
+  }
+  for (const rec of records) {
+    if (isPrivateOrReservedIp(rec?.address)) {
+      throw createBlockedUrlError("보안 정책에 따라 내부망/사설 IP로 해석되는 호스트로의 요청이 차단되었습니다.");
+    }
+  }
+  return parsed;
+}
+
+function cloneHeadersForRedirect(rawHeaders, stripSensitive) {
+  const out = {};
+  if (!rawHeaders) return out;
+  if (typeof Headers !== "undefined" && rawHeaders instanceof Headers) {
+    rawHeaders.forEach((value, key) => {
+      if (stripSensitive && SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) return;
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(rawHeaders)) {
+    for (const pair of rawHeaders) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const key = String(pair[0]);
+      if (stripSensitive && SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) continue;
+      out[key] = String(pair[1]);
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value === undefined) continue;
+    if (stripSensitive && SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+async function safeFetch(rawUrl, init = {}, options = {}) {
+  const maxRedirects = Number.isInteger(options.maxRedirects) ? Math.max(0, options.maxRedirects) : 5;
+  let currentUrl = String(rawUrl || "");
+  let currentMethod = String(init.method || "GET").toUpperCase();
+  let currentBody = init.body;
+  let currentHeaders = cloneHeadersForRedirect(init.headers, false);
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const validated = await validateOutboundUrl(currentUrl, options);
+    const signal = init.signal || (options.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined);
+    const fetchInit = {
+      ...init,
+      method: currentMethod,
+      headers: currentHeaders,
+      redirect: "manual",
+    };
+    if (currentBody === undefined) {
+      delete fetchInit.body;
+    } else {
+      fetchInit.body = currentBody;
+    }
+    if (signal) {
+      fetchInit.signal = signal;
+    }
+
+    const res = await fetch(validated.href, fetchInit);
+    if (![301, 302, 303, 307, 308].includes(res.status)) {
+      return res;
+    }
+
+    res.body?.cancel?.().catch(() => {});
+
+    if (hop >= maxRedirects) {
+      throw createBlockedUrlError(
+        maxRedirects === 0
+          ? "보안 정책상 리다이렉트가 허용되지 않습니다."
+          : \`보안 정책상 리다이렉트 횟수 제한(\${maxRedirects}회)을 초과했습니다.\`
+      );
+    }
+
+    const location = res.headers.get("location");
+    if (!location) {
+      throw createBlockedUrlError("리다이렉트 응답에 Location 헤더가 없습니다.");
+    }
+
+    let nextUrl;
+    try {
+      nextUrl = new URL(location, validated.href);
+    } catch {
+      throw createBlockedUrlError("유효하지 않은 리다이렉트 Location URL입니다.");
+    }
+
+    if (nextUrl.origin !== validated.origin) {
+      currentHeaders = cloneHeadersForRedirect(currentHeaders, true);
+    }
+
+    if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
+      currentMethod = "GET";
+      currentBody = undefined;
+    }
+
+    currentUrl = nextUrl.href;
+  }
+
+  throw createBlockedUrlError(\`보안 정책상 리다이렉트 횟수 제한(\${maxRedirects}회)을 초과했습니다.\`);
+}
+
 async function resolveSafeGitLabTarget(rawBaseUrl) {
   const candidate = String(rawBaseUrl || process.env.CI_SERVER_URL || "https://gitlab.com").trim();
   let parsed;
   try {
     parsed = new URL(candidate);
   } catch {
-    throw new Error("유효하지 않은 GitLab baseUrl 형식입니다.");
+    throw createBlockedUrlError("유효하지 않은 GitLab baseUrl 형식입니다.");
   }
 
   if (parsed.username || parsed.password) {
-    throw new Error("GitLab baseUrl에는 인증 정보(username/password)를 포함할 수 없습니다.");
+    throw createBlockedUrlError("GitLab baseUrl에는 인증 정보(username/password)를 포함할 수 없습니다.");
   }
 
   const origin = parsed.origin;
@@ -676,7 +901,7 @@ async function resolveSafeGitLabTarget(rawBaseUrl) {
   }
 
   if (parsed.protocol !== "https:") {
-    throw new Error(\`안전하지 않은 GitLab baseUrl 스킴(\${parsed.protocol})이 차단되었습니다. https://만 허용됩니다.\`);
+    throw createBlockedUrlError(\`안전하지 않은 GitLab baseUrl 스킴(\${parsed.protocol})이 차단되었습니다. https://만 허용됩니다.\`);
   }
 
   if (ciServerOrigin && origin === ciServerOrigin) {
@@ -688,32 +913,37 @@ async function resolveSafeGitLabTarget(rawBaseUrl) {
     .replace(/^\\[|\\]$/g, "")
     .replace(/\\.+$/, "");
 
+  const { allowedHosts, allowedHttpsOrigins } = parseAllowedPrivateHosts();
+  if (allowedHosts.has(hostname) || allowedHttpsOrigins.has(origin)) {
+    return { origin, trusted: origin === "https://gitlab.com" };
+  }
+
   if (
     !hostname ||
     BLOCKED_GITLAB_HOSTNAMES.has(hostname) ||
     BLOCKED_GITLAB_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
   ) {
-    throw new Error("보안 정책에 따라 내부망/루프백 GitLab baseUrl로의 요청이 차단되었습니다.");
+    throw createBlockedUrlError("보안 정책에 따라 내부망/루프백 GitLab baseUrl로의 요청이 차단되었습니다.");
   }
 
   const ipVersion = net.isIP(hostname);
   if (ipVersion !== 0) {
     if (isPrivateOrReservedIp(hostname)) {
-      throw new Error("보안 정책에 따라 내부망/사설 IP GitLab baseUrl로의 요청이 차단되었습니다.");
+      throw createBlockedUrlError("보안 정책에 따라 내부망/사설 IP GitLab baseUrl로의 요청이 차단되었습니다.");
     }
   } else {
     let records;
     try {
       records = await dnsLookup(hostname, { all: true });
     } catch {
-      throw new Error("보안 정책에 따라 GitLab baseUrl 호스트의 DNS 주소를 확인할 수 없습니다.");
+      throw createBlockedUrlError("보안 정책에 따라 GitLab baseUrl 호스트의 DNS 주소를 확인할 수 없습니다.");
     }
     if (!Array.isArray(records) || records.length === 0) {
-      throw new Error("보안 정책에 따라 GitLab baseUrl 호스트의 DNS 주소를 확인할 수 없습니다.");
+      throw createBlockedUrlError("보안 정책에 따라 GitLab baseUrl 호스트의 DNS 주소를 확인할 수 없습니다.");
     }
     for (const rec of records) {
       if (isPrivateOrReservedIp(rec?.address)) {
-        throw new Error("보안 정책에 따라 내부망/사설 IP로 해석되는 GitLab baseUrl이 차단되었습니다.");
+        throw createBlockedUrlError("보안 정책에 따라 내부망/사설 IP로 해석되는 GitLab baseUrl이 차단되었습니다.");
       }
     }
   }
@@ -759,7 +989,7 @@ async function buildGitApiClientConfig(provider, baseUrl, userAgent) {
       headers["JOB-TOKEN"] = process.env.CI_JOB_TOKEN;
     }
   }
-  return { apiBase, headers };
+  return { apiBase, headers, trusted };
 }
 
 function formatCommitDiffFiles(files, budget) {
@@ -903,10 +1133,11 @@ async function fetchGitCommitsSource(src, ctx = {}) {
     });
     if (branch) query.set("sha", branch);
 
-    const listRes = await fetch(\`\${apiBase}/repos/\${repo}/commits?\${query.toString()}\`, {
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const listRes = await safeFetch(
+      \`\${apiBase}/repos/\${repo}/commits?\${query.toString()}\`,
+      { headers },
+      { timeoutMs: FETCH_TIMEOUT_MS }
+    );
     if (!listRes.ok) {
       return \`<external_context type="git_commits" provider="github" repo="\${repo}" label="\${label}" status="error">커밋 목록 조회 실패\${formatGitAuthHint("github", listRes.status)}</external_context>\`;
     }
@@ -948,10 +1179,11 @@ async function fetchGitCommitsSource(src, ctx = {}) {
           const sha = c.sha || "";
           const header = formatGithubCommitHeader(c);
           try {
-            const detailRes = await fetch(\`\${apiBase}/repos/\${repo}/commits/\${encodeURIComponent(sha)}\`, {
-              headers,
-              signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-            });
+            const detailRes = await safeFetch(
+              \`\${apiBase}/repos/\${repo}/commits/\${encodeURIComponent(sha)}\`,
+              { headers },
+              { timeoutMs: FETCH_TIMEOUT_MS }
+            );
             if (!detailRes.ok) {
               return { header, errorLine: \`- Diff 조회 실패: HTTP \${detailRes.status}\` };
             }
@@ -983,7 +1215,7 @@ async function fetchGitCommitsSource(src, ctx = {}) {
   }
 
   // GitLab provider
-  const { apiBase: glBase, headers } = await buildGitApiClientConfig("gitlab", src.baseUrl, "Linda-Runner/0.2");
+  const { apiBase: glBase, headers, trusted: glTrusted } = await buildGitApiClientConfig("gitlab", src.baseUrl, "Linda-Runner/0.2");
 
   const encodedRepo = encodeURIComponent(repo);
   const query = new URLSearchParams({
@@ -992,11 +1224,16 @@ async function fetchGitCommitsSource(src, ctx = {}) {
   });
   if (branch) query.set("ref_name", branch);
 
-  const listRes = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/repository/commits?\${query.toString()}\`, {
-    headers,
-    redirect: "error",
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
+  const glFetchOptions = {
+    timeoutMs: FETCH_TIMEOUT_MS,
+    maxRedirects: 0,
+    allowOrigins: glTrusted ? new Set([glBase]) : undefined,
+  };
+  const listRes = await safeFetch(
+    \`\${glBase}/api/v4/projects/\${encodedRepo}/repository/commits?\${query.toString()}\`,
+    { headers },
+    glFetchOptions
+  );
   if (!listRes.ok) {
     return \`<external_context type="git_commits" provider="gitlab" repo="\${repo}" label="\${label}" status="error">커밋 목록 조회 실패\${formatGitAuthHint("gitlab", listRes.status)}</external_context>\`;
   }
@@ -1038,11 +1275,11 @@ async function fetchGitCommitsSource(src, ctx = {}) {
         const sha = c.id || "";
         const header = formatGitlabCommitHeader(c);
         try {
-          const diffRes = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/repository/commits/\${encodeURIComponent(sha)}/diff\`, {
-            headers,
-            redirect: "error",
-            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-          });
+          const diffRes = await safeFetch(
+            \`\${glBase}/api/v4/projects/\${encodedRepo}/repository/commits/\${encodeURIComponent(sha)}/diff\`,
+            { headers },
+            glFetchOptions
+          );
           if (!diffRes.ok) {
             return { header, errorLine: \`- Diff 조회 실패: HTTP \${diffRes.status}\` };
           }
@@ -1111,10 +1348,11 @@ async function fetchGitItemsSource(src, ctx = {}) {
     });
     if (labels) query.set("labels", labels);
 
-    const listRes = await fetch(\`\${apiBase}/repos/\${repo}/issues?\${query.toString()}\`, {
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const listRes = await safeFetch(
+      \`\${apiBase}/repos/\${repo}/issues?\${query.toString()}\`,
+      { headers },
+      { timeoutMs: FETCH_TIMEOUT_MS }
+    );
     if (!listRes.ok) {
       return \`<external_context type="git_items" provider="github" repo="\${repo}" label="\${label}" status="error">이슈/PR 목록 조회 실패\${formatGitAuthHint("github", listRes.status)}</external_context>\`;
     }
@@ -1153,9 +1391,10 @@ async function fetchGitItemsSource(src, ctx = {}) {
     const { chunks, truncated } = await formatGitItemsMarkdown(normalizedItems, {
       includeComments,
       fetchComments: async (entry) => {
-        const cRes = await fetch(
+        const cRes = await safeFetch(
           \`\${apiBase}/repos/\${repo}/issues/\${encodeURIComponent(String(entry.raw.number))}/comments?per_page=3&sort=updated&direction=desc\`,
-          { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+          { headers },
+          { timeoutMs: FETCH_TIMEOUT_MS }
         );
         if (!cRes.ok) return [];
         const comments = await cRes.json();
@@ -1172,7 +1411,7 @@ async function fetchGitItemsSource(src, ctx = {}) {
   }
 
   // GitLab provider
-  const { apiBase: glBase, headers } = await buildGitApiClientConfig("gitlab", src.baseUrl, "Linda-Runner/0.6");
+  const { apiBase: glBase, headers, trusted: glTrusted } = await buildGitApiClientConfig("gitlab", src.baseUrl, "Linda-Runner/0.6");
   const encodedRepo = encodeURIComponent(repo);
   const glState = state === "open" ? "opened" : state;
   const combined = [];
@@ -1181,6 +1420,11 @@ async function fetchGitItemsSource(src, ctx = {}) {
   if (itemKind !== "prs") endpoints.push({ kind: "issue", seg: "issues", prefix: "#" });
   if (itemKind !== "issues") endpoints.push({ kind: "mr", seg: "merge_requests", prefix: "!" });
 
+  const glFetchOptions = {
+    timeoutMs: FETCH_TIMEOUT_MS,
+    maxRedirects: 0,
+    allowOrigins: glTrusted ? new Set([glBase]) : undefined,
+  };
   const endpointResults = await Promise.all(
     endpoints.map(async (ep) => {
       const q = new URLSearchParams({
@@ -1191,11 +1435,11 @@ async function fetchGitItemsSource(src, ctx = {}) {
         per_page: String(maxItems),
       });
       if (labels) q.set("labels", labels);
-      const res = await fetch(\`\${glBase}/api/v4/projects/\${encodedRepo}/\${ep.seg}?\${q.toString()}\`, {
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
+      const res = await safeFetch(
+        \`\${glBase}/api/v4/projects/\${encodedRepo}/\${ep.seg}?\${q.toString()}\`,
+        { headers },
+        glFetchOptions
+      );
       if (!res.ok) {
         return {
           ok: false,
@@ -1237,9 +1481,10 @@ async function fetchGitItemsSource(src, ctx = {}) {
   const { chunks, truncated } = await formatGitItemsMarkdown(normalizedItems, {
     includeComments,
     fetchComments: async (entry) => {
-      const nRes = await fetch(
+      const nRes = await safeFetch(
         \`\${glBase}/api/v4/projects/\${encodedRepo}/\${entry.raw.__seg}/\${encodeURIComponent(String(entry.raw.iid))}/notes?per_page=5&sort=desc\`,
-        { headers, redirect: "error", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+        { headers },
+        glFetchOptions
       );
       if (!nRes.ok) return [];
       const notes = await nRes.json();
@@ -1251,7 +1496,6 @@ async function fetchGitItemsSource(src, ctx = {}) {
         }));
     },
   });
-
   const truncNote = truncated ? \`\\n\\n(참고: 일부 항목은 최대 \${MAX_ITEMS_CHARS}자 제한으로 생략되었습니다)\` : "";
   return \`<external_context type="git_items" provider="gitlab" repo="\${repo}" itemKind="\${itemKind}" state="\${state}" sinceMode="\${resolvedSinceMode}" since="\${sinceIso}" count="\${chunks.length}">\\n\${chunks.join("\\n\\n")}\${truncNote}\\n</external_context>\`;
 }
@@ -1277,10 +1521,13 @@ async function fetchContextSources(sources, ctx = {}) {
 
     const label = src.label || src.url;
     try {
-      const res = await fetch(src.url, {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        headers: { "User-Agent": "Linda-Runner/0.1 (+https://github.com)" },
-      });
+      const res = await safeFetch(
+        src.url,
+        {
+          headers: { "User-Agent": "Linda-Runner/0.1 (+https://github.com)" },
+        },
+        { timeoutMs: FETCH_TIMEOUT_MS, maxRedirects: 5 }
+      );
       if (!res.ok) {
         return \`<external_context type="\${src.type}" label="\${label}" url="\${src.url}" status="error">HTTP \${res.status} 수집 실패</external_context>\`;
       }
@@ -1348,10 +1595,13 @@ async function fetchWithRetry(url, init = {}, options = {}) {
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const res = await fetch(url, {
+      const requestInit = {
         ...init,
         signal: AbortSignal.timeout(timeoutMs),
-      });
+      };
+      const res = options.safeFetch
+        ? await safeFetch(url, requestInit, options.safeFetchOptions || {})
+        : await fetch(url, requestInit);
       if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < retries) {
         const delayMs = 1500 * Math.pow(2, attempt);
         console.warn(\`[Linda] 일시적 HTTP \${res.status} — \${delayMs}ms 후 재시도 (\${attempt + 1}/\${retries})\`);
@@ -1360,6 +1610,9 @@ async function fetchWithRetry(url, init = {}, options = {}) {
       }
       return res;
     } catch (err) {
+      if (err?.code === "LINDA_BLOCKED_URL") {
+        throw err;
+      }
       lastErr = err;
       if (attempt < retries) {
         const delayMs = 1500 * Math.pow(2, attempt);
@@ -1574,16 +1827,20 @@ async function callCustomEndpoint({ task, config, userPrompt, secretValues }) {
   const headers = { "Content-Type": "application/json" };
   if (apiKey) headers.Authorization = \`Bearer \${apiKey}\`;
 
-  const res = await fetchWithRetry(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model: String(task.model.modelId || "").trim(),
-      messages,
-      temperature: task.model.temperature ?? 0.4,
-      max_tokens: task.model.maxTokens ?? 4096,
-    }),
-  });
+  const res = await fetchWithRetry(
+    url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: String(task.model.modelId || "").trim(),
+        messages,
+        temperature: task.model.temperature ?? 0.4,
+        max_tokens: task.model.maxTokens ?? 4096,
+      }),
+    },
+    { safeFetch: true }
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(\`Custom LLM API \${res.status}: \${data?.error?.message || JSON.stringify(data)}\`);
@@ -2222,10 +2479,42 @@ async function pollAnthropicBatch(pending, apiKey) {
     return { state: "failed", error: "Anthropic Batch results_url이 없습니다." };
   }
 
-  const resultsRes = await fetchWithRetry(data.results_url, {
-    method: "GET",
-    headers,
-  });
+  let baseParsed;
+  let resultsParsed;
+  try {
+    baseParsed = new URL(base);
+    resultsParsed = new URL(String(data.results_url));
+  } catch {
+    return {
+      state: "failed",
+      error: "보안 정책상 유효하지 않은 Anthropic Batch results_url이 차단되었습니다.",
+    };
+  }
+  if (
+    resultsParsed.username ||
+    resultsParsed.password ||
+    resultsParsed.protocol !== baseParsed.protocol ||
+    resultsParsed.origin !== baseParsed.origin
+  ) {
+    return {
+      state: "failed",
+      error: "보안 정책상 Anthropic Batch results_url의 프로토콜 또는 오리진이 설정된 Anthropic API와 일치하지 않아 요청이 차단되었습니다.",
+    };
+  }
+
+  const resultsRes = await fetchWithRetry(
+    resultsParsed.href,
+    {
+      method: "GET",
+      headers,
+    },
+    {
+      safeFetch: true,
+      safeFetchOptions: {
+        allowOrigins: new Set([baseParsed.origin]),
+      },
+    }
+  );
   if (!resultsRes.ok) {
     return { state: "failed", error: \`Anthropic Batch 결과 다운로드 실패 (\${resultsRes.status})\` };
   }

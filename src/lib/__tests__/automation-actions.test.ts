@@ -331,6 +331,7 @@ describe("FEAT-01: auto create_issue & headless coding_agent", () => {
       ...process.env,
       LINDA_MOCK_KEY: "test-mock-key",
       LINDA_GITHUB_API_BASE: baseUrl,
+      LINDA_ALLOWED_PRIVATE_HOSTS: baseUrl,
       LINDA_GIT_TOKEN: "ghp_test_token",
       LINDA_GIT_CLONE_BASE_URL: `file://${tmpDir}`,
       LINDA_CODING_AGENT_CMD:
