@@ -18,13 +18,19 @@ import {
   X,
 } from "lucide-react";
 import {
+  normalizeCustomEndpoint,
+  saveSecretValue,
+  validateWebhookUrl,
+  verifySecret,
+} from "@/lib/client-secrets";
+import {
   MODEL_CATALOG,
   STANDARD_SECRETS,
   TIMEZONE_OPTIONS,
 } from "@/lib/constants";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import type { RepoDescriptor } from "@/lib/providers/types";
-import type { AiProvider, CustomEndpoint, LindaConfig, LogEntry } from "@/lib/schemas";
+import type { AiProvider, LindaConfig, LogEntry } from "@/lib/schemas";
 import type { PublicSession } from "@/lib/session";
 
 type SettingsTab = "secrets" | "endpoints" | "general" | "workspace";
@@ -229,66 +235,36 @@ export function SettingsDialog({
     });
 
     if (name === "LINDA_WEBHOOK_URL") {
-      try {
-        const parsed = new URL(val);
-        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-          throw new Error("invalid");
-        }
-      } catch {
+      const validation = validateWebhookUrl(val);
+      if (!validation.ok) {
         setSecretErrors((prev) => ({
           ...prev,
-          [name]: "http:// 또는 https://로 시작하는 올바른 Webhook URL을 입력하세요.",
+          [name]: validation.error,
         }));
         return;
       }
     } else if (verifyMeta && !skipVerify) {
       setVerifyingSecret(name);
-      try {
-        const verifyRes = await fetch("/api/secrets/verify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            provider: verifyMeta.provider,
-            value: val,
-            ...(verifyMeta.baseUrl ? { baseUrl: verifyMeta.baseUrl } : {}),
-          }),
-        });
-        const verifyData = (await verifyRes.json()) as {
-          ok?: boolean;
-          error?: string;
-        };
-        if (!verifyData.ok) {
-          setSecretErrors((prev) => ({
-            ...prev,
-            [name]:
-              verifyData.error ||
-              "API 키 검증에 실패했습니다. 키를 확인하거나 '검증 없이 저장'을 사용하세요.",
-          }));
-          setVerifyingSecret(null);
-          return;
-        }
-      } catch {
+      const verifyResult = await verifySecret({
+        provider: verifyMeta.provider,
+        value: val,
+        baseUrl: verifyMeta.baseUrl,
+      });
+      setVerifyingSecret(null);
+      if (!verifyResult.ok) {
         setSecretErrors((prev) => ({
           ...prev,
-          [name]:
-            "검증 요청 중 네트워크 오류가 발생했습니다. 사내망 환경이라면 '검증 없이 저장'을 사용하세요.",
+          [name]: verifyResult.error,
         }));
-        setVerifyingSecret(null);
         return;
-      } finally {
-        setVerifyingSecret(null);
       }
     }
 
     setSavingSecret(name);
     try {
-      const res = await fetch(`/api/secrets/${encodeURIComponent(name)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value: val }),
+      await saveSecretValue(name, val, {
+        fallbackError: "시크릿 저장 실패",
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "시크릿 저장 실패");
       onSecretNamesChange(Array.from(new Set([...secretNames, name])).sort());
       setSecretInputs((prev) => ({ ...prev, [name]: "" }));
       onToast("success", `${name} 시크릿이 암호화 등록되었습니다.`);
@@ -336,18 +312,12 @@ export function SettingsDialog({
 
   const addCustomEndpoint = async (e: React.FormEvent) => {
     e.preventDefault();
-    const id = newEpName
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 24);
-    if (!id || !newEpUrl.trim()) return;
-    const ep: CustomEndpoint = {
-      id,
-      name: newEpName.trim(),
-      baseUrl: newEpUrl.trim().replace(/\/+$/, ""),
-      apiKeySecretName: newEpSecret.trim().toUpperCase(),
-    };
+    const ep = normalizeCustomEndpoint({
+      name: newEpName,
+      baseUrl: newEpUrl,
+      apiKeySecretName: newEpSecret,
+    });
+    if (!ep) return;
     await persistConfig({
       ...config,
       customEndpoints: [...(config.customEndpoints || []), ep],
