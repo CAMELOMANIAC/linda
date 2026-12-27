@@ -9,6 +9,10 @@ import {
   type LindaTask,
 } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
+import {
+  assertSafeTaskAutomationUrls,
+  UnsafeOutboundUrlError,
+} from "@/lib/url-guard";
 
 export async function GET() {
   const session = await getSession();
@@ -94,10 +98,15 @@ export async function POST(request: Request) {
       );
     }
 
+    await assertSafeTaskAutomationUrls(parsed.data);
+
     const provider = createProviderFromSession(session);
     const saved = await provider.upsertTask(session.repo, parsed.data);
     return NextResponse.json({ task: saved }, { status: 201 });
   } catch (err) {
+    if (err instanceof UnsafeOutboundUrlError) {
+      return NextResponse.json({ error: err.message }, { status: 400 });
+    }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "작업 생성 실패" },
       { status: 500 }

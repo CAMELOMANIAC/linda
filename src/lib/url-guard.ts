@@ -207,3 +207,25 @@ export async function assertSafeOutboundUrl(
 
   return parsed;
 }
+
+export async function assertSafeTaskAutomationUrls(
+  task: {
+    postActions?: Array<{ type: string; baseUrl?: string }>;
+    codingAgent?: { baseUrl?: string } | null;
+  },
+  options?: {
+    enforce?: boolean;
+    lookupFn?: (hostname: string) => Promise<string[]>;
+  }
+): Promise<void> {
+  if (Array.isArray(task.postActions)) {
+    for (const action of task.postActions) {
+      if (action.type === "create_issue" && action.baseUrl) {
+        await assertSafeOutboundUrl(action.baseUrl, options);
+      }
+    }
+  }
+  if (task.codingAgent?.baseUrl) {
+    await assertSafeOutboundUrl(task.codingAgent.baseUrl, options);
+  }
+}

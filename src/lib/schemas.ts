@@ -2,6 +2,31 @@ import { z } from "zod";
 
 export const TASK_ID_REGEX = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
 
+export const HttpsBaseUrlSchema = z
+  .string()
+  .trim()
+  .url("유효한 URL 형식이 아닙니다.")
+  .superRefine((raw, ctx) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return;
+    }
+    if (parsed.protocol !== "https:") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "baseUrl은 https:// URL만 허용됩니다.",
+      });
+    }
+    if (parsed.username || parsed.password) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "baseUrl에 인증 정보(사용자명/비밀번호)를 포함할 수 없습니다.",
+      });
+    }
+  });
+
 export const AiProviderSchema = z.enum([
   "openai",
   "anthropic",
@@ -123,7 +148,7 @@ export const CreateIssuePostActionSchema = z.object({
   enabled: z.boolean().default(true),
   provider: z.enum(["github", "gitlab"]).default("github"),
   repo: z.string().trim().min(1, "대상 저장소를 입력하세요.").max(200),
-  baseUrl: z.string().url().optional(),
+  baseUrl: HttpsBaseUrlSchema.optional(),
   labels: z.array(z.string().trim().min(1).max(50)).max(10).default([]),
   titlePrefix: z.string().max(60).optional(),
   duplicateStrategy: z.enum(["skip", "comment", "allow"]).default("skip"),
@@ -145,7 +170,7 @@ export const CodingAgentConfigSchema = z.object({
   provider: z.enum(["github", "gitlab"]).default("github"),
   targetRepo: z.string().trim().min(1, "대상 저장소를 입력하세요.").max(200),
   baseBranch: z.string().trim().max(120).optional(),
-  baseUrl: z.string().url().optional(),
+  baseUrl: HttpsBaseUrlSchema.optional(),
   branchPrefix: z
     .string()
     .trim()
