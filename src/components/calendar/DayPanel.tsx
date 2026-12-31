@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { differenceInCalendarDays, format } from "date-fns";
 import { ko } from "date-fns/locale";
 import {
@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { LindaTask, LogEntry, OutputDocument } from "@/lib/schemas";
+import type { LindaTask, LogEntry } from "@/lib/schemas";
 import {
   describeRunError,
   type DaySticker,
@@ -26,6 +26,7 @@ import {
 import { getRunChanges, getStickerRunner } from "@/lib/weekly-changes";
 import { Sticker } from "./Sticker";
 import { STATUS_LABELS } from "./StickerCalendar";
+import { useOutputDocument } from "./useOutputDocument";
 
 const STEP_LABELS: Record<StepStatus, string> = {
   done: "완료",
@@ -42,11 +43,28 @@ interface DayPanelProps {
   todayKey: string;
   timezone: string;
   stickers: DaySticker[];
+  /** The sticker shown in detail; undefined on an empty day. */
+  picked: DaySticker | undefined;
+  onPick: (key: string) => void;
   syncingTaskIds: ReadonlySet<string>;
   onRunTask: (taskId: string) => Promise<void>;
   onEditTask: (task: LindaTask) => void;
   onOpenLog: (log: LogEntry) => void;
   onAddTask: () => void;
+}
+
+/** The chosen sticker, or else the one that needs a look first. */
+export function pickDaySticker(
+  stickers: DaySticker[],
+  key: string | null
+): DaySticker | undefined {
+  return (
+    stickers.find((s) => s.key === key) ??
+    stickers.find((s) => s.status === "failed") ??
+    stickers.find((s) => s.status === "running") ??
+    stickers.find((s) => s.status === "done") ??
+    stickers[0]
+  );
 }
 
 function formatClock(date: Date, timezone: string): string {
@@ -100,44 +118,13 @@ function StepIcon({ status }: { status: StepStatus }) {
 }
 
 function OutputPreview({ path }: { path: string }) {
-  const [state, setState] = useState<{
-    path: string;
-    body?: string;
-    error?: string;
-  } | null>(null);
+  const { doc, error, loading } = useOutputDocument(path);
 
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`/api/outputs?path=${encodeURIComponent(path)}`)
-      .then(async (res) => {
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || "결과를 불러오지 못했습니다.");
-        }
-        return data as OutputDocument;
-      })
-      .then((doc) => {
-        if (!cancelled) setState({ path, body: doc.content });
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setState({
-            path,
-            error:
-              err instanceof Error ? err.message : "결과를 불러오지 못했습니다.",
-          });
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [path]);
-
-  if (state?.path !== path) {
+  if (loading) {
     return <p className="text-sm linda-muted">결과를 불러오는 중입니다.</p>;
   }
-  if (state.error) {
-    return <p className="text-sm text-[var(--danger)]">{state.error}</p>;
+  if (error) {
+    return <p className="text-sm text-[var(--danger)]">{error}</p>;
   }
   return (
     <div
@@ -146,7 +133,7 @@ function OutputPreview({ path }: { path: string }) {
     >
       <div className="prose prose-sm max-w-none linda-prose break-words">
         <ReactMarkdown remarkPlugins={[remarkGfm]}>
-          {state.body || "(본문 없음)"}
+          {doc?.content || "(본문 없음)"}
         </ReactMarkdown>
       </div>
     </div>
@@ -158,19 +145,14 @@ export function DayPanel({
   todayKey,
   timezone,
   stickers,
+  picked,
+  onPick,
   syncingTaskIds,
   onRunTask,
   onEditTask,
   onOpenLog,
   onAddTask,
 }: DayPanelProps) {
-  const [pickedKey, setPickedKey] = useState<string | null>(null);
-  const picked =
-    stickers.find((s) => s.key === pickedKey) ??
-    stickers.find((s) => s.status === "failed") ??
-    stickers.find((s) => s.status === "running") ??
-    stickers.find((s) => s.status === "done") ??
-    stickers[0];
   const dayLabel = describeDay(date, todayKey);
 
   return (
@@ -184,12 +166,12 @@ export function DayPanel({
             <button
               key={s.key}
               type="button"
-              aria-pressed={s.key === picked.key}
+              aria-pressed={s.key === picked?.key}
               aria-label={`${s.title} ${STATUS_LABELS[s.status]}`}
               title={s.title}
-              onClick={() => setPickedKey(s.key)}
+              onClick={() => onPick(s.key)}
               className={`cursor-pointer rounded-xl border-2 p-1 ${
-                s.key === picked.key
+                s.key === picked?.key
                   ? "border-[var(--text-primary)]"
                   : "border-transparent hover:bg-[var(--surface-elevated)]"
               }`}

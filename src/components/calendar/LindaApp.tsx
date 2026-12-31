@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  addDays,
   addMonths,
   addWeeks,
   endOfMonth,
@@ -14,23 +13,24 @@ import {
   subMonths,
   subWeeks,
 } from "date-fns";
-import { ko } from "date-fns/locale";
 import {
   AlertCircle,
   CalendarDays,
-  ChevronLeft,
-  ChevronRight,
-  Clock,
   FileText,
   GitBranch,
   Loader2,
   Plus,
   RefreshCw,
   Settings,
+  Sticker as StickerIcon,
 } from "lucide-react";
 import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "@/lib/constants";
-import { buildChainGraph, getConnectedChain } from "@/lib/chain-utils";
-import { buildZonedDate, getZonedDateKey, rescheduleTaskCron } from "@/lib/cron-utils";
+import {
+  buildZonedDate,
+  describeSchedule,
+  getZonedDateKey,
+  rescheduleTaskCron,
+} from "@/lib/cron-utils";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import {
   canShowOnboarding,
@@ -69,52 +69,47 @@ import {
   SetupWizardModal,
   type WizardStep,
 } from "../onboarding/SetupWizardModal";
-import { AgendaView } from "./AgendaView";
-import { DayPanel } from "./DayPanel";
+import { CalendarPaper } from "./CalendarPaper";
+import { DayPanel, pickDaySticker } from "./DayPanel";
 import { StickerEditor } from "./editor/StickerEditor";
 import { NoticeBar, NoticeList, type Notice } from "./NoticeList";
-import { OutputViewerDrawer } from "./OutputViewerDrawer";
+import { ResultsView } from "./results/ResultsView";
 import { SettingsDialog } from "./SettingsDialog";
-import { Sidebar } from "./Sidebar";
 import { Sticker } from "./Sticker";
+import { StickerBook } from "./StickerBook";
 import { StickerCalendar } from "./StickerCalendar";
-import { TaskDetailView } from "./TaskDetailView";
-import { TaskPreviewDrawer } from "./TaskPreviewDrawer";
 import { useStickerDays } from "./useStickerDays";
 import { WeeklyChanges } from "./WeeklyChanges";
-import { WeekTimeGrid } from "./WeekTimeGrid";
-import type {
-  CalendarViewMode,
-  SelectedCalendarItem,
-  ToastItem,
-} from "./types";
+import { WeekCalendar } from "./WeekCalendar";
+import type { AppView, CalendarMode, ToastItem } from "./types";
 
 interface LindaAppProps {
   initialSession: PublicSession;
 }
 
-function getMonthsForDate(date: Date, viewMode: CalendarViewMode): string[] {
-  const start =
-    viewMode === "month"
-      ? startOfWeek(startOfMonth(date), { weekStartsOn: 0 })
-      : startOfWeek(date, { weekStartsOn: 0 });
-  const end =
-    viewMode === "month"
-      ? endOfWeek(endOfMonth(date), { weekStartsOn: 0 })
-      : addDays(start, 6);
-  const set = new Set([
-    format(date, "yyyy-MM"),
-    format(new Date(), "yyyy-MM"),
-  ]);
-  for (let cur = new Date(start.getFullYear(), start.getMonth(), 1); cur <= end; cur = addMonths(cur, 1)) {
+const CALENDAR_MODE_KEY = "linda:calendar-mode";
+/** The logs API reads at most six months at a time. */
+const MAX_LOG_MONTHS = 6;
+
+/** Months of the six-week grid, this month, and any older months asked for. */
+function getLogMonths(date: Date, olderMonths: number): string[] {
+  const start = startOfWeek(startOfMonth(date), { weekStartsOn: 0 });
+  const end = endOfWeek(endOfMonth(date), { weekStartsOn: 0 });
+  const now = new Date();
+  const set = new Set([format(date, "yyyy-MM"), format(now, "yyyy-MM")]);
+  for (let cur = startOfMonth(start); cur <= end; cur = addMonths(cur, 1)) {
     set.add(format(cur, "yyyy-MM"));
   }
-  return Array.from(set);
+  for (let i = 1; i <= olderMonths; i += 1) {
+    set.add(format(subMonths(startOfMonth(now), i), "yyyy-MM"));
+  }
+  return [...set].slice(0, MAX_LOG_MONTHS);
 }
 
 export function LindaApp({ initialSession }: LindaAppProps) {
   const router = useRouter();
-  const [viewMode, setViewMode] = useState<CalendarViewMode>("month");
+  const [view, setView] = useState<AppView>("calendar");
+  const [calendarMode, setCalendarMode] = useState<CalendarMode>("month");
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
 
   const [config, setConfig] = useState<LindaConfig>(DEFAULT_CONFIG);
@@ -145,15 +140,15 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const mutationQueueRef = useRef<TaskMutationQueue | null>(null);
   const logsRequestIdRef = useRef(0);
 
-  // Overlays & Hybrid A+C Selection State
-  const [showChaining, setShowChaining] = useState(true);
-  const [selectedCalendarItem, setSelectedCalendarItem] =
-    useState<SelectedCalendarItem | null>(null);
-  const [focusedDetailOpen, setFocusedDetailOpen] = useState(false);
+  const [pickedStickerKey, setPickedStickerKey] = useState<string | null>(null);
+  const [openLog, setOpenLog] = useState<LogEntry | null>(null);
+  const [cameFromCalendar, setCameFromCalendar] = useState(false);
+  const [resultQuery, setResultQuery] = useState("");
+  const [olderMonths, setOlderMonths] = useState(0);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<LindaTask | null>(null);
   const [initialSlotDate, setInitialSlotDate] = useState<Date | null>(null);
-  const [viewingLog, setViewingLog] = useState<LogEntry | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<
     "secrets" | "endpoints" | "general" | "workspace"
@@ -167,6 +162,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const isDemo = initialSession.provider === "demo";
+  const timezone = config.timezone || "Asia/Seoul";
   const storageKey = useMemo(
     () =>
       getOnboardingStorageKey(
@@ -344,9 +340,18 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   }, []);
 
   const monthsParam = useMemo(
-    () => getMonthsForDate(selectedDate, viewMode).join(","),
-    [selectedDate, viewMode]
+    () => getLogMonths(selectedDate, olderMonths).join(","),
+    [selectedDate, olderMonths]
   );
+  const loadedMonths = monthsParam.split(",").length;
+  const canLoadOlder = loadedMonths < MAX_LOG_MONTHS;
+  const loadOlderLogs = () => {
+    // Skip months that the calendar has already loaded
+    let next = olderMonths + 1;
+    while (getLogMonths(selectedDate, next).length <= loadedMonths) next += 1;
+    setLoadingOlder(true);
+    setOlderMonths(next);
+  };
   const monthsParamRef = useRef(monthsParam);
   monthsParamRef.current = monthsParam;
   const prevMonthsParamRef = useRef<string | null>(null);
@@ -436,10 +441,24 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     if (prevMonthsParamRef.current !== monthsParam) {
       prevMonthsParamRef.current = monthsParam;
       if (hasLoadedOnceRef.current) {
-        void fetchLogs(monthsParam);
+        void fetchLogs(monthsParam).finally(() => setLoadingOlder(false));
       }
     }
   }, [monthsParam, fetchAll, fetchLogs]);
+
+  // Phones start with the week, unless the user chose a view before
+  useEffect(() => {
+    const saved = window.localStorage.getItem(CALENDAR_MODE_KEY);
+    if (saved === "month" || saved === "week") setCalendarMode(saved);
+    else if (window.matchMedia("(width < 40rem)").matches) {
+      setCalendarMode("week");
+    }
+  }, []);
+
+  const changeCalendarMode = (mode: CalendarMode) => {
+    setCalendarMode(mode);
+    window.localStorage.setItem(CALENDAR_MODE_KEY, mode);
+  };
 
   // Read onboarding prefs and auto-open wizard once for real repos missing key or first task
   useEffect(() => {
@@ -492,7 +511,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       return;
     }
     setSelectedDate((d) =>
-      viewMode === "month"
+      calendarMode === "month"
         ? dir === 1
           ? addMonths(d, 1)
           : subMonths(d, 1)
@@ -649,6 +668,16 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         newDate,
         config.timezone || "Asia/Seoul"
       );
+      if (
+        nextTrigger.mode !== "once" &&
+        nextTrigger.cron === currentTask.trigger.cron
+      ) {
+        addToast(
+          "info",
+          `${describeSchedule(currentTask)}에 반복하는 작업이라 요일은 편집에서 바꿀 수 있습니다.`
+        );
+        return;
+      }
       const updated: LindaTask = { ...currentTask, trigger: nextTrigger };
 
       setTasks((list) => applyOptimisticUpdate(list, updated));
@@ -659,15 +688,12 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         optimisticTask: updated,
         previousTask: currentTask,
         meta: {
-          successMessage: `'${currentTask.title}' → ${format(
-            newDate,
-            "M/d HH:mm"
-          )}로 이동했습니다.`,
+          successMessage: `'${currentTask.title}' 시간을 옮겼습니다. ${describeSchedule(updated)}`,
           errorMessage: "스케줄 이동에 실패해 원위치로 복구했습니다.",
         },
       });
     },
-    [config.timezone, getMutationQueue]
+    [addToast, config.timezone, getMutationQueue]
   );
 
   const handleRunNow = async (
@@ -682,7 +708,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       addToast(
         "success",
         isDemo
-          ? "데모 실행 완료! 인박스와 캘린더에 결과가 추가되었습니다."
+          ? "데모 실행이 끝났습니다. 캘린더와 결과에 추가했습니다."
           : "CI 워크플로우 실행을 요청했습니다."
       );
       await fetchLogs(monthsParamRef.current, { silent: true });
@@ -770,20 +796,6 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     }
   };
 
-  const headerDateLabel = useMemo(() => {
-    if (viewMode === "month") {
-      return format(selectedDate, "yyyy년 M월", { locale: ko });
-    }
-    const start = startOfWeek(selectedDate, { weekStartsOn: 0 });
-    const end = addDays(start, 6);
-    if (start.getMonth() === end.getMonth()) {
-      return format(start, "yyyy년 M월", { locale: ko });
-    }
-    return `${format(start, "M월", { locale: ko })} – ${format(end, "M월", {
-      locale: ko,
-    })}`;
-  }, [selectedDate, viewMode]);
-
   const runnerNeedsUpdate =
     !configError &&
     config.runnerVersion && config.runnerVersion !== latestRunnerVersion;
@@ -793,80 +805,11 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     [logs]
   );
 
-  const chainGraph = useMemo(() => buildChainGraph(tasks), [tasks]);
-
-  const activeChain = useMemo(
-    () => getConnectedChain(selectedCalendarItem?.taskId ?? null, tasks),
-    [selectedCalendarItem?.taskId, tasks]
-  );
-
-  const selectedTask = useMemo(
-    () =>
-      selectedCalendarItem
-        ? tasks.find((t) => t.id === selectedCalendarItem.taskId) || null
-        : null,
-    [selectedCalendarItem, tasks]
-  );
-
-  const handleSelectCalendarItem = useCallback((item: SelectedCalendarItem) => {
-    setSelectedCalendarItem(item);
-  }, []);
-
-  const handleAddTaskOnDate = useCallback((dt: Date) => {
-    setEditingTask(null);
-    setInitialSlotDate(dt);
-    setEditorOpen(true);
-  }, []);
-
   const handleEditTask = useCallback((task: LindaTask) => {
     setEditingTask(task);
     setInitialSlotDate(null);
     setEditorOpen(true);
   }, []);
-
-  const handleSelectChainTask = useCallback(
-    (taskId: string) => {
-      const dateKey = selectedCalendarItem?.dateKey || null;
-      const matchedLog =
-        logs
-          .filter((l) => l.taskId === taskId)
-          .sort(
-            (a, b) =>
-              new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
-          )
-          .find((l) => !dateKey || l.startedAt.startsWith(dateKey)) || null;
-      setSelectedCalendarItem({
-        taskId,
-        log: matchedLog,
-        dateKey,
-      });
-    },
-    [logs, selectedCalendarItem?.dateKey]
-  );
-
-  const handleSelectDetailTaskAndLog = useCallback(
-    (taskId: string, log?: LogEntry | null, dateKey?: string | null) => {
-      setSelectedCalendarItem({
-        taskId,
-        log: log ?? null,
-        dateKey: dateKey ?? selectedCalendarItem?.dateKey ?? null,
-      });
-    },
-    [selectedCalendarItem?.dateKey]
-  );
-
-  const calendarChainEdges = useMemo(() => {
-    if (!showChaining) return [];
-    if (activeChain.hasChain) return activeChain.edges;
-    return chainGraph.allEdges;
-  }, [showChaining, activeChain, chainGraph.allEdges]);
-
-  const calendarActiveChainNodeIds = useMemo(() => {
-    if (!showChaining || !activeChain.hasChain) return undefined;
-    return activeChain.nodeIds;
-  }, [showChaining, activeChain]);
-
-  const calendarSubtleChainMode = showChaining && !activeChain.hasChain;
 
   const budgetAlert = useMemo(() => {
     const limit = config.budget?.monthlyLimitUsd;
@@ -964,11 +907,32 @@ export function LindaApp({ initialSession }: LindaAppProps) {
 
   const selectedDateKey = format(selectedDate, "yyyy-MM-dd");
 
-  const openView = useCallback((view: CalendarViewMode) => {
-    setFocusedDetailOpen(false);
-    if (view === "month") setSelectedCalendarItem(null);
-    setViewMode(view);
-  }, []);
+  const openView = (next: AppView) => {
+    setView(next);
+    setOpenLog(null);
+    setCameFromCalendar(false);
+    if (next === "results") setResultQuery("");
+  };
+
+  const openLogFromCalendar = (log: LogEntry) => {
+    openView("results");
+    setOpenLog(log);
+    setCameFromCalendar(true);
+  };
+
+  const selectDate = (date: Date) => {
+    setSelectedDate(date);
+    setPickedStickerKey(null);
+  };
+
+  const pickSticker = (date: Date, key: string) => {
+    setSelectedDate(date);
+    setPickedStickerKey(key);
+  };
+
+  const runTask = async (taskId: string) => {
+    await handleRunNow(taskId).catch(() => {});
+  };
 
   const openSettings = (tab: typeof settingsInitialTab) => {
     setSettingsInitialTab(tab);
@@ -1035,7 +999,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             new Date(log.startedAt),
             config.timezone || "Asia/Seoul"
           );
-          setSelectedDate(new Date(`${key}T00:00:00`));
+          selectDate(new Date(`${key}T00:00:00`));
         },
       },
     });
@@ -1146,11 +1110,16 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     });
   }
 
-  const isCalendar = viewMode === "month" && !focusedDetailOpen;
+  const dayStickers = stickersByDay.get(selectedDateKey) ?? [];
+  const pickedSticker = pickDaySticker(dayStickers, pickedStickerKey);
+  const weekIndex = cells.findIndex((c) => c.dateKey === selectedDateKey);
+  const weekStartIndex = weekIndex - (weekIndex % 7);
+  const weekDays = cells.slice(weekStartIndex, weekStartIndex + 7);
+
   const navItems = [
-    { view: "month", label: "캘린더", Icon: CalendarDays },
-    { view: "week", label: "시간표", Icon: Clock },
-    { view: "agenda", label: "결과", Icon: FileText },
+    { view: "calendar", label: "캘린더", Icon: CalendarDays },
+    { view: "results", label: "결과", Icon: FileText },
+    { view: "book", label: "스티커북", Icon: StickerIcon },
   ] as const;
 
   return (
@@ -1168,14 +1137,14 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           린다
         </span>
         <nav aria-label="주 메뉴" className="hidden flex-1 gap-1 sm:flex">
-          {navItems.map(({ view, label }) => {
-            const active = !focusedDetailOpen && viewMode === view;
+          {navItems.map(({ view: target, label }) => {
+            const active = view === target;
             return (
               <button
-                key={view}
+                key={target}
                 type="button"
                 aria-current={active ? "page" : undefined}
-                onClick={() => openView(view)}
+                onClick={() => openView(target)}
                 className={`min-h-11 cursor-pointer rounded-full px-4 font-bold ${
                   active
                     ? "bg-[var(--text-primary)] text-[var(--surface-panel)]"
@@ -1219,115 +1188,15 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         </div>
       </header>
 
-      {!isCalendar ? (
+      {view !== "calendar" ? (
         <NoticeBar
           notices={notices.filter((n) => n.id !== "demo")}
-          onOpen={() => openView("month")}
+          onOpen={() => openView("calendar")}
         />
-      ) : null}
-
-      {!isCalendar && !focusedDetailOpen ? (
-        <div className="flex shrink-0 items-center gap-1 border-y linda-border linda-panel px-4 py-1.5 sm:px-8">
-          <button
-            type="button"
-            onClick={() => handleNavigate(-1)}
-            aria-label="이전"
-            className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-full hover:bg-[var(--surface-elevated)]"
-          >
-            <ChevronLeft className="h-5 w-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => handleNavigate(0)}
-            className="min-h-11 cursor-pointer rounded-full px-3 text-sm font-bold hover:bg-[var(--surface-elevated)]"
-          >
-            오늘
-          </button>
-          <button
-            type="button"
-            onClick={() => handleNavigate(1)}
-            aria-label="다음"
-            className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-full hover:bg-[var(--surface-elevated)]"
-          >
-            <ChevronRight className="h-5 w-5" />
-          </button>
-          <h1 className="ml-1 flex-1 font-bold whitespace-nowrap">
-            {headerDateLabel}
-          </h1>
-          {viewMode === "week" ? (
-            <button
-              type="button"
-              data-testid="toggle-chaining-btn"
-              aria-pressed={showChaining}
-              onClick={() => setShowChaining((v) => !v)}
-              className="flex min-h-11 cursor-pointer items-center gap-2 rounded-full px-3 text-sm font-bold hover:bg-[var(--surface-elevated)]"
-            >
-              <GitBranch className="h-4 w-4" />
-              {showChaining ? "연결선 숨기기" : "연결선 보기"}
-            </button>
-          ) : null}
-        </div>
       ) : null}
 
       {/* Main Content */}
-      {focusedDetailOpen && selectedCalendarItem ? (
-        <TaskDetailView
-          task={selectedTask}
-          selectedLog={selectedCalendarItem.log || null}
-          selectedDate={selectedDate}
-          timezone={config.timezone}
-          allTasks={tasks}
-          allLogs={logs}
-          onBackToCalendar={() => setFocusedDetailOpen(false)}
-          onSelectDate={setSelectedDate}
-          onSelectTaskAndLog={handleSelectDetailTaskAndLog}
-          onRunNow={async (taskId) => {
-            await handleRunNow(taskId).catch(() => {});
-          }}
-          onEditTask={handleEditTask}
-        />
-      ) : (
-        <div
-          className={`flex min-h-0 flex-1 overflow-hidden ${
-            isCalendar ? "" : "bg-[var(--surface-canvas)]"
-          }`}
-        >
-          {!isCalendar ? (
-          <Sidebar
-            selectedDate={selectedDate}
-            onSelectDate={setSelectedDate}
-            tasks={tasks}
-            syncingTaskIds={syncingTaskIds}
-            logs={logs}
-            pendingBatches={pendingBatches}
-            collectingBatches={collectingBatches}
-            onCollectBatches={handleCollectBatches}
-            isDemo={isDemo}
-            hasLoadError={Boolean(loadError && !hasLoadedOnce)}
-            onboardingProgress={onboardingProgress}
-            showChecklist={
-              canShowOnboarding({ loading, hasLoadedOnce, loadError }) &&
-              !checklistDismissed &&
-              !onboardingProgress.allCoreDone
-            }
-            onOpenWizard={handleOpenWizard}
-            onDismissChecklist={handleDismissChecklist}
-            onEditTask={handleEditTask}
-            onToggleTask={handleToggleTask}
-            onOpenOutput={(log) => {
-              const dt = new Date(log.startedAt);
-              const dateKey = Number.isNaN(dt.getTime())
-                ? null
-                : getZonedDateKey(dt, config.timezone || "Asia/Seoul");
-              setSelectedCalendarItem({
-                taskId: log.taskId,
-                log,
-                dateKey,
-              });
-            }}
-          />
-          ) : null}
-
+      <div className="flex min-h-0 flex-1 overflow-hidden">
           {loading ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-sm linda-muted">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -1394,49 +1263,96 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                 </div>
               </section>
             </main>
-          ) : viewMode === "agenda" ? (
-            <AgendaView
-              selectedDate={selectedDate}
-              timezone={config.timezone}
-              tasks={tasks}
-              syncingTaskIds={syncingTaskIds}
+          ) : view === "results" ? (
+            <ResultsView
               logs={logs}
+              tasks={tasks}
+              todayKey={todayKey}
+              timezone={timezone}
+              openLog={openLog}
+              cameFromCalendar={cameFromCalendar}
+              query={resultQuery}
+              onQueryChange={setResultQuery}
+              onOpenLog={setOpenLog}
+              onBackToCalendar={() => openView("calendar")}
+              onLoadOlder={canLoadOlder ? loadOlderLogs : undefined}
+              loadingOlder={loadingOlder}
+              providerKind={initialSession.provider || "github"}
+              defaultRepoFullName={initialSession.repo?.fullName}
+              onRunTask={runTask}
               onEditTask={handleEditTask}
-              onOpenOutput={setViewingLog}
+              onDeleteLog={handleDeleteLog}
+              onRunFollowUp={handleRunFollowUp}
+              onToast={addToast}
             />
-          ) : viewMode === "month" ? (
+          ) : view === "book" ? (
+            <StickerBook
+              tasks={tasks}
+              logs={logs}
+              timezone={timezone}
+              syncingTaskIds={syncingTaskIds}
+              onRunTask={runTask}
+              onToggleTask={handleToggleTask}
+              onEditTask={handleEditTask}
+              onShowResults={(title) => {
+                openView("results");
+                setResultQuery(title);
+              }}
+              onNewTask={() => openNewTask(null)}
+            />
+          ) : (
             <main className="flex-1 overflow-y-auto linda-scroll">
               <div className="mx-auto flex max-w-[1400px] flex-col gap-5 px-3 pt-3 pb-8 sm:px-8 lg:grid lg:grid-cols-[minmax(0,1fr)_340px] lg:grid-rows-[auto_1fr] lg:items-start">
                 <div className="min-w-0">
-                  <StickerCalendar
+                  <CalendarPaper
+                    mode={calendarMode}
                     selectedDate={selectedDate}
-                    todayKey={todayKey}
-                    cells={cells}
-                    stickersByDay={stickersByDay}
-                    onSelectDate={setSelectedDate}
-                    onNavigateMonth={handleNavigate}
-                  />
+                    onModeChange={changeCalendarMode}
+                    onNavigate={handleNavigate}
+                  >
+                    {calendarMode === "month" ? (
+                      <StickerCalendar
+                        selectedDate={selectedDate}
+                        todayKey={todayKey}
+                        cells={cells}
+                        stickersByDay={stickersByDay}
+                        onSelectDate={selectDate}
+                      />
+                    ) : (
+                      <WeekCalendar
+                        selectedKey={selectedDateKey}
+                        todayKey={todayKey}
+                        timezone={timezone}
+                        days={weekDays}
+                        stickersByDay={stickersByDay}
+                        pickedKey={pickedSticker?.key ?? null}
+                        onSelectDate={selectDate}
+                        onPickSticker={pickSticker}
+                        onAddTask={openNewTask}
+                        onRescheduleTask={handleRescheduleTask}
+                      />
+                    )}
+                  </CalendarPaper>
                 </div>
                 <div className="flex flex-col gap-4 lg:row-span-2">
                   <DayPanel
-                    key={selectedDateKey}
                     date={selectedDate}
                     todayKey={todayKey}
-                    timezone={config.timezone || "Asia/Seoul"}
-                    stickers={stickersByDay.get(selectedDateKey) ?? []}
+                    timezone={timezone}
+                    stickers={dayStickers}
+                    picked={pickedSticker}
+                    onPick={setPickedStickerKey}
                     syncingTaskIds={syncingTaskIds}
-                    onRunTask={async (taskId) => {
-                      await handleRunNow(taskId).catch(() => {});
-                    }}
+                    onRunTask={runTask}
                     onEditTask={handleEditTask}
-                    onOpenLog={setViewingLog}
+                    onOpenLog={openLogFromCalendar}
                     onAddTask={() =>
                       openNewTask(
                         buildZonedDate(
                           selectedDateKey,
                           9,
                           0,
-                          config.timezone || "Asia/Seoul"
+                          timezone
                         )
                       )
                     }
@@ -1446,72 +1362,31 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                 <WeeklyChanges
                   selectedDate={selectedDate}
                   todayKey={todayKey}
-                  timezone={config.timezone || "Asia/Seoul"}
+                  timezone={timezone}
                   tasks={tasks}
                   logs={logs}
                   stickersByDay={stickersByDay}
                   isSaving={loading || syncingTaskIds.size > 0}
-                  onOpenLog={setViewingLog}
+                  onOpenLog={openLogFromCalendar}
                 />
               </div>
             </main>
-          ) : (
-            <WeekTimeGrid
-              selectedDate={selectedDate}
-              timezone={config.timezone}
-              tasks={tasks}
-              syncingTaskIds={syncingTaskIds}
-              logs={logs}
-              activeRuns={activeRuns}
-              showChaining={showChaining}
-              selectedTaskId={selectedCalendarItem?.taskId ?? null}
-              selectedDateKey={selectedCalendarItem?.dateKey ?? null}
-              activeChainTaskIds={calendarActiveChainNodeIds}
-              chainEdges={calendarChainEdges}
-              subtleChainMode={calendarSubtleChainMode}
-              layoutVersion={selectedCalendarItem ? "preview-open" : "preview-closed"}
-              onSlotClick={handleAddTaskOnDate}
-              onSelectCalendarItem={handleSelectCalendarItem}
-              onRescheduleTask={handleRescheduleTask}
-            />
           )}
-
-          {selectedCalendarItem && !loading && !isCalendar ? (
-            <TaskPreviewDrawer
-              task={selectedTask}
-              selectedLog={selectedCalendarItem.log || null}
-              allTasks={tasks}
-              allLogs={logs}
-              dateKey={selectedCalendarItem.dateKey}
-              isSyncing={
-                selectedTask ? syncingTaskIds.has(selectedTask.id) : false
-              }
-              onClose={() => setSelectedCalendarItem(null)}
-              onSelectChainTask={handleSelectChainTask}
-              onOpenFullDetail={() => setFocusedDetailOpen(true)}
-              onRunNow={async (taskId) => {
-                await handleRunNow(taskId).catch(() => {});
-              }}
-              onEditTask={handleEditTask}
-              onDeleteTask={handleDeleteTask}
-            />
-          ) : null}
-        </div>
-      )}
+      </div>
 
       {/* Phone navigation */}
       <nav
         aria-label="주 메뉴"
         className="flex shrink-0 border-t linda-border linda-panel pb-[env(safe-area-inset-bottom)] sm:hidden"
       >
-        {navItems.map(({ view, label, Icon }) => {
-          const active = !focusedDetailOpen && viewMode === view;
+        {navItems.map(({ view: target, label, Icon }) => {
+          const active = view === target;
           return (
             <button
-              key={view}
+              key={target}
               type="button"
               aria-current={active ? "page" : undefined}
-              onClick={() => openView(view)}
+              onClick={() => openView(target)}
               className={`flex min-h-14 flex-1 cursor-pointer flex-col items-center justify-center gap-0.5 text-[13px] ${
                 active ? "font-extrabold" : "linda-secondary"
               }`}
@@ -1546,37 +1421,6 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         }}
       />
       ) : null}
-
-      <OutputViewerDrawer
-        log={viewingLog}
-        linkedTask={
-          viewingLog
-            ? tasks.find((t) => t.id === viewingLog.taskId) || null
-            : null
-        }
-        providerKind={initialSession.provider || "github"}
-        defaultRepoFullName={initialSession.repo?.fullName}
-        allTaskLogs={
-          viewingLog
-            ? logs.filter((l) => l.taskId === viewingLog.taskId)
-            : []
-        }
-        onSelectLog={setViewingLog}
-        onClose={() => setViewingLog(null)}
-        onRerunTask={(taskId) => {
-          setViewingLog(null);
-          handleRunNow(taskId).catch(() => {});
-        }}
-        onEditTask={(task) => {
-          setViewingLog(null);
-          setEditingTask(task);
-          setInitialSlotDate(null);
-          setEditorOpen(true);
-        }}
-        onDeleteLog={handleDeleteLog}
-        onRunFollowUp={handleRunFollowUp}
-        onToast={addToast}
-      />
 
       <SettingsDialog
         open={settingsOpen}

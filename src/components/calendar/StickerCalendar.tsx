@@ -1,13 +1,12 @@
 "use client";
 
-import { memo, useMemo, useState } from "react";
-import { addDays, format } from "date-fns";
+import { memo, useMemo } from "react";
+import { format } from "date-fns";
 import { ko } from "date-fns/locale";
-import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { DaySticker, StickerStatus } from "@/lib/stickers";
+import { WeekdayLabel } from "./CalendarPaper";
 import { Sticker } from "./Sticker";
 
-const WEEKDAY_LABELS = ["일", "월", "화", "수", "목", "금", "토"];
 const MAX_STICKERS = { open: 4, folded: 3 };
 const OPEN_SIZES = [112, 94, 84, 72];
 
@@ -31,19 +30,16 @@ interface StickerCalendarProps {
   cells: CalendarCell[];
   stickersByDay: ReadonlyMap<string, DaySticker[]>;
   onSelectDate: (date: Date) => void;
-  onNavigateMonth: (dir: -1 | 0 | 1) => void;
 }
 
+/** Month view: the selected week is large, the others are folded. */
 export const StickerCalendar = memo(function StickerCalendar({
   selectedDate,
   todayKey,
   cells,
   stickersByDay,
   onSelectDate,
-  onNavigateMonth,
 }: StickerCalendarProps) {
-  // Phones start with the selected week only.
-  const [showWholeMonth, setShowWholeMonth] = useState(false);
   const selectedKey = format(selectedDate, "yyyy-MM-dd");
 
   const weeks = useMemo(() => {
@@ -52,78 +48,12 @@ export const StickerCalendar = memo(function StickerCalendar({
     return list;
   }, [cells]);
 
-  const move = (dir: -1 | 1, unit: "week" | "month") =>
-    unit === "month"
-      ? onNavigateMonth(dir)
-      : onSelectDate(addDays(selectedDate, dir * 7));
-
-  const arrow = (dir: -1 | 1, unit: "week" | "month", className: string) => {
-    const Icon = dir === -1 ? ChevronLeft : ChevronRight;
-    return (
-      <button
-        type="button"
-        onClick={() => move(dir, unit)}
-        aria-label={`${dir === -1 ? "이전" : "다음"} ${unit === "week" ? "주" : "달"}`}
-        className={`linda-btn linda-btn-icon ${className}`}
-      >
-        <Icon className="h-5 w-5" />
-      </button>
-    );
-  };
-  const monthArrowClass = showWholeMonth ? "" : "max-sm:hidden";
-  const weekArrowClass = showWholeMonth ? "hidden" : "sm:hidden";
-
   return (
-    <section aria-label="스티커 캘린더" className="linda-paper relative pt-6">
-      <div
-        aria-hidden="true"
-        className="absolute inset-x-8 -top-2.5 flex justify-around"
-      >
-        {Array.from({ length: 12 }, (_, i) => (
-          <span
-            key={i}
-            className="h-6.5 w-2.5 rounded-full bg-[#9299a3] shadow-[inset_-3px_0_0_#747b86]"
-          />
-        ))}
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2 px-4 pb-4 sm:px-6">
-        <h1 className="flex flex-1 items-baseline gap-3 text-[40px] font-black leading-tight tracking-tighter whitespace-nowrap">
-          {format(selectedDate, "M월")}
-          <span className="max-sm:hidden text-base font-normal tracking-normal linda-secondary">
-            {format(selectedDate, "yyyy년")}
-          </span>
-        </h1>
-        <button
-          type="button"
-          aria-expanded={showWholeMonth}
-          onClick={() => setShowWholeMonth((v) => !v)}
-          className="linda-btn px-3 sm:hidden"
-        >
-          {showWholeMonth ? "한 주만" : "한 달"}
-        </button>
-        {arrow(-1, "week", weekArrowClass)}
-        {arrow(-1, "month", monthArrowClass)}
-        <button
-          type="button"
-          onClick={() => onNavigateMonth(0)}
-          className="linda-btn max-sm:px-3"
-        >
-          오늘
-        </button>
-        {arrow(1, "week", weekArrowClass)}
-        {arrow(1, "month", monthArrowClass)}
-      </div>
-
+    <>
       <div className="grid grid-cols-7" aria-hidden="true">
-        {WEEKDAY_LABELS.map((label, i) => (
-          <span
-            key={label}
-            className={`pb-2 text-center text-sm font-bold sm:px-2.5 sm:text-left ${
-              i === 0 ? "text-[var(--danger)]" : "linda-secondary"
-            }`}
-          >
-            {label}
+        {Array.from({ length: 7 }, (_, day) => (
+          <span key={day} className="pb-2 text-center sm:px-2.5 sm:text-left">
+            <WeekdayLabel day={day} />
           </span>
         ))}
       </div>
@@ -137,7 +67,7 @@ export const StickerCalendar = memo(function StickerCalendar({
             className={`grid grid-cols-7 ${
               isOpen
                 ? "min-h-36 sm:min-h-64"
-                : `min-h-19 ${showWholeMonth ? "" : "max-sm:hidden"}`
+                : "min-h-19"
             }`}
           >
             {week.map((cell, dayOfWeek) => (
@@ -155,7 +85,7 @@ export const StickerCalendar = memo(function StickerCalendar({
           </div>
         );
       })}
-    </section>
+    </>
   );
 });
 
@@ -205,7 +135,7 @@ function DayCell({
       }`}
     >
       <span
-        className={`inline-flex h-7.5 min-w-7.5 shrink-0 items-center justify-center rounded-full text-base font-extrabold max-sm:self-center ${
+        className={`inline-flex h-7.5 min-w-7.5 shrink-0 items-center justify-center rounded-full text-base font-extrabold max-sm:self-center sm:self-start ${
           isToday
             ? "bg-[var(--text-primary)] text-[var(--surface-panel)]"
             : numberColor

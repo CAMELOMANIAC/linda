@@ -326,17 +326,35 @@ dialog::backdrop {
   --tw-prose-td-borders: var(--border-subtle);
 }
 
-@keyframes linda-slide-in-right {
-  from {
-    transform: translateX(24px);
-    opacity: 0;
-  }
-  to {
-    transform: translateX(0);
-    opacity: 1;
-  }
+.linda-prose code::before,
+.linda-prose code::after {
+  content: none;
 }
 
-.animate-drawer-in {
-  animation: linda-slide-in-right 180ms cubic-bezier(0.22, 1, 0.36, 1);
+/* Results are for reading, so the text is larger than in panels. */
+.linda-article {
+  font-size: 17px;
+}
+
+.linda-article > :first-child {
+  margin-top: 0;
+}
+
+.linda-article h1,
+.linda-article h2:first-child {
+  font-size: 30px;
+  line-height: 1.25;
+  font-weight: 900;
+  letter-spacing: -0.04em;
+}
+
+.linda-article table {
+  font-size: 16px;
+}
+
+@media (width < 40rem) {
+  .linda-article h1,
+  .linda-article h2:first-child {
+    font-size: 26px;
+  }
 }
