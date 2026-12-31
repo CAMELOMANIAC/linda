@@ -15,7 +15,7 @@
 - **멀티 백엔드 어댑터 (`SchedulerProvider`)**:
   - **GitHub Actions**: 작업별 `.github/workflows/linda-{id}.yml` 자동 생성, 사용자 타임존 → UTC/요일 시프트 자동 변환, Secrets 암호화(`crypto_box_seal`).
   - **GitLab CI/CD**: GitLab.com OAuth 및 **사내망 셀프호스티드 GitLab(URL + PAT)** 지원, `cron_timezone` 네이티브 활용, Pipeline Schedules REST API CRUD.
-  - **데모 모드**: 토큰 없이 즉시 주간 캘린더, `@멘션` 자동완성, 결과 뷰어, 시뮬레이션 실행을 체험할 수 있습니다.
+  - **데모 모드**: 토큰 없이 즉시 스티커 캘린더, `@멘션` 자동완성, 결과 뷰어, 시뮬레이션 실행을 체험할 수 있습니다.
 - **무의존성 공용 러너 (`.linda/runner.mjs`)**: Node.js 20+ 내장 `fetch`만 사용해 매 실행 시 `npm install` 시간이 사라집니다.
   - OpenAI · Anthropic · Gemini · OpenAI 호환 커스텀 엔드포인트(OpenRouter, 사내 LLM)
   - 네이티브 웹 검색 옵션 + URL / RSS 사전 수집

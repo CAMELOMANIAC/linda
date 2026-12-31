@@ -1079,7 +1079,7 @@ export function TaskEditorDrawer({
         <div className="flex items-center justify-between border-b linda-border px-5 py-4">
           <div>
             <h2 id="linda-task-editor-title" className="text-base font-semibold">
-              {editingTask ? "작업 편집" : "새 AI 작업 예약"}
+              {editingTask ? "작업 편집" : "새 스티커 만들기"}
             </h2>
             {editingTask ? (
               <p className="text-[11px] font-mono linda-muted mt-0.5">

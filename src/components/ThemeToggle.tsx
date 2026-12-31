@@ -78,7 +78,7 @@ export function ThemeToggle() {
         rendered === "dark" ? "라이트 모드로 전환" : "다크 모드로 전환"
       }
       title={rendered === "dark" ? "라이트 모드로 전환" : "다크 모드로 전환"}
-      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border linda-border linda-panel linda-secondary transition hover:opacity-80 cursor-pointer"
+      className="linda-btn linda-btn-icon"
     >
       {mounted && rendered === "dark" ? (
         <Sun className="h-4 w-4" />

@@ -17,22 +17,20 @@ import {
 import { ko } from "date-fns/locale";
 import {
   AlertCircle,
-  AlertTriangle,
-  ArrowUpCircle,
-  CalendarClock,
+  CalendarDays,
   ChevronLeft,
   ChevronRight,
   Clock,
+  FileText,
   GitBranch,
   Loader2,
   Plus,
   RefreshCw,
   Settings,
-  Sparkles,
 } from "lucide-react";
 import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "@/lib/constants";
 import { buildChainGraph, getConnectedChain } from "@/lib/chain-utils";
-import { getZonedDateKey, rescheduleTaskCron } from "@/lib/cron-utils";
+import { buildZonedDate, getZonedDateKey, rescheduleTaskCron } from "@/lib/cron-utils";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import {
   canShowOnboarding,
@@ -62,6 +60,7 @@ import {
   type WorkspaceLoadError,
 } from "@/lib/optimistic-tasks";
 import { findStalledRuns } from "@/lib/ci-runner";
+import { describeRunError, findUnresolvedFailures } from "@/lib/stickers";
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "@/lib/schemas";
 import type { PublicSession } from "@/lib/session";
@@ -71,13 +70,17 @@ import {
   type WizardStep,
 } from "../onboarding/SetupWizardModal";
 import { AgendaView } from "./AgendaView";
-import { MonthGrid } from "./MonthGrid";
+import { DayPanel } from "./DayPanel";
+import { NoticeBar, NoticeList, type Notice } from "./NoticeList";
 import { OutputViewerDrawer } from "./OutputViewerDrawer";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
+import { Sticker } from "./Sticker";
+import { StickerCalendar } from "./StickerCalendar";
 import { TaskDetailView } from "./TaskDetailView";
 import { TaskEditorDrawer } from "./TaskEditorDrawer";
 import { TaskPreviewDrawer } from "./TaskPreviewDrawer";
+import { useStickerDays } from "./useStickerDays";
 import { WeekTimeGrid } from "./WeekTimeGrid";
 import type {
   CalendarViewMode,
@@ -110,7 +113,7 @@ function getMonthsForDate(date: Date, viewMode: CalendarViewMode): string[] {
 
 export function LindaApp({ initialSession }: LindaAppProps) {
   const router = useRouter();
-  const [viewMode, setViewMode] = useState<CalendarViewMode>("week");
+  const [viewMode, setViewMode] = useState<CalendarViewMode>("month");
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
 
   const [config, setConfig] = useState<LindaConfig>(DEFAULT_CONFIG);
@@ -788,11 +791,6 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     setSelectedCalendarItem(item);
   }, []);
 
-  const handleSelectDayToWeek = useCallback((dt: Date) => {
-    setSelectedDate(dt);
-    setViewMode("week");
-  }, []);
-
   const handleAddTaskOnDate = useCallback((dt: Date) => {
     setEditingTask(null);
     setInitialSlotDate(dt);
@@ -934,398 +932,319 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     await handleRunNow(createdTask.id);
   };
 
+  const { cells, stickersByDay, todayKey } = useStickerDays({
+    selectedDate,
+    timezone: config.timezone,
+    tasks,
+    logs,
+    activeRuns,
+    pendingBatches,
+  });
+
+  const selectedDateKey = format(selectedDate, "yyyy-MM-dd");
+
+  const openView = useCallback((view: CalendarViewMode) => {
+    setFocusedDetailOpen(false);
+    if (view === "month") setSelectedCalendarItem(null);
+    setViewMode(view);
+  }, []);
+
+  const openSettings = (tab: typeof settingsInitialTab) => {
+    setSettingsInitialTab(tab);
+    setSettingsOpen(true);
+  };
+
+  const openNewTask = (date: Date) => {
+    setEditingTask(null);
+    setInitialSlotDate(date);
+    setEditorOpen(true);
+  };
+
+  // Everything that needs the user, most urgent first.
+  const notices: Notice[] = [];
+  if (hasLoadedOnce && loadError) {
+    const expired = loadError.status === 401;
+    notices.push({
+      id: "sync-error",
+      tone: "bad",
+      title: expired
+        ? "저장소와 연결이 끊겼습니다"
+        : "최신 내용을 가져오지 못했습니다",
+      detail: expired
+        ? "로그인이 만료되었습니다. 다시 연결하면 기존 작업이 그대로 보입니다."
+        : [
+            loadError.status ? `HTTP ${loadError.status}` : "",
+            loadError.endpoint,
+            loadError.message,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+      action: {
+        label: "다시 시도",
+        onClick: () => void fetchAll(false),
+        busy: refreshing,
+      },
+      secondaryAction: expired
+        ? {
+            label: "저장소 다시 연결",
+            onClick: () => void handleConnectRealRepo(),
+            busy: connectingRealRepo,
+          }
+        : undefined,
+    });
+  }
+  if (configError) {
+    notices.push({
+      id: "config-error",
+      tone: "bad",
+      title: "설정 파일을 읽을 수 없습니다",
+      detail: `${configError} 지금 화면에는 기본 설정이 표시됩니다.`,
+    });
+  }
+  for (const log of findUnresolvedFailures(tasks, logs, activeRuns)) {
+    notices.push({
+      id: `failure-${log.taskId}`,
+      tone: "bad",
+      title: `${log.taskTitle} 실패`,
+      detail: `${format(new Date(log.startedAt), "M월 d일")}. ${describeRunError(log.error)}`,
+      action: {
+        label: "그날로 가기",
+        onClick: () => {
+          const key = getZonedDateKey(
+            new Date(log.startedAt),
+            config.timezone || "Asia/Seoul"
+          );
+          setSelectedDate(new Date(`${key}T00:00:00`));
+        },
+      },
+    });
+  }
+  if (budgetAlert) {
+    notices.push({
+      id: "budget",
+      tone: budgetAlert.exceeded ? "bad" : "info",
+      title: `이번 달 예산의 ${Math.round(budgetAlert.pct)}%를 썼습니다`,
+      detail: `추정 ${formatUsd(monthlyUsage.estimatedUsd)} / ${formatUsd(budgetAlert.limit)}.${
+        budgetAlert.exceeded && config.budget?.pauseOnExceed
+          ? " 예약 실행이 멈춘 상태입니다."
+          : ""
+      }`,
+      action: { label: "예산 보기", onClick: () => openSettings("workspace") },
+    });
+  }
+  if (stalledRuns.length > 0) {
+    notices.push({
+      id: "stalled-runs",
+      tone: "info",
+      title: `서버를 기다리는 작업 ${stalledRuns.length}건`,
+      detail:
+        "10분 넘게 시작되지 않았습니다. 러너가 꺼져 있거나 다른 작업을 실행 중일 수 있습니다.",
+      links: stalledRuns.slice(0, 3).map((run) => ({
+        href: run.webUrl,
+        label:
+          tasks.find((t) => t.id === run.taskId)?.title ||
+          (run.taskId === "batch-collector" ? "배치 결과 수집" : run.taskId),
+      })),
+      action: { label: "러너 설정", onClick: () => openSettings("general") },
+    });
+  }
+  if (pollingWarning && !loadError) {
+    notices.push({
+      id: "polling",
+      tone: "info",
+      title: "실행 상태 갱신이 늦어지고 있습니다",
+      detail: pollingWarning,
+      action: {
+        label: "다시 시도",
+        onClick: () => void fetchLogs(monthsParamRef.current, { isPoll: true }),
+      },
+    });
+  }
+  if (pendingBatches.length > 0) {
+    notices.push({
+      id: "batches",
+      tone: "info",
+      title: `배치 결과를 기다리는 작업 ${pendingBatches.length}건`,
+      detail: "결과가 도착하면 캘린더에 붙습니다.",
+      action: {
+        label: "지금 확인",
+        onClick: () => void handleCollectBatches(),
+        busy: collectingBatches,
+      },
+    });
+  }
+  if (
+    !isDemo &&
+    canShowOnboarding({ loading, hasLoadedOnce, loadError }) &&
+    !checklistDismissed &&
+    !onboardingProgress.allCoreDone
+  ) {
+    notices.push({
+      id: "onboarding",
+      tone: "info",
+      title: `초기 설정 ${onboardingProgress.coreCompletedCount}/${onboardingProgress.coreTotal} 완료`,
+      detail: "남은 단계를 마치면 첫 작업을 실행할 수 있습니다.",
+      action: {
+        label: "이어서 설정",
+        onClick: () =>
+          handleOpenWizard(
+            !onboardingProgress.hasAiKey
+              ? 1
+              : !onboardingProgress.hasTask
+                ? 2
+                : 3
+          ),
+      },
+      secondaryAction: { label: "닫기", onClick: handleDismissChecklist },
+    });
+  }
+  if (runnerNeedsUpdate) {
+    notices.push({
+      id: "runner-update",
+      tone: "info",
+      title: `러너 새 버전 v${latestRunnerVersion}`,
+      detail: `지금은 v${config.runnerVersion}입니다. 작업과 설정은 그대로 유지됩니다.`,
+      action: {
+        label: "업데이트",
+        onClick: () => void handleRunnerUpdate(),
+        busy: updatingRunner,
+      },
+    });
+  }
+  if (isDemo) {
+    notices.push({
+      id: "demo",
+      tone: "info",
+      title: "데모 캘린더입니다",
+      detail: "바꾼 내용은 저장되지 않고, 실제 작업도 실행되지 않습니다.",
+      action: {
+        label: "실제 저장소 연결",
+        onClick: () => void handleConnectRealRepo(),
+        busy: connectingRealRepo,
+      },
+    });
+  }
+
+  const isCalendar = viewMode === "month" && !focusedDetailOpen;
+  const navItems = [
+    { view: "month", label: "캘린더", Icon: CalendarDays },
+    { view: "week", label: "시간표", Icon: Clock },
+    { view: "agenda", label: "결과", Icon: FileText },
+  ] as const;
+
   return (
-    <div className="flex h-dvh flex-col overflow-hidden">
-      {/* Top Toolbar */}
-      <header className="flex shrink-0 items-center justify-between gap-3 border-b linda-border linda-panel px-4 py-2.5">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
-              <CalendarClock className="h-4.5 w-4.5" />
-            </div>
-            <span className="font-semibold tracking-tight hidden sm:inline">
-              린다
-            </span>
-          </div>
-
-          <div className="hidden xl:flex items-center gap-1.5 rounded-full border linda-border linda-elevated px-2.5 py-1 text-[11px] font-mono linda-secondary shrink-0">
-            <GitBranch className="h-3 w-3 text-emerald-500" />
-            <span>{initialSession.provider}</span>
-            <span className="linda-muted">/</span>
-            <span className="truncate max-w-44">
-              {initialSession.repo?.fullName}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1 ml-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => handleNavigate(0)}
-              className="rounded-lg border linda-border px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 hover:bg-[var(--surface-elevated)] cursor-pointer"
-            >
-              오늘
-            </button>
-            <button
-              type="button"
-              onClick={() => handleNavigate(-1)}
-              aria-label="이전"
-              className="rounded-lg p-1 linda-muted hover:bg-[var(--surface-elevated)] cursor-pointer"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => handleNavigate(1)}
-              aria-label="다음"
-              className="rounded-lg p-1 linda-muted hover:bg-[var(--surface-elevated)] cursor-pointer"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
-            <h1 className="ml-1 text-sm font-semibold whitespace-nowrap">
-              {headerDateLabel}
-            </h1>
-          </div>
+    <div className="flex h-dvh flex-col overflow-hidden linda-desk">
+      <header className="flex shrink-0 items-center gap-2 px-4 py-3 sm:gap-4 sm:px-8">
+        <span className="flex items-center gap-2 text-2xl font-black tracking-tight whitespace-nowrap">
+          <Sticker
+            title=""
+            shape="flower"
+            color="#f28a3b"
+            status="done"
+            tiltKey="linda"
+            pixels={36}
+          />
+          린다
+        </span>
+        <nav aria-label="주 메뉴" className="hidden flex-1 gap-1 sm:flex">
+          {navItems.map(({ view, label }) => {
+            const active = !focusedDetailOpen && viewMode === view;
+            return (
+              <button
+                key={view}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => openView(view)}
+                className={`min-h-11 cursor-pointer rounded-full px-4 font-bold ${
+                  active
+                    ? "bg-[var(--text-primary)] text-[var(--surface-panel)]"
+                    : "hover:bg-[var(--surface-panel)]"
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </nav>
+        <div className="ml-auto flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => fetchAll(false)}
+            aria-label="새로고침"
+            title={`${initialSession.repo?.fullName ?? "저장소"}에서 다시 가져오기`}
+            className="linda-btn linda-btn-icon max-sm:hidden"
+          >
+            <RefreshCw
+              className={`h-4.5 w-4.5 ${refreshing ? "animate-spin" : ""}`}
+            />
+          </button>
+          <ThemeToggle />
+          <button
+            type="button"
+            onClick={() => openSettings("secrets")}
+            aria-label="설정"
+            title="설정"
+            className="linda-btn linda-btn-icon"
+          >
+            <Settings className="h-4.5 w-4.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => openNewTask(new Date())}
+            className="linda-btn linda-btn-primary"
+          >
+            <Plus className="h-4.5 w-4.5" />새 스티커
+          </button>
         </div>
+      </header>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {/* Chaining connector visibility toggle */}
-          {!focusedDetailOpen && viewMode !== "agenda" ? (
+      {!isCalendar ? (
+        <NoticeBar
+          notices={notices.filter((n) => n.id !== "demo")}
+          onOpen={() => openView("month")}
+        />
+      ) : null}
+
+      {!isCalendar && !focusedDetailOpen ? (
+        <div className="flex shrink-0 items-center gap-1 border-y linda-border linda-panel px-4 py-1.5 sm:px-8">
+          <button
+            type="button"
+            onClick={() => handleNavigate(-1)}
+            aria-label="이전"
+            className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-full hover:bg-[var(--surface-elevated)]"
+          >
+            <ChevronLeft className="h-5 w-5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => handleNavigate(0)}
+            className="min-h-11 cursor-pointer rounded-full px-3 text-sm font-bold hover:bg-[var(--surface-elevated)]"
+          >
+            오늘
+          </button>
+          <button
+            type="button"
+            onClick={() => handleNavigate(1)}
+            aria-label="다음"
+            className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-full hover:bg-[var(--surface-elevated)]"
+          >
+            <ChevronRight className="h-5 w-5" />
+          </button>
+          <h1 className="ml-1 flex-1 font-bold whitespace-nowrap">
+            {headerDateLabel}
+          </h1>
+          {viewMode === "week" ? (
             <button
               type="button"
               data-testid="toggle-chaining-btn"
               aria-pressed={showChaining}
               onClick={() => setShowChaining((v) => !v)}
-              title="작업 체이닝 연결선 표시 전환"
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition cursor-pointer shrink-0 ${
-                showChaining
-                  ? "border-indigo-500/60 bg-indigo-500/12 text-indigo-600 dark:text-indigo-300"
-                  : "linda-border linda-panel linda-secondary hover:bg-[var(--surface-elevated)]"
-              }`}
+              className="flex min-h-11 cursor-pointer items-center gap-2 rounded-full px-3 text-sm font-bold hover:bg-[var(--surface-elevated)]"
             >
-              <GitBranch className="h-3.5 w-3.5" />
-              <span>체이닝 표시</span>
+              <GitBranch className="h-4 w-4" />
+              {showChaining ? "연결선 숨기기" : "연결선 보기"}
             </button>
           ) : null}
-
-          {/* View switcher */}
-          <div className="hidden sm:flex items-center rounded-lg border linda-border linda-elevated p-0.5">
-            {(
-              [
-                ["week", "주"],
-                ["month", "월"],
-                ["agenda", "목록"],
-              ] as const
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => {
-                  setFocusedDetailOpen(false);
-                  setViewMode(val);
-                }}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
-                  !focusedDetailOpen && viewMode === val
-                    ? "linda-panel shadow-sm text-[var(--text-primary)]"
-                    : "linda-muted hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => fetchAll(false)}
-            aria-label="새로고침"
-            title="Git 저장소에서 다시 동기화"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border linda-border linda-panel linda-secondary hover:opacity-80 cursor-pointer"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
-            />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setSettingsInitialTab("secrets");
-              setSettingsOpen(true);
-            }}
-            aria-label="설정"
-            title="API 키 · 엔드포인트 · 워크스페이스 설정"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border linda-border linda-panel linda-secondary hover:opacity-80 cursor-pointer"
-          >
-            <Settings className="h-4 w-4" />
-          </button>
-
-          <ThemeToggle />
-
-          <button
-            type="button"
-            onClick={() => {
-              setEditingTask(null);
-              setInitialSlotDate(new Date());
-              setEditorOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-indigo-500 cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            새 작업
-          </button>
-        </div>
-      </header>
-
-      {/* Demo mode banner */}
-      {isDemo ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-xs">
-          <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300">
-            <Sparkles className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              <strong>데모 워크스페이스</strong> 체험 중입니다. 변경 사항은
-              시뮬레이션되며 실제 CI/CD는 실행되지 않습니다.
-            </span>
-          </div>
-          <button
-            type="button"
-            disabled={connectingRealRepo}
-            onClick={handleConnectRealRepo}
-            className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-60 cursor-pointer shrink-0"
-          >
-            {connectingRealRepo ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <GitBranch className="h-3 w-3" />
-            )}
-            실제 저장소 연결
-          </button>
-        </div>
-      ) : null}
-
-      {/* Persistent refresh failure warning bar (when existing data is already loaded) */}
-      {hasLoadedOnce && loadError ? (
-        <div
-          role="alert"
-          data-testid="workspace-refresh-error-bar"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/35 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span className="break-words">
-              {loadError.status === 401
-                ? "세션이 만료되어 최신 데이터를 동기화하지 못했습니다."
-                : "워크스페이스 동기화에 실패했습니다."}{" "}
-              <code className="font-mono text-[11px] opacity-90">
-                {loadError.status ? `HTTP ${loadError.status} · ` : ""}
-                {loadError.endpoint ? `${loadError.endpoint} · ` : ""}
-                {loadError.message}
-              </code>
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              disabled={refreshing}
-              onClick={() => fetchAll(false)}
-              className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-500 disabled:opacity-60 cursor-pointer"
-            >
-              <RefreshCw
-                className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`}
-              />
-              다시 시도
-            </button>
-            {loadError.status === 401 ? (
-              <button
-                type="button"
-                disabled={connectingRealRepo}
-                onClick={handleConnectRealRepo}
-                className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/15 disabled:opacity-60 cursor-pointer"
-              >
-                {connectingRealRepo ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <GitBranch className="h-3 w-3" />
-                )}
-                저장소 다시 연결
-              </button>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-
-      {/* Subtle active-run polling warning bar */}
-      {pollingWarning && !loadError ? (
-        <div
-          role="status"
-          data-testid="polling-warning-bar"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-800 dark:text-amber-300"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">
-              실행 상태 자동 갱신이 일시적으로 지연되고 있습니다 ({pollingWarning})
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() =>
-              void fetchLogs(monthsParamRef.current, { isPoll: true })
-            }
-            className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 px-2.5 py-0.5 text-[11px] font-medium hover:bg-amber-500/15 cursor-pointer shrink-0"
-          >
-            <RefreshCw className="h-3 w-3" />
-            다시 시도
-          </button>
-        </div>
-      ) : null}
-
-      {/* Mobile compact onboarding banner */}
-      {!isDemo &&
-      canShowOnboarding({ loading, hasLoadedOnce, loadError }) &&
-      !checklistDismissed &&
-      !onboardingProgress.allCoreDone ? (
-        <div className="flex lg:hidden items-center justify-between gap-2 border-b border-indigo-500/25 bg-indigo-500/10 px-4 py-2 text-xs">
-          <span className="flex items-center gap-1.5 font-medium text-indigo-700 dark:text-indigo-300">
-            <Sparkles className="h-3.5 w-3.5 shrink-0" />
-            초기 설정 {onboardingProgress.coreCompletedCount}/
-            {onboardingProgress.coreTotal} 완료
-          </span>
-          <button
-            type="button"
-            onClick={() =>
-              handleOpenWizard(
-                !onboardingProgress.hasAiKey
-                  ? 1
-                  : !onboardingProgress.hasTask
-                    ? 2
-                    : 3
-              )
-            }
-            className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 cursor-pointer shrink-0"
-          >
-            가이드 이어하기
-          </button>
-        </div>
-      ) : null}
-
-      {/* Unreadable config banner */}
-      {configError ? (
-        <div
-          role="alert"
-          className="border-b border-rose-500/35 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
-        >
-          {configError} 지금 화면에는 기본 설정이 표시됩니다.
-        </div>
-      ) : null}
-
-      {/* Runs waiting for a runner */}
-      {stalledRuns.length > 0 ? (
-        <div
-          role="status"
-          className="flex flex-wrap items-center gap-2 border-b border-amber-500/35 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-800 dark:text-amber-300"
-        >
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          <span>
-            <strong>러너를 기다리는 중 {stalledRuns.length}건</strong> — 10분 넘게
-            시작되지 않았습니다. 러너가 꺼져 있거나 다른 작업을 실행 중일 수
-            있습니다.
-          </span>
-          {stalledRuns.slice(0, 3).map((run) => (
-            <a
-              key={run.externalRunId}
-              href={run.webUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="font-medium underline"
-            >
-              {tasks.find((t) => t.id === run.taskId)?.title ||
-                (run.taskId === "batch-collector" ? "배치 결과 수집" : run.taskId)}
-            </a>
-          ))}
-        </div>
-      ) : null}
-
-      {/* Pending Batch API banner */}
-      {pendingBatches.length > 0 ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 py-1.5 text-xs">
-          <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300">
-            <Clock className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              <strong>배치 처리 대기 중 {pendingBatches.length}건</strong> — 완료된
-              결과를 확인해 캘린더와 인박스로 가져옵니다.
-            </span>
-          </div>
-          <button
-            type="button"
-            disabled={collectingBatches}
-            onClick={handleCollectBatches}
-            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-60 cursor-pointer shrink-0"
-          >
-            {collectingBatches ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <RefreshCw className="h-3 w-3" />
-            )}
-            결과 지금 확인
-          </button>
-        </div>
-      ) : null}
-
-      {/* Budget alert banner */}
-      {budgetAlert ? (
-        <div
-          className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-xs ${
-            budgetAlert.exceeded
-              ? "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300"
-              : "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300"
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              이번 달 추정 AI 비용이{" "}
-              <strong>{formatUsd(monthlyUsage.estimatedUsd)}</strong> /{" "}
-              {formatUsd(budgetAlert.limit)} ({Math.round(budgetAlert.pct)}%)에
-              도달했습니다
-              {budgetAlert.exceeded && config.budget?.pauseOnExceed
-                ? " — 정기 스케줄 자동 일시중지 활성"
-                : "."}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setSettingsInitialTab("workspace");
-              setSettingsOpen(true);
-            }}
-            className="rounded-md border border-current/30 px-2.5 py-0.5 text-[11px] font-medium hover:opacity-80 cursor-pointer shrink-0"
-          >
-            예산 설정
-          </button>
-        </div>
-      ) : null}
-
-      {/* Runner update banner */}
-      {runnerNeedsUpdate ? (
-        <div className="flex items-center justify-between gap-3 border-b border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs">
-          <div className="flex items-center gap-2 text-indigo-700 dark:text-indigo-300">
-            <ArrowUpCircle className="h-4 w-4" />
-            <span>
-              새 러너 버전(<strong>v{latestRunnerVersion}</strong>)이 있습니다.
-              현재 워크스페이스: v{config.runnerVersion}
-            </span>
-          </div>
-          <button
-            type="button"
-            disabled={updatingRunner}
-            onClick={handleRunnerUpdate}
-            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 cursor-pointer"
-          >
-            {updatingRunner ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : null}
-            원클릭 업데이트
-          </button>
         </div>
       ) : null}
 
@@ -1347,7 +1266,12 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           onEditTask={handleEditTask}
         />
       ) : (
-        <div className="flex flex-1 min-h-0 overflow-hidden">
+        <div
+          className={`flex min-h-0 flex-1 overflow-hidden ${
+            isCalendar ? "" : "bg-[var(--surface-canvas)]"
+          }`}
+        >
+          {!isCalendar ? (
           <Sidebar
             selectedDate={selectedDate}
             onSelectDate={setSelectedDate}
@@ -1381,6 +1305,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               });
             }}
           />
+          ) : null}
 
           {loading ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-sm linda-muted">
@@ -1459,24 +1384,46 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               onOpenOutput={setViewingLog}
             />
           ) : viewMode === "month" ? (
-            <MonthGrid
-              selectedDate={selectedDate}
-              timezone={config.timezone}
-              tasks={tasks}
-              syncingTaskIds={syncingTaskIds}
-              logs={logs}
-              activeRuns={activeRuns}
-              showChaining={showChaining}
-              selectedTaskId={selectedCalendarItem?.taskId ?? null}
-              selectedDateKey={selectedCalendarItem?.dateKey ?? null}
-              activeChainTaskIds={calendarActiveChainNodeIds}
-              chainEdges={calendarChainEdges}
-              subtleChainMode={calendarSubtleChainMode}
-              layoutVersion={selectedCalendarItem ? "preview-open" : "preview-closed"}
-              onSelectDayToWeek={handleSelectDayToWeek}
-              onAddTaskOnDate={handleAddTaskOnDate}
-              onSelectCalendarItem={handleSelectCalendarItem}
-            />
+            <main className="flex-1 overflow-y-auto linda-scroll">
+              <div className="mx-auto flex max-w-[1400px] flex-col gap-5 px-3 pt-3 pb-8 sm:px-8 lg:flex-row lg:items-start">
+                <div className="min-w-0 flex-1">
+                  <StickerCalendar
+                    selectedDate={selectedDate}
+                    todayKey={todayKey}
+                    cells={cells}
+                    stickersByDay={stickersByDay}
+                    onSelectDate={setSelectedDate}
+                    onNavigateMonth={handleNavigate}
+                  />
+                </div>
+                <div className="flex flex-col gap-4 lg:w-[340px] lg:shrink-0">
+                  <DayPanel
+                    key={selectedDateKey}
+                    date={selectedDate}
+                    todayKey={todayKey}
+                    timezone={config.timezone || "Asia/Seoul"}
+                    stickers={stickersByDay.get(selectedDateKey) ?? []}
+                    syncingTaskIds={syncingTaskIds}
+                    onRunTask={async (taskId) => {
+                      await handleRunNow(taskId).catch(() => {});
+                    }}
+                    onEditTask={handleEditTask}
+                    onOpenLog={setViewingLog}
+                    onAddTask={() =>
+                      openNewTask(
+                        buildZonedDate(
+                          selectedDateKey,
+                          9,
+                          0,
+                          config.timezone || "Asia/Seoul"
+                        )
+                      )
+                    }
+                  />
+                  <NoticeList notices={notices} />
+                </div>
+              </div>
+            </main>
           ) : (
             <WeekTimeGrid
               selectedDate={selectedDate}
@@ -1498,7 +1445,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             />
           )}
 
-          {selectedCalendarItem && !loading ? (
+          {selectedCalendarItem && !loading && !isCalendar ? (
             <TaskPreviewDrawer
               task={selectedTask}
               selectedLog={selectedCalendarItem.log || null}
@@ -1520,6 +1467,30 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           ) : null}
         </div>
       )}
+
+      {/* Phone navigation */}
+      <nav
+        aria-label="주 메뉴"
+        className="flex shrink-0 border-t linda-border linda-panel pb-[env(safe-area-inset-bottom)] sm:hidden"
+      >
+        {navItems.map(({ view, label, Icon }) => {
+          const active = !focusedDetailOpen && viewMode === view;
+          return (
+            <button
+              key={view}
+              type="button"
+              aria-current={active ? "page" : undefined}
+              onClick={() => openView(view)}
+              className={`flex min-h-14 flex-1 cursor-pointer flex-col items-center justify-center gap-0.5 text-[13px] ${
+                active ? "font-extrabold" : "linda-secondary"
+              }`}
+            >
+              <Icon className="h-5 w-5" strokeWidth={active ? 2.5 : 2} />
+              {label}
+            </button>
+          );
+        })}
+      </nav>
 
       {/* Drawers & Modals */}
       <TaskEditorDrawer
@@ -1624,7 +1595,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       />
 
       {/* Toasts */}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none">
+      <div className="fixed bottom-18 right-4 sm:bottom-4 z-50 flex flex-col gap-2 pointer-events-none">
         {toasts.map((t) => (
           <div
             key={t.id}

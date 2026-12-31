@@ -6,7 +6,7 @@ import type { LindaTask, LogEntry } from "@/lib/schemas";
 import {
   mergeMonthChipsByDay,
   projectMonthOccurrences,
-} from "../MonthGrid";
+} from "../month-chips";
 
 const TZ = "Asia/Seoul";
 
