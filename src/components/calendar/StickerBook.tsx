@@ -19,6 +19,8 @@ interface StickerBookProps {
   logs: LogEntry[];
   timezone: string;
   syncingTaskIds: ReadonlySet<string>;
+  /** The sticker editor is open on top of the drawer. */
+  covered: boolean;
   onRunTask: (taskId: string) => Promise<void>;
   onToggleTask: (task: LindaTask) => void;
   onEditTask: (task: LindaTask) => void;
@@ -35,12 +37,13 @@ interface BookEntry {
   lastLog: LogEntry | null;
 }
 
-/** Sidebar with every sticker the user made, also those switched off. */
+/** Drawer with every sticker the user made, also those switched off. */
 export function StickerBook({
   tasks,
   logs,
   timezone,
   syncingTaskIds,
+  covered,
   onRunTask,
   onToggleTask,
   onEditTask,
@@ -48,14 +51,18 @@ export function StickerBook({
   onNewTask,
   onClose,
 }: StickerBookProps) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    const opener = document.activeElement;
+    if (covered) return;
     closeRef.current?.focus();
-    return () => {
-      if (opener instanceof HTMLElement) opener.focus();
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCloseRef.current();
     };
-  }, []);
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [covered]);
 
   const { current, finished } = useMemo(() => {
     const taskMap = new Map(tasks.map((t) => [t.id, t]));
@@ -112,13 +119,18 @@ export function StickerBook({
   );
 
   return (
-    <aside
-      aria-label="스티커북"
-      onKeyDown={(e) => {
-        if (e.key === "Escape") onClose();
-      }}
-      className="linda-panel flex w-full shrink-0 flex-col border-l linda-border max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl sm:w-[400px]"
-    >
+    <div className="fixed inset-0 z-30 flex justify-end" inert={covered}>
+      <div
+        data-testid="sticker-book-backdrop"
+        className="absolute inset-0 bg-black/25"
+        onClick={onClose}
+      />
+      <section
+        role="dialog"
+        aria-modal="true"
+        aria-label="스티커북"
+        className="linda-drawer linda-panel relative flex w-full flex-col shadow-2xl sm:w-[440px]"
+      >
       <div className="flex shrink-0 items-start gap-3 px-5 pt-4 pb-3">
         <div className="flex-1">
           <h2 className="text-2xl font-black tracking-tighter">스티커북</h2>
@@ -155,7 +167,8 @@ export function StickerBook({
           </details>
         ) : null}
       </div>
-    </aside>
+      </section>
+    </div>
   );
 }
 

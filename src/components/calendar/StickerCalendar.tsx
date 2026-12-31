@@ -34,6 +34,7 @@ interface StickerCalendarProps {
   cells: CalendarCell[];
   stickersByDay: ReadonlyMap<string, DaySticker[]>;
   onSelectDate: (date: Date) => void;
+  onPickSticker: (date: Date, stickerKey: string) => void;
 }
 
 /** Month view: the selected week is large, the others are folded. */
@@ -43,6 +44,7 @@ export const StickerCalendar = memo(function StickerCalendar({
   cells,
   stickersByDay,
   onSelectDate,
+  onPickSticker,
 }: StickerCalendarProps) {
   const selectedKey = format(selectedDate, "yyyy-MM-dd");
 
@@ -84,6 +86,7 @@ export const StickerCalendar = memo(function StickerCalendar({
                 isSelected={cell.dateKey === selectedKey}
                 stickers={stickersByDay.get(cell.dateKey) ?? []}
                 onSelect={onSelectDate}
+                onPick={onPickSticker}
               />
             ))}
           </div>
@@ -101,6 +104,7 @@ interface DayCellProps {
   isSelected: boolean;
   stickers: DaySticker[];
   onSelect: (date: Date) => void;
+  onPick: (date: Date, stickerKey: string) => void;
 }
 
 function DayCell({
@@ -111,6 +115,7 @@ function DayCell({
   isSelected,
   stickers,
   onSelect,
+  onPick,
 }: DayCellProps) {
   const max = isOpen ? MAX_STICKERS.open : MAX_STICKERS.folded;
   const visible = stickers.slice(0, max);
@@ -131,7 +136,13 @@ function DayCell({
       aria-pressed={isSelected}
       aria-current={isToday ? "date" : undefined}
       aria-label={`${format(cell.date, "M월 d일 EEEE", { locale: ko })}, ${summary}`}
-      onClick={() => onSelect(cell.date)}
+      onClick={(e) => {
+        const key = (e.target as Element)
+          .closest("[data-sticker-key]")
+          ?.getAttribute("data-sticker-key");
+        if (key) onPick(cell.date, key);
+        else onSelect(cell.date);
+      }}
       className={`relative flex min-w-0 cursor-pointer border-t linda-border p-1 text-left hover:bg-[var(--surface-elevated)] focus-visible:z-10 sm:p-2 ${
         dayOfWeek > 0 ? "sm:border-l" : ""
       } ${isSelected ? "bg-[var(--surface-elevated)]" : ""} ${
@@ -139,6 +150,7 @@ function DayCell({
       }`}
     >
       <span
+        data-thread-behind
         className={`inline-flex h-7.5 min-w-7.5 shrink-0 items-center justify-center rounded-full text-base font-extrabold max-sm:self-center sm:self-start ${
           isToday
             ? "bg-[var(--text-primary)] text-[var(--surface-panel)]"
@@ -161,6 +173,7 @@ function DayCell({
             status={getStepStickerStatus(sticker.steps[0].status)}
             links={getStickerLinks(sticker)}
             tiltKey={sticker.key}
+            stickerKey={sticker.key}
             pixels={
               isOpen
                 ? OPEN_SIZES[visible.length - 1]

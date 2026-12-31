@@ -278,6 +278,30 @@ dialog::backdrop {
     stroke-dasharray: 2.5 5;
   }
 
+  /* Joins stickers of different days, so it stays thinner than a chain. */
+  .linda-read-thread g {
+    --thread: color-mix(in srgb, var(--sticker-color) 65%, var(--text-primary));
+  }
+
+  .linda-read-thread g path {
+    fill: none;
+    stroke: var(--thread);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-dasharray: 1 6;
+  }
+
+  /* The cut-out includes the white rim of a sticker. */
+  .linda-read-thread mask path {
+    stroke: #000;
+    stroke-width: 10;
+    stroke-linejoin: round;
+  }
+
+  .linda-read-thread circle {
+    fill: var(--thread);
+  }
+
   .linda-sticker[data-stuck="true"] {
     filter: drop-shadow(0 1.5px 1.5px rgb(20 23 28 / 0.32));
   }
@@ -310,6 +334,16 @@ dialog::backdrop {
     }
   }
 
+  .linda-drawer {
+    animation: linda-drawer-in 0.18s ease-out;
+  }
+
+  @keyframes linda-drawer-in {
+    from {
+      transform: translateX(100%);
+    }
+  }
+
   @keyframes linda-sticker-wiggle {
     50% {
       transform: translateY(-3px);
@@ -317,6 +351,7 @@ dialog::backdrop {
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .linda-drawer,
     .linda-sticker[data-status="running"] {
       animation: none;
     }

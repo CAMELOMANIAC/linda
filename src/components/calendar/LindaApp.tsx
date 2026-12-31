@@ -24,6 +24,7 @@ import {
   Settings,
   Sticker as StickerIcon,
 } from "lucide-react";
+import { describeReads, getReadLinks } from "@/lib/read-links";
 import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "@/lib/constants";
 import {
   buildZonedDate,
@@ -76,6 +77,7 @@ import { NoticeBar, NoticeList, type Notice } from "./NoticeList";
 import { ResultsView } from "./results/ResultsView";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sticker } from "./Sticker";
+import { ReadThreads } from "./ReadThreads";
 import { StickerBook } from "./StickerBook";
 import { StickerCalendar } from "./StickerCalendar";
 import { useStickerDays } from "./useStickerDays";
@@ -918,13 +920,11 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const selectDate = (date: Date) => {
     setSelectedDate(date);
     setPickedStickerKey(null);
-    setBookOpen(false); // It takes the place of the day details
   };
 
   const pickSticker = (date: Date, key: string) => {
     setSelectedDate(date);
     setPickedStickerKey(key);
-    setBookOpen(false);
   };
 
   const runTask = async (taskId: string) => {
@@ -1105,6 +1105,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
 
   const dayStickers = stickersByDay.get(selectedDateKey) ?? [];
   const pickedSticker = pickDaySticker(dayStickers, pickedStickerKey);
+  const readLinks = getReadLinks(pickedSticker, stickersByDay, tasks);
   const weekIndex = cells.findIndex((c) => c.dateKey === selectedDateKey);
   const weekStartIndex = weekIndex - (weekIndex % 7);
   const weekDays = cells.slice(weekStartIndex, weekStartIndex + 7);
@@ -1137,7 +1138,9 @@ export function LindaApp({ initialSession }: LindaAppProps) {
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden linda-desk">
-      <header className="flex shrink-0 items-center gap-2 px-4 py-3 sm:gap-4 sm:px-8">
+      <header
+        inert={bookOpen}
+        className="flex shrink-0 items-center gap-2 px-4 py-3 sm:gap-4 sm:px-8">
         <span className="flex items-center gap-2 text-2xl font-black tracking-tight whitespace-nowrap">
           <Sticker
             title=""
@@ -1168,16 +1171,6 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               </button>
             );
           })}
-          <button
-            type="button"
-            aria-expanded={bookOpen}
-            onClick={() => setBookOpen((open) => !open)}
-            className={`min-h-11 cursor-pointer rounded-full px-4 font-bold hover:bg-[var(--surface-panel)] ${
-              bookOpen ? "bg-[var(--surface-panel)]" : ""
-            }`}
-          >
-            스티커북
-          </button>
         </nav>
         <div className="ml-auto flex items-center gap-2">
           <button
@@ -1203,6 +1196,16 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           </button>
           <button
             type="button"
+            aria-haspopup="dialog"
+            disabled={!hasLoadedOnce}
+            onClick={() => setBookOpen(true)}
+            className="linda-btn max-sm:hidden"
+          >
+            <StickerIcon className="h-4.5 w-4.5" />
+            <span className="max-md:sr-only">스티커북</span>
+          </button>
+          <button
+            type="button"
             onClick={() => openNewTask(null)}
             className="linda-btn linda-btn-primary"
           >
@@ -1219,7 +1222,10 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       ) : null}
 
       {/* Main Content */}
-      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      <div
+        inert={bookOpen}
+        className="flex min-h-0 flex-1 overflow-hidden"
+      >
           {loading ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-sm linda-muted">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -1310,13 +1316,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             />
           ) : (
             <main className="flex-1 overflow-y-auto linda-scroll">
-              <div
-                className={`mx-auto flex max-w-[1400px] flex-col gap-5 px-3 pt-3 pb-8 sm:px-8 ${
-                  bookOpen
-                    ? ""
-                    : "lg:grid lg:grid-cols-[minmax(0,1fr)_340px] lg:grid-rows-[auto_1fr] lg:items-start"
-                }`}
-              >
+              <div className="mx-auto flex max-w-[1400px] flex-col gap-5 px-3 pt-3 pb-8 sm:px-8 lg:grid lg:grid-cols-[minmax(0,1fr)_340px] lg:grid-rows-[auto_1fr] lg:items-start">
                 <div className="min-w-0">
                   <CalendarPaper
                     mode={calendarMode}
@@ -1324,6 +1324,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                     onModeChange={changeCalendarMode}
                     onNavigate={handleNavigate}
                   >
+                    <ReadThreads links={readLinks}>
                     {calendarMode === "month" ? (
                       <StickerCalendar
                         selectedDate={selectedDate}
@@ -1331,6 +1332,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                         cells={cells}
                         stickersByDay={stickersByDay}
                         onSelectDate={selectDate}
+                        onPickSticker={pickSticker}
                       />
                     ) : (
                       <WeekCalendar
@@ -1346,17 +1348,17 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                         onRescheduleTask={handleRescheduleTask}
                       />
                     )}
+                    </ReadThreads>
                   </CalendarPaper>
                 </div>
-                <div
-                  className={`flex flex-col gap-4 lg:row-span-2 ${bookOpen ? "lg:hidden" : ""}`}
-                >
+                <div className="flex flex-col gap-4 lg:row-span-2">
                   <DayPanel
                     date={selectedDate}
                     todayKey={todayKey}
                     timezone={timezone}
                     stickers={dayStickers}
                     picked={pickedSticker}
+                    reads={pickedSticker ? describeReads(pickedSticker, tasks) : []}
                     onPick={setPickedStickerKey}
                     syncingTaskIds={syncingTaskIds}
                     onRunTask={runTask}
@@ -1388,32 +1390,16 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               </div>
             </main>
           )}
-          {bookOpen && hasLoadedOnce ? (
-            <StickerBook
-              tasks={tasks}
-              logs={logs}
-              timezone={timezone}
-              syncingTaskIds={syncingTaskIds}
-              onRunTask={runTask}
-              onToggleTask={handleToggleTask}
-              onEditTask={handleEditTask}
-              onShowResults={(title) => {
-                openView("results");
-                setResultQuery(title);
-              }}
-              onNewTask={() => openNewTask(null)}
-              onClose={() => setBookOpen(false)}
-            />
-          ) : null}
       </div>
 
       {/* Phone navigation */}
       <nav
         aria-label="주 메뉴"
+        inert={bookOpen}
         className="flex shrink-0 border-t linda-border linda-panel pb-[env(safe-area-inset-bottom)] sm:hidden"
       >
         {navItems.map(({ view: target, label, Icon }) => {
-          const active = view === target && !bookOpen;
+          const active = view === target;
           return (
             <button
               key={target}
@@ -1431,18 +1417,35 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         })}
         <button
           type="button"
-          aria-expanded={bookOpen}
-          onClick={() => setBookOpen((open) => !open)}
-          className={`flex min-h-14 flex-1 cursor-pointer flex-col items-center justify-center gap-0.5 text-[13px] ${
-            bookOpen ? "font-extrabold" : "linda-secondary"
-          }`}
+          aria-haspopup="dialog"
+          disabled={!hasLoadedOnce}
+          onClick={() => setBookOpen(true)}
+          className="flex min-h-14 flex-1 cursor-pointer flex-col items-center justify-center gap-0.5 text-[13px] linda-secondary"
         >
-          <StickerIcon className="h-5 w-5" strokeWidth={bookOpen ? 2.5 : 2} />
+          <StickerIcon className="h-5 w-5" />
           스티커북
         </button>
       </nav>
 
       {/* Drawers & Modals */}
+      {bookOpen ? (
+        <StickerBook
+          tasks={tasks}
+          logs={logs}
+          timezone={timezone}
+          syncingTaskIds={syncingTaskIds}
+          covered={editorOpen}
+          onRunTask={runTask}
+          onToggleTask={handleToggleTask}
+          onEditTask={handleEditTask}
+          onShowResults={(title) => {
+            openView("results");
+            setResultQuery(title);
+          }}
+          onNewTask={() => openNewTask(null)}
+          onClose={() => setBookOpen(false)}
+        />
+      ) : null}
       {editorOpen ? (
       <StickerEditor
         editingTask={editingTask}

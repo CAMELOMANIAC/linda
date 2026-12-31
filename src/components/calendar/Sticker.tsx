@@ -47,6 +47,8 @@ interface StickerProps {
   status: StickerStatus;
   /** Seed for the tilt; the same key always leans the same way. */
   tiltKey: string;
+  /** Lets the calendar find this sticker, for picking and for threads. */
+  stickerKey?: string;
   pixels: number;
   /** `auto` drops the title on phones, `mini` never shows it. */
   size?: "full" | "auto" | "mini";
@@ -63,6 +65,7 @@ export function Sticker({
   color,
   status,
   tiltKey,
+  stickerKey,
   pixels,
   size = "full",
   links = NO_LINKS,
@@ -87,6 +90,7 @@ export function Sticker({
       viewBox={`-8 -8 116 ${height}`}
       width={pixels}
       height={(pixels * height) / 116}
+      data-sticker-key={stickerKey}
       data-status={status}
       data-stuck={isStuck(status)}
       data-size={size}
@@ -133,7 +137,10 @@ export function Sticker({
           +{hidden}
         </text>
       ) : null}
-      <g transform={`rotate(${getStickerTilt(tiltKey)} 50 50)`}>
+      <g
+        data-sticker-body
+        transform={`rotate(${getStickerTilt(tiltKey)} 50 50)`}
+      >
         <Outline shape={shape} color={color} status={status} />
         {title ? (
           <path
@@ -185,6 +192,7 @@ function Outline({
   const stuck = isStuck(status);
   return (
     <path
+      data-sticker-outline
       d={SHAPE_PATHS[shape]}
       fill={
         status === "failed"

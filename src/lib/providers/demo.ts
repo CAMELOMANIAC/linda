@@ -198,7 +198,7 @@ function buildSeedStore(): DemoStore {
       },
       prompt: {
         system: "프론트엔드·인프라·AI 에이전트 분야의 주간 트렌드를 표와 인사이트로 정리하세요.",
-        body: "이번 주 새롭게 주목받은 오픈소스 라이브러리와 아키텍처 패턴을 '도입 검토 / 관망 / 보류'로 분류해 주세요.",
+        body: "이번 주 새롭게 주목받은 오픈소스 라이브러리와 아키텍처 패턴을 '도입 검토 / 관망 / 보류'로 분류해 주세요.\n\n@morning-ai-news:7d",
       },
       contextSources: [],
       postActions: [],

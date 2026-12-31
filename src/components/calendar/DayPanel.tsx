@@ -42,6 +42,8 @@ interface DayPanelProps {
   stickers: DaySticker[];
   /** The sticker shown in detail; undefined on an empty day. */
   picked: DaySticker | undefined;
+  /** Results of other stickers that the picked one reads. */
+  reads: string[];
   onPick: (key: string) => void;
   syncingTaskIds: ReadonlySet<string>;
   onRunTask: (taskId: string) => Promise<void>;
@@ -108,6 +110,7 @@ export function DayPanel({
   timezone,
   stickers,
   picked,
+  reads,
   onPick,
   syncingTaskIds,
   onRunTask,
@@ -156,6 +159,7 @@ export function DayPanel({
         <PickedSticker
           key={picked.key}
           sticker={picked}
+          reads={reads}
           dayLabel={dayLabel}
           isPast={format(date, "yyyy-MM-dd") < todayKey}
           timezone={timezone}
@@ -188,6 +192,7 @@ export function DayPanel({
 
 function PickedSticker({
   sticker,
+  reads,
   dayLabel,
   isPast,
   timezone,
@@ -197,6 +202,7 @@ function PickedSticker({
   onOpenLog,
 }: {
   sticker: DaySticker;
+  reads: string[];
   dayLabel: string;
   isPast: boolean;
   timezone: string;
@@ -266,6 +272,13 @@ function PickedSticker({
             content: <StepRow step={step} onOpenLog={onOpenLog} />,
           }))}
         />
+      ) : null}
+
+      {reads.length > 0 ? (
+        <p className="text-[15px] break-keep">
+          <span className="linda-secondary">읽어 오는 결과</span>{" "}
+          <span className="font-medium">{reads.join(", ")}</span>
+        </p>
       ) : null}
 
       {failed ? (

@@ -416,7 +416,10 @@ function WeekSticker({
         pixels={crowded ? 46 : 84}
         size={crowded ? "mini" : "auto"}
       />
-      <span className="text-xs linda-secondary max-sm:hidden">
+      <span
+        data-thread-behind
+        className="text-xs linda-secondary max-sm:hidden"
+      >
         {hour}:{String(minute).padStart(2, "0")}
       </span>
     </button>
