@@ -4,15 +4,10 @@ import { useState } from "react";
 import { differenceInCalendarDays, format } from "date-fns";
 import { ko } from "date-fns/locale";
 import {
-  Check,
-  Circle,
-  Clock,
   Loader2,
-  Minus,
   Pencil,
   Play,
   Plus,
-  X,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -24,7 +19,9 @@ import {
   type StickerStep,
 } from "@/lib/stickers";
 import { getRunChanges, getStickerRunner } from "@/lib/weekly-changes";
+import { getStepStickerStatus } from "@/lib/sticker-thread";
 import { Sticker } from "./Sticker";
+import { ThreadList } from "./ThreadList";
 import { STATUS_LABELS } from "./StickerCalendar";
 import { useOutputDocument } from "./useOutputDocument";
 
@@ -80,41 +77,6 @@ function describeDay(date: Date, todayKey: string): string {
   const near = { "-1": "어제", "0": "오늘", "1": "내일" }[String(diff)];
   const full = format(date, "M월 d일 EEEE", { locale: ko });
   return near ? `${near}, ${full}` : full;
-}
-
-function StepIcon({ status }: { status: StepStatus }) {
-  const base = "flex h-6 w-6 shrink-0 items-center justify-center rounded-full";
-  if (status === "done") {
-    return (
-      <span
-        className={`${base} bg-[var(--text-primary)] text-[var(--surface-panel)]`}
-      >
-        <Check className="h-4 w-4" strokeWidth={3} />
-      </span>
-    );
-  }
-  if (status === "failed") {
-    return (
-      <span className={`${base} bg-[#c4231a] text-white`}>
-        <X className="h-4 w-4" strokeWidth={3} />
-      </span>
-    );
-  }
-  const Icon =
-    status === "running"
-      ? Loader2
-      : status === "waiting"
-        ? Clock
-        : status === "scheduled"
-          ? Circle
-          : Minus;
-  return (
-    <span className={`${base} linda-muted`}>
-      <Icon
-        className={`h-5 w-5 ${status === "running" ? "animate-spin" : ""}`}
-      />
-    </span>
-  );
 }
 
 function OutputPreview({ path }: { path: string }) {
@@ -293,11 +255,17 @@ function PickedSticker({
       </div>
 
       {steps.length > 1 ? (
-        <ol aria-label="실행 단계">
-          {steps.map((step) => (
-            <StepRow key={step.taskId} step={step} onOpenLog={onOpenLog} />
-          ))}
-        </ol>
+        <ThreadList
+          label="실로 이어진 작업"
+          color={sticker.color}
+          items={steps.map((step) => ({
+            key: step.taskId,
+            shape: step.shape,
+            color: step.color,
+            status: getStepStickerStatus(step.status),
+            content: <StepRow step={step} onOpenLog={onOpenLog} />,
+          }))}
+        />
       ) : null}
 
       {failed ? (
@@ -397,27 +365,22 @@ function StepRow({
 }) {
   const content = (
     <>
-      <StepIcon status={step.status} />
       <span className="min-w-0 flex-1 truncate">{step.title}</span>
       <span className="shrink-0 text-sm linda-secondary">
         {STEP_LABELS[step.status]}
       </span>
     </>
   );
-  const layout = "flex min-h-11 w-full items-center gap-3 px-1 text-left";
-  return (
-    <li data-step-status={step.status}>
-      {step.log ? (
-        <button
-          type="button"
-          onClick={() => onOpenLog(step.log!)}
-          className={`${layout} cursor-pointer rounded-lg hover:bg-[var(--surface-elevated)]`}
-        >
-          {content}
-        </button>
-      ) : (
-        <div className={layout}>{content}</div>
-      )}
-    </li>
+  const layout = "flex min-h-11 min-w-0 flex-1 items-center gap-3 px-1 text-left";
+  return step.log ? (
+    <button
+      type="button"
+      onClick={() => onOpenLog(step.log!)}
+      className={`${layout} cursor-pointer rounded-lg hover:bg-[var(--surface-elevated)]`}
+    >
+      {content}
+    </button>
+  ) : (
+    <div className={layout}>{content}</div>
   );
 }

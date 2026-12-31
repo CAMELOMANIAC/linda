@@ -2,6 +2,7 @@
 
 import { useMemo, useRef, useState } from "react";
 import { AtSign, GitBranch, GitPullRequest, Globe, Link2 } from "lucide-react";
+import { findMentions, setMentionDays } from "@/lib/mentions";
 import type { ContextSource, LindaTask } from "@/lib/schemas";
 import {
   canUseWebSearch,
@@ -18,7 +19,7 @@ import {
 import { SourceList } from "./SourceList";
 
 interface PromptSectionProps extends DraftSectionProps {
-  /** Tasks whose latest result can be mentioned. */
+  /** Tasks whose results can be mentioned. */
   mentionTasks: LindaTask[];
   gitProvider: GitProvider;
   sessionBaseUrl?: string;
@@ -55,6 +56,11 @@ export function PromptSection({
         t.id.toLowerCase().includes(q) || t.title.toLowerCase().includes(q),
     );
   }, [mention, mentionTasks]);
+
+  const mentions = useMemo(
+    () => findMentions(draft.promptBody, new Set(mentionTasks.map((t) => t.id))),
+    [draft.promptBody, mentionTasks],
+  );
 
   const openMention = (next: typeof mention) => {
     setMention(next);
@@ -121,7 +127,7 @@ export function PromptSection({
         {showMentions ? (
           <div className="absolute inset-x-0 top-full z-30 mt-1 max-h-60 overflow-y-auto rounded-xl border linda-border linda-panel shadow-xl">
             <p className="border-b linda-border px-4 py-2 text-sm linda-secondary">
-              최근 결과를 함께 읽을 스티커
+              결과를 함께 읽을 스티커
             </p>
             {candidates.map((t) => (
               <button
@@ -140,6 +146,47 @@ export function PromptSection({
           </div>
         ) : null}
       </div>
+
+      {mentions.length > 0 ? (
+        <ul className="space-y-1.5">
+          {mentions.map(({ taskId, days }) => {
+            const title = mentionTasks.find((t) => t.id === taskId)?.title;
+            return (
+              <li
+                key={taskId}
+                className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg bg-[var(--surface-elevated)] py-1.5 pr-1.5 pl-4"
+              >
+                <span className="min-w-32 flex-1 truncate text-[15px] font-medium">
+                  {title}
+                </span>
+                <select
+                  aria-label={`${title}에서 읽을 결과`}
+                  value={days ?? ""}
+                  onChange={(e) =>
+                    update({
+                      promptBody: setMentionDays(
+                        draft.promptBody,
+                        taskId,
+                        Number(e.target.value) || null,
+                      ),
+                    })
+                  }
+                  className="linda-input w-auto"
+                >
+                  <option value="">최신 결과 하나</option>
+                  {[...new Set([7, 14, 30, ...(days ? [days] : [])])]
+                    .sort((a, b) => a - b)
+                    .map((n) => (
+                      <option key={n} value={n}>
+                        최근 {n}일 결과 모두
+                      </option>
+                    ))}
+                </select>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
 
       {onUseTemplate ? (
         <p className="text-[15px] linda-secondary">

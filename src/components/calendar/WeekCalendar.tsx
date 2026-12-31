@@ -14,6 +14,10 @@ import {
   isMovableSticker,
   type WeekRow,
 } from "@/lib/week-rows";
+import {
+  getStepStickerStatus,
+  getStickerLinks,
+} from "@/lib/sticker-thread";
 import { WeekdayLabel } from "./CalendarPaper";
 import { Sticker } from "./Sticker";
 import { STATUS_LABELS, type CalendarCell } from "./StickerCalendar";
@@ -406,7 +410,8 @@ function WeekSticker({
         title={sticker.title}
         shape={sticker.shape}
         color={sticker.color}
-        status={sticker.status}
+        status={getStepStickerStatus(sticker.steps[0].status)}
+        links={getStickerLinks(sticker)}
         tiltKey={sticker.key}
         pixels={crowded ? 46 : 84}
         size={crowded ? "mini" : "auto"}

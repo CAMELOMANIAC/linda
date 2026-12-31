@@ -45,13 +45,12 @@ export function StyleSection({
 
       {joinsTitle ? (
         <p className="text-[15px] linda-secondary">
-          캘린더에는 따로 붙지 않고 &lsquo;{joinsTitle}&rsquo; 스티커의 다음
-          단계로 보입니다. 아래 색은 시간표에서 쓰입니다.
+          캘린더에서 &lsquo;{joinsTitle}&rsquo; 스티커에 실로 이어진 작은
+          스티커로 붙습니다.
         </p>
       ) : null}
 
       <div className="flex flex-wrap gap-x-8 gap-y-4">
-        {joinsTitle ? null : (
           <div
             className="flex flex-wrap gap-1.5"
             role="group"
@@ -77,7 +76,6 @@ export function StyleSection({
               </button>
             ))}
           </div>
-        )}
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="색">
           {TASK_COLORS.map(({ name, value }) => (
             <button

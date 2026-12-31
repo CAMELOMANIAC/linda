@@ -264,6 +264,20 @@ dialog::backdrop {
     overflow: visible;
   }
 
+  /* A strand of yarn: the second path is the twist drawn on the first one. */
+  .linda-thread path {
+    fill: none;
+    stroke: color-mix(in srgb, var(--sticker-color) 72%, var(--text-primary));
+    stroke-width: 4.2;
+    stroke-linecap: round;
+  }
+
+  .linda-thread path:nth-child(even) {
+    stroke: color-mix(in srgb, var(--sticker-color) 45%, #ffffff);
+    stroke-width: 1.5;
+    stroke-dasharray: 2.5 5;
+  }
+
   .linda-sticker[data-stuck="true"] {
     filter: drop-shadow(0 1.5px 1.5px rgb(20 23 28 / 0.32));
   }
@@ -284,7 +298,7 @@ dialog::backdrop {
   @media (width < 40rem) {
     .linda-sticker[data-size="auto"] {
       width: 42px;
-      height: 42px;
+      height: auto;
     }
 
     .linda-sticker[data-size="auto"] .linda-sticker-title {

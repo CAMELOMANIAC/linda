@@ -109,6 +109,7 @@ function getLogMonths(date: Date, olderMonths: number): string[] {
 export function LindaApp({ initialSession }: LindaAppProps) {
   const router = useRouter();
   const [view, setView] = useState<AppView>("calendar");
+  const [bookOpen, setBookOpen] = useState(false);
   const [calendarMode, setCalendarMode] = useState<CalendarMode>("month");
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
 
@@ -902,6 +903,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
 
   const openView = (next: AppView) => {
     setView(next);
+    setBookOpen(false);
     setOpenLog(null);
     setCameFromCalendar(false);
     if (next === "results") setResultQuery("");
@@ -916,11 +918,13 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const selectDate = (date: Date) => {
     setSelectedDate(date);
     setPickedStickerKey(null);
+    setBookOpen(false); // It takes the place of the day details
   };
 
   const pickSticker = (date: Date, key: string) => {
     setSelectedDate(date);
     setPickedStickerKey(key);
+    setBookOpen(false);
   };
 
   const runTask = async (taskId: string) => {
@@ -1108,7 +1112,6 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const navItems = [
     { view: "calendar", label: "캘린더", Icon: CalendarDays },
     { view: "results", label: "결과", Icon: FileText },
-    { view: "book", label: "스티커북", Icon: StickerIcon },
   ] as const;
 
   if (setupStep) {
@@ -1165,6 +1168,16 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               </button>
             );
           })}
+          <button
+            type="button"
+            aria-expanded={bookOpen}
+            onClick={() => setBookOpen((open) => !open)}
+            className={`min-h-11 cursor-pointer rounded-full px-4 font-bold hover:bg-[var(--surface-panel)] ${
+              bookOpen ? "bg-[var(--surface-panel)]" : ""
+            }`}
+          >
+            스티커북
+          </button>
         </nav>
         <div className="ml-auto flex items-center gap-2">
           <button
@@ -1206,7 +1219,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       ) : null}
 
       {/* Main Content */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
           {loading ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-sm linda-muted">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -1295,24 +1308,15 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               onRunFollowUp={handleRunFollowUp}
               onToast={addToast}
             />
-          ) : view === "book" ? (
-            <StickerBook
-              tasks={tasks}
-              logs={logs}
-              timezone={timezone}
-              syncingTaskIds={syncingTaskIds}
-              onRunTask={runTask}
-              onToggleTask={handleToggleTask}
-              onEditTask={handleEditTask}
-              onShowResults={(title) => {
-                openView("results");
-                setResultQuery(title);
-              }}
-              onNewTask={() => openNewTask(null)}
-            />
           ) : (
             <main className="flex-1 overflow-y-auto linda-scroll">
-              <div className="mx-auto flex max-w-[1400px] flex-col gap-5 px-3 pt-3 pb-8 sm:px-8 lg:grid lg:grid-cols-[minmax(0,1fr)_340px] lg:grid-rows-[auto_1fr] lg:items-start">
+              <div
+                className={`mx-auto flex max-w-[1400px] flex-col gap-5 px-3 pt-3 pb-8 sm:px-8 ${
+                  bookOpen
+                    ? ""
+                    : "lg:grid lg:grid-cols-[minmax(0,1fr)_340px] lg:grid-rows-[auto_1fr] lg:items-start"
+                }`}
+              >
                 <div className="min-w-0">
                   <CalendarPaper
                     mode={calendarMode}
@@ -1344,7 +1348,9 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                     )}
                   </CalendarPaper>
                 </div>
-                <div className="flex flex-col gap-4 lg:row-span-2">
+                <div
+                  className={`flex flex-col gap-4 lg:row-span-2 ${bookOpen ? "lg:hidden" : ""}`}
+                >
                   <DayPanel
                     date={selectedDate}
                     todayKey={todayKey}
@@ -1382,6 +1388,23 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               </div>
             </main>
           )}
+          {bookOpen && hasLoadedOnce ? (
+            <StickerBook
+              tasks={tasks}
+              logs={logs}
+              timezone={timezone}
+              syncingTaskIds={syncingTaskIds}
+              onRunTask={runTask}
+              onToggleTask={handleToggleTask}
+              onEditTask={handleEditTask}
+              onShowResults={(title) => {
+                openView("results");
+                setResultQuery(title);
+              }}
+              onNewTask={() => openNewTask(null)}
+              onClose={() => setBookOpen(false)}
+            />
+          ) : null}
       </div>
 
       {/* Phone navigation */}
@@ -1390,7 +1413,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         className="flex shrink-0 border-t linda-border linda-panel pb-[env(safe-area-inset-bottom)] sm:hidden"
       >
         {navItems.map(({ view: target, label, Icon }) => {
-          const active = view === target;
+          const active = view === target && !bookOpen;
           return (
             <button
               key={target}
@@ -1406,6 +1429,17 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             </button>
           );
         })}
+        <button
+          type="button"
+          aria-expanded={bookOpen}
+          onClick={() => setBookOpen((open) => !open)}
+          className={`flex min-h-14 flex-1 cursor-pointer flex-col items-center justify-center gap-0.5 text-[13px] ${
+            bookOpen ? "font-extrabold" : "linda-secondary"
+          }`}
+        >
+          <StickerIcon className="h-5 w-5" strokeWidth={bookOpen ? 2.5 : 2} />
+          스티커북
+        </button>
       </nav>
 
       {/* Drawers & Modals */}

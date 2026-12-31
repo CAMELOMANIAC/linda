@@ -4,6 +4,10 @@ import { memo, useMemo } from "react";
 import { format } from "date-fns";
 import { ko } from "date-fns/locale";
 import type { DaySticker, StickerStatus } from "@/lib/stickers";
+import {
+  getStepStickerStatus,
+  getStickerLinks,
+} from "@/lib/sticker-thread";
 import { WeekdayLabel } from "./CalendarPaper";
 import { Sticker } from "./Sticker";
 
@@ -154,7 +158,8 @@ function DayCell({
             title={sticker.title}
             shape={sticker.shape}
             color={sticker.color}
-            status={sticker.status}
+            status={getStepStickerStatus(sticker.steps[0].status)}
+            links={getStickerLinks(sticker)}
             tiltKey={sticker.key}
             pixels={
               isOpen

@@ -5,6 +5,7 @@ import {
   type StickerShape,
   type StickerStatus,
 } from "@/lib/stickers";
+import { layoutLinks, type StickerLink } from "@/lib/sticker-thread";
 
 /** Outlines in a 100x100 box. */
 export const SHAPE_PATHS: Record<StickerShape, string> = {
@@ -36,6 +37,9 @@ const TITLE_LAYOUT: Record<StickerShape, { y: number; size: number }> = {
   pill: { y: 54, size: 14.5 },
 };
 
+const LINK_SCALE = 0.36;
+const NO_LINKS: StickerLink[] = [];
+
 interface StickerProps {
   title: string;
   shape: StickerShape;
@@ -46,6 +50,8 @@ interface StickerProps {
   pixels: number;
   /** `auto` drops the title on phones, `mini` never shows it. */
   size?: "full" | "auto" | "mini";
+  /** Follow-up tasks that hang from this sticker on a thread. */
+  links?: StickerLink[];
   className?: string;
   style?: React.CSSProperties;
 }
@@ -59,13 +65,11 @@ export function Sticker({
   tiltKey,
   pixels,
   size = "full",
+  links = NO_LINKS,
   className = "",
   style,
 }: StickerProps) {
-  const stuck = status !== "next" && status !== "missed";
-  const fill =
-    status === "failed" ? "#c9cdd2" : stuck ? color : "var(--surface-panel)";
-  const ink = stuck
+  const ink = isStuck(status)
     ? status === "failed"
       ? "#14171c"
       : getStickerInk(color)
@@ -74,35 +78,63 @@ export function Sticker({
       : "var(--text-primary)";
   const lines = getStickerLines(title);
   const layout = TITLE_LAYOUT[shape];
+  const { visible, hidden, rest } = layoutLinks(links);
+  const height = links.length ? 154 : 116;
 
   return (
     <svg
       aria-hidden="true"
-      viewBox="-8 -8 116 116"
+      viewBox={`-8 -8 116 ${height}`}
       width={pixels}
-      height={pixels}
+      height={(pixels * height) / 116}
       data-status={status}
-      data-stuck={stuck}
+      data-stuck={isStuck(status)}
       data-size={size}
+      data-links={links.length || undefined}
       className={`linda-sticker ${className}`}
       style={style}
     >
+      {links.length ? (
+        <g
+          className="linda-thread"
+          style={{ "--sticker-color": color } as React.CSSProperties}
+        >
+          {visible.flatMap((link) => [
+            <path key={link.key} d={link.thread} />,
+            <path key={`${link.key}-twist`} d={link.thread} />,
+          ])}
+        </g>
+      ) : null}
+      {visible.map((link) => (
+        <g
+          key={link.key}
+          transform={`translate(${link.x} ${link.y}) scale(${LINK_SCALE}) translate(-50 -50)`}
+        >
+          <g transform={`rotate(${getStickerTilt(link.key) * 2} 50 50)`}>
+            <Outline
+              shape={link.shape}
+              color={link.color}
+              status={link.status}
+              dashWidth={7}
+            />
+            {link.status === "failed" ? <FailedBadge scale={1.7} /> : null}
+          </g>
+        </g>
+      ))}
+      {hidden > 0 ? (
+        <text
+          x={rest.x}
+          y={rest.y + 7}
+          textAnchor="middle"
+          fontSize={20}
+          fontWeight={800}
+          fill="var(--text-primary)"
+        >
+          +{hidden}
+        </text>
+      ) : null}
       <g transform={`rotate(${getStickerTilt(tiltKey)} 50 50)`}>
-        <path
-          d={SHAPE_PATHS[shape]}
-          fill={fill}
-          stroke={
-            stuck
-              ? "#ffffff"
-              : status === "missed"
-                ? "var(--border-strong)"
-                : color
-          }
-          strokeWidth={stuck ? 10 : 3.5}
-          strokeDasharray={stuck ? undefined : "7 5"}
-          strokeLinejoin="round"
-          paintOrder="stroke"
-        />
+        <Outline shape={shape} color={color} status={status} />
         {title ? (
           <path
             d={GLYPH_PATHS[shape]}
@@ -132,25 +164,60 @@ export function Sticker({
             </text>
           ))}
         </g>
-        {status === "failed" ? (
-          <g>
-            <circle
-              cx={84}
-              cy={18}
-              r={17}
-              fill="#c4231a"
-              stroke="#ffffff"
-              strokeWidth={4}
-            />
-            <path
-              d="M78 12l12 12M90 12L78 24"
-              stroke="#ffffff"
-              strokeWidth={4.5}
-              strokeLinecap="round"
-            />
-          </g>
-        ) : null}
+        {status === "failed" ? <FailedBadge /> : null}
       </g>
     </svg>
+  );
+}
+
+const isStuck = (status: StickerStatus) =>
+  status !== "next" && status !== "missed";
+
+function Outline({
+  shape,
+  color,
+  status,
+  dashWidth = 3.5,
+}: Pick<StickerProps, "shape" | "color" | "status"> & {
+  /** Links are drawn small, so their dashes need a wider line. */
+  dashWidth?: number;
+}) {
+  const stuck = isStuck(status);
+  return (
+    <path
+      d={SHAPE_PATHS[shape]}
+      fill={
+        status === "failed"
+          ? "#c9cdd2"
+          : stuck
+            ? color
+            : "var(--surface-panel)"
+      }
+      stroke={
+        stuck
+          ? "#ffffff"
+          : status === "missed"
+            ? "var(--border-strong)"
+            : color
+      }
+      strokeWidth={stuck ? 10 : dashWidth}
+      strokeDasharray={stuck ? undefined : `${dashWidth * 2} ${dashWidth * 1.5}`}
+      strokeLinejoin="round"
+      paintOrder="stroke"
+    />
+  );
+}
+
+function FailedBadge({ scale = 1 }: { scale?: number }) {
+  return (
+    <g transform={`translate(84 18) scale(${scale})`}>
+      <circle r={17} fill="#c4231a" stroke="#ffffff" strokeWidth={4} />
+      <path
+        d="M-6 -6l12 12M6 -6L-6 6"
+        stroke="#ffffff"
+        strokeWidth={4.5}
+        strokeLinecap="round"
+      />
+    </g>
   );
 }

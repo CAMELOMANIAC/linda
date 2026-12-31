@@ -1,7 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { Loader2, Play, Plus } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Loader2, Play, Plus, X } from "lucide-react";
 import { describeSchedule } from "@/lib/cron-utils";
 import type { LindaTask, LogEntry } from "@/lib/schemas";
 import {
@@ -12,6 +12,7 @@ import {
   type StickerShape,
 } from "@/lib/stickers";
 import { Sticker } from "./Sticker";
+import { ThreadList } from "./ThreadList";
 
 interface StickerBookProps {
   tasks: LindaTask[];
@@ -23,17 +24,18 @@ interface StickerBookProps {
   onEditTask: (task: LindaTask) => void;
   onShowResults: (title: string) => void;
   onNewTask: () => void;
+  onClose: () => void;
 }
 
 interface BookEntry {
   root: LindaTask;
   /** Later steps of the same chain. */
-  steps: LindaTask[];
+  steps: Array<{ task: LindaTask; shape: StickerShape }>;
   shape: StickerShape;
   lastLog: LogEntry | null;
 }
 
-/** Every sticker the user made, including those that are switched off. */
+/** Sidebar with every sticker the user made, also those switched off. */
 export function StickerBook({
   tasks,
   logs,
@@ -44,7 +46,17 @@ export function StickerBook({
   onEditTask,
   onShowResults,
   onNewTask,
+  onClose,
 }: StickerBookProps) {
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const opener = document.activeElement;
+    closeRef.current?.focus();
+    return () => {
+      if (opener instanceof HTMLElement) opener.focus();
+    };
+  }, []);
+
   const { current, finished } = useMemo(() => {
     const taskMap = new Map(tasks.map((t) => [t.id, t]));
     const shapes = assignStickerShapes(taskMap);
@@ -60,7 +72,12 @@ export function StickerBook({
     }
     for (const task of tasks) {
       const rootId = getFlowRootId(task.id, taskMap);
-      if (rootId !== task.id) entries.get(rootId)?.steps.push(task);
+      if (rootId !== task.id) {
+        entries.get(rootId)?.steps.push({
+          task,
+          shape: shapes.get(task.id) ?? getStickerShape(task.id),
+        });
+      }
     }
     for (const log of logs) {
       const entry = entries.get(getFlowRootId(log.taskId, taskMap));
@@ -84,8 +101,8 @@ export function StickerBook({
       key={entry.root.id}
       entry={entry}
       timezone={timezone}
-      isSyncing={[entry.root, ...entry.steps].some((t) =>
-        syncingTaskIds.has(t.id)
+      isSyncing={[entry.root, ...entry.steps.map((s) => s.task)].some(
+        (t) => syncingTaskIds.has(t.id)
       )}
       onRunTask={onRunTask}
       onToggleTask={onToggleTask}
@@ -93,43 +110,52 @@ export function StickerBook({
       onShowResults={onShowResults}
     />
   );
-  const grid =
-    "grid grid-cols-[repeat(auto-fill,minmax(min(260px,100%),1fr))] gap-4";
 
   return (
-    <main className="flex-1 overflow-y-auto linda-scroll">
-      <div className="mx-auto max-w-[1400px] px-3 pt-3 pb-8 sm:px-8">
-        <section className="linda-paper space-y-6 px-4 py-6 sm:px-10 sm:py-8">
-          <div>
-            <h1 className="text-3xl font-black tracking-tighter">스티커북</h1>
-            <p className="linda-secondary">
-              만들어 둔 스티커 {current.length}개입니다. 끄면 캘린더에 더 붙지
-              않습니다.
-            </p>
-          </div>
-          <ul className={grid}>
-            {current.map(renderEntry)}
-            <li className="flex min-h-52">
-              <button
-                type="button"
-                onClick={onNewTask}
-                className="flex flex-1 cursor-pointer flex-col items-center justify-center gap-2.5 rounded-2xl bg-[var(--surface-elevated)] text-lg font-extrabold hover:opacity-80"
-              >
-                <Plus className="h-9 w-9" />새 스티커 만들기
-              </button>
-            </li>
-          </ul>
-          {finished.length > 0 ? (
-            <details>
-              <summary className="min-h-11 cursor-pointer py-2 font-bold">
-                한 번 실행하고 끝난 스티커 {finished.length}개
-              </summary>
-              <ul className={`${grid} pt-3`}>{finished.map(renderEntry)}</ul>
-            </details>
-          ) : null}
-        </section>
+    <aside
+      aria-label="스티커북"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") onClose();
+      }}
+      className="linda-panel flex w-full shrink-0 flex-col border-l linda-border max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl sm:w-[400px]"
+    >
+      <div className="flex shrink-0 items-start gap-3 px-5 pt-4 pb-3">
+        <div className="flex-1">
+          <h2 className="text-2xl font-black tracking-tighter">스티커북</h2>
+          <p className="text-[15px] linda-secondary break-keep">
+            만들어 둔 스티커 {current.length}개입니다. 끄면 캘린더에 더 붙지
+            않습니다.
+          </p>
+        </div>
+        <button
+          ref={closeRef}
+          type="button"
+          onClick={onClose}
+          aria-label="스티커북 닫기"
+          className="linda-btn linda-btn-icon"
+        >
+          <X className="h-4.5 w-4.5" />
+        </button>
       </div>
-    </main>
+      <div className="flex-1 overflow-y-auto linda-scroll px-5 pb-6">
+        <ul>{current.map(renderEntry)}</ul>
+        <button
+          type="button"
+          onClick={onNewTask}
+          className="mt-4 flex min-h-14 w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[var(--surface-elevated)] font-extrabold hover:opacity-80"
+        >
+          <Plus className="h-5 w-5" />새 스티커 만들기
+        </button>
+        {finished.length > 0 ? (
+          <details className="pt-3">
+            <summary className="min-h-11 cursor-pointer py-2 font-bold">
+              한 번 실행하고 끝난 스티커 {finished.length}개
+            </summary>
+            <ul>{finished.map(renderEntry)}</ul>
+          </details>
+        ) : null}
+      </div>
+    </aside>
   );
 }
 
@@ -159,63 +185,76 @@ function BookCard({
     : null;
 
   return (
-    <li className="flex min-w-0 flex-col items-center gap-3 rounded-2xl border border-dashed border-[var(--border-strong)] px-4 pt-5 pb-4 text-center">
-      <button
-        type="button"
-        onClick={() => onEditTask(root)}
-        className="cursor-pointer space-y-2"
-      >
-        <span className={`flex justify-center ${root.enabled ? "" : "opacity-35"}`}>
+    <li className="border-t linda-border py-4">
+      <div className="flex gap-4">
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-hidden="true"
+          onClick={() => onEditTask(root)}
+          className={`shrink-0 cursor-pointer self-start ${root.enabled ? "" : "opacity-35"}`}
+        >
           <Sticker
             title={root.title}
             shape={shape}
             color={getStickerColor(root.color)}
             status="done"
             tiltKey={root.id}
-            pixels={136}
+            pixels={92}
           />
-        </span>
-        <span className="block text-lg leading-snug font-extrabold break-keep hover:underline">
-          {root.title}
-        </span>
-      </button>
-      <div className="text-[15px] linda-secondary">
-        <p>{describeSchedule(root)}</p>
-        {isSyncing ? (
-          <p>저장하는 중</p>
-        ) : !root.enabled && !isFinished ? (
-          <p>쉬는 중</p>
-        ) : lastLog ? (
+        </button>
+        <div className="min-w-0 flex-1 text-[15px] linda-secondary">
           <button
             type="button"
-            onClick={() => onShowResults(root.title)}
-            className={`min-h-8 cursor-pointer underline ${
-              lastLog.status === "failure" ? "font-bold text-[var(--danger)]" : ""
-            }`}
+            onClick={() => onEditTask(root)}
+            className="cursor-pointer text-left text-lg leading-snug font-extrabold break-keep text-[var(--text-primary)] hover:underline"
           >
-            {lastDate} {lastLog.status === "failure" ? "실패" : "완료"}
+            {root.title}
           </button>
-        ) : (
-          <p>최근 실행 기록 없음</p>
-        )}
+          <p>{describeSchedule(root)}</p>
+          {isSyncing ? (
+            <p>저장하는 중</p>
+          ) : lastLog ? (
+            <button
+              type="button"
+              onClick={() => onShowResults(root.title)}
+              className={`min-h-8 cursor-pointer underline ${
+                lastLog.status === "failure" ? "font-bold text-[var(--danger)]" : ""
+              }`}
+            >
+              {lastDate} {lastLog.status === "failure" ? "실패" : "완료"}
+            </button>
+          ) : (
+            <p>최근 실행 기록 없음</p>
+          )}
+        </div>
       </div>
       {steps.length > 0 ? (
-        <div className="w-full border-t linda-border pt-2 text-[15px]">
-          <p className="linda-secondary">이어서 실행하는 작업</p>
-          {steps.map((step) => (
-            <button
-              key={step.id}
-              type="button"
-              onClick={() => onEditTask(step)}
-              className="block min-h-9 w-full cursor-pointer truncate font-medium hover:underline"
-            >
-              {step.title}
-              {step.enabled ? "" : " (꺼짐)"}
-            </button>
-          ))}
+        <div className="pl-6.5">
+          <ThreadList
+            label="실로 이어진 스티커"
+            color={getStickerColor(root.color)}
+            startsAbove
+            items={steps.map(({ task, shape: stepShape }) => ({
+              key: task.id,
+              shape: stepShape,
+              color: getStickerColor(task.color),
+              status: task.enabled ? "done" : "missed",
+              content: (
+                <button
+                  type="button"
+                  onClick={() => onEditTask(task)}
+                  className="min-h-11 min-w-0 flex-1 cursor-pointer truncate text-left font-medium hover:underline"
+                >
+                  {task.title}
+                  {task.enabled ? "" : " (꺼짐)"}
+                </button>
+              ),
+            }))}
+          />
         </div>
       ) : null}
-      <div className="mt-auto flex flex-wrap justify-center gap-2 pt-1">
+      <div className="flex flex-wrap gap-2 pt-3">
         <button
           type="button"
           disabled={starting || isSyncing}

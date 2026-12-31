@@ -228,7 +228,7 @@ describe("SSRF outbound URL validation and safeFetch", () => {
     });
 
     it("bumps LATEST_RUNNER_VERSION beyond 0.7.0", () => {
-      expect(LATEST_RUNNER_VERSION).toBe("0.9.0");
+      expect(LATEST_RUNNER_VERSION).toBe("0.10.0");
     });
   });
 

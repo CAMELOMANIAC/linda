@@ -11,6 +11,7 @@ import {
   getStickerLines,
   runsAfter,
 } from "../stickers";
+import { getStickerLinks, layoutLinks } from "../sticker-thread";
 
 const TZ = "Asia/Seoul";
 const DAY = "2026-04-10";
@@ -199,6 +200,39 @@ describe("buildStickersByDay", () => {
     const [sticker] = build([logChip("gone", "09:00")], at("12:00"), []);
     expect(sticker).toMatchObject({ title: "gone", status: "done" });
     expect(sticker.steps[0].task).toBeNull();
+  });
+});
+
+describe("sticker thread", () => {
+  it("hangs each follow-up from the task that starts it", () => {
+    const sibling = makeTask({ id: "mail", title: "메일", trigger: after("news") });
+    const [sticker] = build(
+      [
+        logChip("news", "09:00"),
+        logChip("brief", "09:01", "failure"),
+        logChip("mail", "09:02"),
+        plan(grandchild, "10:00"),
+      ],
+      at("09:10"),
+      [...chain, sibling]
+    );
+    const links = getStickerLinks(sticker);
+    expect(links.map((l) => [l.key, l.from, l.status])).toEqual([
+      ["brief", -1, "failed"],
+      ["mail", -1, "done"],
+      ["actions", 0, "missed"],
+    ]);
+    expect(links[0].shape).not.toBe(sticker.shape);
+  });
+
+  it("draws three links and counts the rest", () => {
+    const link = { shape: "sun", color: "#000000", status: "done" } as const;
+    const make = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ ...link, key: `${i}`, from: i - 1 }));
+    expect(layoutLinks(make(0))).toMatchObject({ visible: [], hidden: 0 });
+    expect(layoutLinks(make(3))).toMatchObject({ hidden: 0 });
+    const long = layoutLinks(make(6));
+    expect([long.visible.length, long.hidden]).toEqual([2, 4]);
   });
 });
 

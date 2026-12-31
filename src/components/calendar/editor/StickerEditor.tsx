@@ -266,14 +266,12 @@ export function StickerEditor({
   const autoShapes = useMemo(() => assignStickerShapes(taskMap), [taskMap]);
   const rootId = getFlowRootId(previewId, taskMap);
   const root = rootId === previewId ? null : taskMap.get(rootId)!;
-  const ownShape =
+  const shape =
     draft.stickerShape ??
     autoShapes.get(previewId) ??
     getStickerShape(previewId);
-  // A task that runs after another one is shown as part of that sticker.
-  const shape = root ? (autoShapes.get(rootId) ?? ownShape) : ownShape;
-  const color = getStickerColor(root?.color ?? draft.color);
-  const stickerTitle = root?.title ?? (draft.title.trim() || "이름");
+  const color = getStickerColor(draft.color);
+  const stickerTitle = draft.title.trim() || "이름";
   const summary = draft.enabled
     ? describeDraftSchedule(
         draft,
@@ -289,7 +287,7 @@ export function StickerEditor({
       return;
     }
     // New stickers keep the shape shown here, even if other tasks change later.
-    const stickerShape = editingTask || root ? payload.stickerShape : ownShape;
+    const stickerShape = editingTask ? payload.stickerShape : shape;
     void onSave({ ...payload, stickerShape }, Boolean(editingTask), {
       runAfterSave,
     });
@@ -435,7 +433,7 @@ export function StickerEditor({
               <StyleSection
                 draft={draft}
                 update={update}
-                shape={ownShape}
+                shape={shape}
                 joinsTitle={root?.title ?? null}
               />
               {isSecretMissing ? (

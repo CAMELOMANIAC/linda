@@ -28,9 +28,11 @@ export interface StickerStep {
   date: Date;
   log: LogEntry | null;
   task: LindaTask | null;
+  shape: StickerShape;
+  color: string;
 }
 
-/** One sticker is one whole chain (`after_task` flow) on one calendar day. */
+/** One sticker, with its follow-ups, is one whole chain (`after_task` flow) on one calendar day. */
 export interface DaySticker {
   key: string;
   rootId: string;
@@ -91,6 +93,7 @@ export function getStickerShape(taskId: string): StickerShape {
  * Uses the shape saved with the task. Other flows get one of their own, reusing
  * a shape only when all are taken.
  * Older tasks pick first, so a new task never changes an existing sticker.
+ * A follow-up task never looks like the task that it hangs from.
  */
 export function assignStickerShapes(
   taskMap: ReadonlyMap<string, LindaTask>
@@ -114,6 +117,16 @@ export function assignStickerShapes(
       )!;
     free.delete(shape);
     shapes.set(id, shape);
+  }
+  const followUps = [...taskMap.values()]
+    .filter((task) => !shapes.has(task.id))
+    .sort((a, b) => getFlowDepth(a.id, taskMap) - getFlowDepth(b.id, taskMap));
+  for (const { id, stickerShape, trigger } of followUps) {
+    const parent = SHAPES.indexOf(
+      shapes.get(trigger.parentTaskId ?? "") ?? SHAPES[0]
+    );
+    const step = 1 + (hashText(id) % (SHAPES.length - 1));
+    shapes.set(id, stickerShape ?? SHAPES[(parent + step) % SHAPES.length]);
   }
   return shapes;
 }
@@ -241,15 +254,25 @@ export function buildStickersByDay({
   formatDateKey,
   now,
 }: BuildStickersInput): Map<string, DaySticker[]> {
+  const shapes = assignStickerShapes(taskMap);
+  const getLook = (taskId: string) => ({
+    shape: shapes.get(taskId) ?? getStickerShape(taskId),
+    color: getStickerColor(
+      taskMap.get(taskId)?.color ?? colors.get(taskId) ?? "#6366f1"
+    ),
+  });
   // dateKey -> rootId -> taskId -> step
   const days = new Map<string, Map<string, Map<string, StickerStep>>>();
   const colors = new Map<string, string>();
 
-  const put = (dateKey: string, step: StickerStep) => {
+  const put = (
+    dateKey: string,
+    step: Omit<StickerStep, "shape" | "color">
+  ) => {
     const rootId = getFlowRootId(step.taskId, taskMap);
     const flows = days.get(dateKey) ?? new Map<string, Map<string, StickerStep>>();
     const steps = flows.get(rootId) ?? new Map<string, StickerStep>();
-    steps.set(step.taskId, step);
+    steps.set(step.taskId, { ...step, ...getLook(step.taskId) });
     flows.set(rootId, steps);
     days.set(dateKey, flows);
   };
@@ -314,7 +337,6 @@ export function buildStickersByDay({
     });
   }
 
-  const shapes = assignStickerShapes(taskMap);
   const result = new Map<string, DaySticker[]>();
   for (const [dateKey, flows] of days) {
     const stickers = [...flows].map(([rootId, stepMap]): DaySticker => {
@@ -343,8 +365,7 @@ export function buildStickersByDay({
         rootId,
         title: root?.title ?? steps[0].title,
         status: summarizeSteps(steps),
-        shape: shapes.get(rootId) ?? getStickerShape(rootId),
-        color: getStickerColor(root?.color ?? colors.get(rootId) ?? "#6366f1"),
+        ...getLook(rootId),
         date: steps[0].date,
         steps,
       };

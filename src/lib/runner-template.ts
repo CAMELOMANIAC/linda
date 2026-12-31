@@ -165,6 +165,7 @@ const MAX_URL_CHARS = 15_000;
 const MAX_ITEMS_CHARS = 25_000;
 const CONTEXT_CONCURRENCY = 4;
 const MAX_PREVIOUS_RESULT_CHARS = 8_000;
+const MAX_COLLECTED_RESULTS = 50;
 const MAX_CHANGE_LINES = 3;
 const MAX_CHANGE_LINE_CHARS = 200;
 const TASK_ID_REGEX = ${TASK_ID_REGEX.toString()};
@@ -401,9 +402,10 @@ function loadAllTasks(cwd) {
   return tasks;
 }
 
-function readLatestSuccessfulOutput(cwd, taskId) {
+/** Reads successful results newest first, until onOutput returns false. */
+function scanSuccessfulOutputs(cwd, taskId, onOutput) {
   const outDir = resolveWithin(path.join(cwd, "outputs"), taskId);
-  if (!fs.existsSync(outDir)) return null;
+  if (!fs.existsSync(outDir)) return;
   const files = fs
     .readdirSync(outDir)
     .filter((f) => f.endsWith(".md"))
@@ -412,11 +414,58 @@ function readLatestSuccessfulOutput(cwd, taskId) {
   for (const file of files) {
     const raw = fs.readFileSync(resolveWithin(outDir, file), "utf8");
     const { data, content } = parseFrontmatter(raw);
-    if (data.status === "success") {
-      return { path: path.posix.join("outputs", taskId, file), content: content.trim() };
-    }
+    if (data.status !== "success") continue;
+    const output = {
+      path: path.posix.join("outputs", taskId, file),
+      startedAt: data.startedAt || "",
+      content: content.trim(),
+    };
+    if (onOutput(output) === false) return;
   }
-  return null;
+}
+
+function readLatestSuccessfulOutput(cwd, taskId) {
+  let latest = null;
+  scanSuccessfulOutputs(cwd, taskId, (output) => {
+    latest = output;
+    return false;
+  });
+  return latest;
+}
+
+/** The results of the last days, oldest first. */
+function readRecentSuccessfulOutputs(cwd, taskId, days) {
+  // CI schedules start late by up to hours, so a weekly run must not miss a day.
+  const since = Date.now() - days * 86_400_000 - 3 * 3_600_000;
+  const outputs = [];
+  let omitted = 0;
+  scanSuccessfulOutputs(cwd, taskId, (output) => {
+    const startedAt = Date.parse(output.startedAt);
+    if (Number.isNaN(startedAt)) return true;
+    if (startedAt < since) return false;
+    if (outputs.length < MAX_COLLECTED_RESULTS) outputs.push(output);
+    else omitted += 1;
+    return true;
+  });
+  return { outputs: outputs.reverse(), omitted };
+}
+
+function clipReference(text, maxChars) {
+  return text.length > maxChars
+    ? text.slice(0, maxChars) + "\\n\\n... (컨텍스트 길이 제한으로 이하 생략됨)"
+    : text;
+}
+
+/** The longest length each text may have so that all of them fit together. */
+function getFairLength(texts, total) {
+  let left = total;
+  const lengths = texts.map((t) => t.length).sort((a, b) => a - b);
+  for (let i = 0; i < lengths.length; i += 1) {
+    const share = Math.floor(left / (lengths.length - i));
+    if (lengths[i] > share) return share;
+    left -= lengths[i];
+  }
+  return total;
 }
 
 function buildChangeSummaryPrompt(cwd, taskId, resolvedMentions) {
@@ -504,39 +553,53 @@ function resolveManualRunner(triggerSource) {
   return name && !name.endsWith("[bot]") ? name.slice(0, 100) : null;
 }
 
-function resolveMentions(cwd, promptBody, allTasks, options) {
+/** Replaces @task-id with its latest result and @task-id:7d with all results of 7 days. */
+function resolveMentions(cwd, promptBody, allTasks, options, taskKind) {
   const taskIds = new Set(allTasks.map((t) => t.id));
   const maxChars = options?.maxCharsPerMention ?? 24000;
   const onMissing = options?.onMissingMention ?? "warn_and_continue";
+  // A coding agent gets its prompt as one argument, which Linux limits to 128 KB.
+  const maxCollectedChars = taskKind === "coding_agent" ? maxChars : maxChars * 3;
   const resolvedMentions = [];
-  const mentionRegex = /@([a-z0-9][a-z0-9-]{1,48}[a-z0-9])/g;
-  const seen = new Set();
+  const replacements = new Map();
 
-  const matches = [...promptBody.matchAll(mentionRegex)];
-  let updatedBody = promptBody;
-
-  for (const match of matches) {
-    const refId = match[1];
-    if (!taskIds.has(refId) || seen.has(refId)) continue;
-    seen.add(refId);
-
-    const latest = readLatestSuccessfulOutput(cwd, refId);
-
-    if (latest) {
-      let body = latest.content;
-      if (body.length > maxChars) {
-        body = body.slice(0, maxChars) + "\\n\\n... (컨텍스트 길이 제한으로 이하 생략됨)";
+  const resolve = (refId, days) => {
+    const period = days ? \` days="\${days}"\` : "";
+    if (days) {
+      const { outputs, omitted } = readRecentSuccessfulOutputs(cwd, refId, days);
+      if (outputs.length > 0) {
+        const limit = getFairLength(outputs.map((o) => o.content), maxCollectedChars);
+        const results = outputs.map((o) => {
+          resolvedMentions.push({ taskId: refId, outputPath: o.path });
+          return \`<result date="\${o.startedAt}" path="\${o.path}">\\n\${clipReference(o.content, limit)}\\n</result>\`;
+        });
+        if (omitted > 0) results.unshift(\`(더 오래된 결과 \${omitted}개는 생략됨)\`);
+        return \`\\n\\n<referenced_task id="\${refId}"\${period} count="\${outputs.length}">\\n\${results.join("\\n")}\\n</referenced_task>\\n\\n\`;
       }
-      resolvedMentions.push({ taskId: refId, outputPath: latest.path });
-      const replacement = \`\\n\\n<referenced_task id="\${refId}" path="\${latest.path}">\\n\${body}\\n</referenced_task>\\n\\n\`;
-      updatedBody = updatedBody.split(\`@\${refId}\`).join(replacement);
-    } else if (onMissing === "fail") {
-      throw new Error(\`참조된 선행 작업(@\${refId})의 성공한 결과물을 찾을 수 없습니다.\`);
     } else {
-      const replacement = \`\\n\\n<referenced_task id="\${refId}" status="missing">(아직 성공한 실행 결과물이 없습니다)</referenced_task>\\n\\n\`;
-      updatedBody = updatedBody.split(\`@\${refId}\`).join(replacement);
+      const latest = readLatestSuccessfulOutput(cwd, refId);
+      if (latest) {
+        resolvedMentions.push({ taskId: refId, outputPath: latest.path });
+        return \`\\n\\n<referenced_task id="\${refId}" path="\${latest.path}">\\n\${clipReference(latest.content, maxChars)}\\n</referenced_task>\\n\\n\`;
+      }
     }
-  }
+    if (onMissing === "fail") {
+      throw new Error(\`참조된 선행 작업(@\${refId})의 성공한 결과물을 찾을 수 없습니다.\`);
+    }
+    const reason = days
+      ? \`(최근 \${days}일 동안 성공한 실행 결과물이 없습니다)\`
+      : "(아직 성공한 실행 결과물이 없습니다)";
+    return \`\\n\\n<referenced_task id="\${refId}"\${period} status="missing">\${reason}</referenced_task>\\n\\n\`;
+  };
+
+  const mentionRegex = /@([a-z0-9][a-z0-9-]{1,48}[a-z0-9])(?::([1-9]\\d?)d(?![a-z0-9]))?/g;
+  const updatedBody = promptBody.replace(mentionRegex, (match, refId, days) => {
+    if (!taskIds.has(refId)) return match;
+    if (!replacements.has(match)) {
+      replacements.set(match, resolve(refId, days ? Number(days) : null));
+    }
+    return replacements.get(match);
+  });
 
   return { promptBody: updatedBody, resolvedMentions };
 }
@@ -4040,7 +4103,7 @@ async function runSingleTask({ cwd, taskId, triggerSource, noGit, visited, depth
   const taskKind = task.kind === "coding_agent" ? "coding_agent" : "ai";
 
   try {
-    const mentionResult = resolveMentions(cwd, task.prompt?.body || "", allTasks, task.mentionOptions);
+    const mentionResult = resolveMentions(cwd, task.prompt?.body || "", allTasks, task.mentionOptions, taskKind);
     resolvedMentions = mentionResult.resolvedMentions;
     const hasExternalContextSources =
       Array.isArray(task.contextSources) && task.contextSources.length > 0;

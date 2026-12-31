@@ -12,7 +12,7 @@ export interface LogsResponse {
   activeRuns: ActiveRunStatus[];
 }
 
-export type AppView = "calendar" | "results" | "book";
+export type AppView = "calendar" | "results";
 
 export type CalendarMode = "month" | "week";
 

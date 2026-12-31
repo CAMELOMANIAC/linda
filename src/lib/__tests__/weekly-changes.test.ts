@@ -30,6 +30,8 @@ function makeSticker(logs: LogEntry[], patch: Partial<DaySticker> = {}): DayStic
     date: new Date(logs[0].startedAt),
     steps: logs.map(
       (log): StickerStep => ({
+        shape: "sun",
+        color: "#6366f1",
         taskId: log.taskId,
         title: log.taskTitle,
         status: log.status === "failure" ? "failed" : "done",
