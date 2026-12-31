@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { MODEL_CATALOG } from "../constants";
 import {
   estimateLogCostUsd,
   findModelPricing,
@@ -36,6 +37,12 @@ describe("pricing utilities", () => {
       outputPer1M: 15.0,
     });
     expect(findModelPricing("custom", "gemini-2.5-flash")).toBeNull();
+    for (const model of MODEL_CATALOG) {
+      expect(
+        findModelPricing(model.provider, model.modelId),
+        `${model.modelId} pricing`
+      ).not.toBeNull();
+    }
     expect(findModelPricing("openai", "unknown-model-xyz")).toBeNull();
   });
 

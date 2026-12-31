@@ -12,8 +12,6 @@ import {
 } from "../runner-template";
 import type { LindaConfig, LindaTask } from "../schemas";
 import {
-  assertSafeOutboundUrl,
-  isPrivateUrlBlockingEnabled,
   safeFetch,
 } from "../url-guard";
 import type {
@@ -952,7 +950,10 @@ export class GitLabCIProvider implements SchedulerProvider {
         excludeTaskId: task.id,
       });
       if (!hasOtherBatch) {
-        const config = await readWorkspaceConfig(this, repo);
+        // Deleting a task must work even if config.json is unreadable
+        const config = await readWorkspaceConfig(this, repo).catch(
+          () => DEFAULT_CONFIG
+        );
         await this.ensureBatchCollectorSchedule(repo, config, {
           createIfMissing: false,
           active: false,

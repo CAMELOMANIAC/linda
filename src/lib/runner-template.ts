@@ -1,4 +1,5 @@
 import { oneTimeToCron, tzCronToUtcCron } from "./cron-utils";
+import { TEMPERATURE_MODEL_PATTERNS } from "./constants";
 import { MODEL_PRICING_TABLE } from "./pricing";
 import {
   CRON_5_FIELD_REGEX,
@@ -136,6 +137,11 @@ const MAX_ITEMS_CHARS = 25_000;
 const CONTEXT_CONCURRENCY = 4;
 const TASK_ID_REGEX = ${TASK_ID_REGEX.toString()};
 const MODEL_PRICING = ${JSON.stringify(MODEL_PRICING_TABLE)};
+const TEMPERATURE_MODEL_PATTERNS = {
+  openai: ${TEMPERATURE_MODEL_PATTERNS.openai.toString()},
+  anthropic: ${TEMPERATURE_MODEL_PATTERNS.anthropic.toString()},
+  gemini: ${TEMPERATURE_MODEL_PATTERNS.gemini.toString()},
+};
 const SORTED_PRICING_KEYS = Object.keys(MODEL_PRICING).sort((a, b) => b.length - a.length);
 
 function estimateEntryCostUsd(entry) {
@@ -1626,6 +1632,18 @@ async function fetchWithRetry(url, init = {}, options = {}) {
   throw new Error(formatErrorDetail(lastErr, url));
 }
 
+// Newer models reject (OpenAI, Anthropic) or ignore (Gemini) a custom temperature.
+function acceptsTemperature(provider, modelId) {
+  const normalized = String(modelId || "").trim().toLowerCase().replace(/^models\\//, "");
+  return TEMPERATURE_MODEL_PATTERNS[provider].test(normalized);
+}
+
+// Newer Claude models always think, and thinking counts toward max_tokens.
+function resolveAnthropicMaxTokens(model) {
+  const requested = Math.min(65536, Math.max(256, Number(model.maxTokens) || 8192));
+  return acceptsTemperature("anthropic", model.modelId) ? requested : Math.max(16000, requested);
+}
+
 async function callGemini({ task, userPrompt, apiKey }) {
   const base = (process.env.LINDA_GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\\/$/, "");
   const cleanKey = String(apiKey || "").trim();
@@ -1638,7 +1656,9 @@ async function callGemini({ task, userPrompt, apiKey }) {
     const body = {
       contents: [{ role: "user", parts: [{ text: userPrompt }] }],
       generationConfig: {
-        temperature: task.model.temperature ?? 0.4,
+        ...(acceptsTemperature("gemini", cleanModelId)
+          ? { temperature: task.model.temperature ?? 0.4 }
+          : {}),
         maxOutputTokens,
       },
     };
@@ -1720,8 +1740,8 @@ async function callOpenAI({ task, userPrompt, apiKey }) {
       max_output_tokens: maxOutputTokens,
     };
     if (task.prompt?.system) body.instructions = task.prompt.system;
-    if (task.model.webSearch) body.tools = [{ type: "web_search_preview" }];
-    if (typeof task.model.temperature === "number" && !task.model.modelId.startsWith("o")) {
+    if (task.model.webSearch) body.tools = [{ type: "web_search" }];
+    if (typeof task.model.temperature === "number" && acceptsTemperature("openai", task.model.modelId)) {
       body.temperature = task.model.temperature;
     }
 
@@ -1776,10 +1796,12 @@ async function callAnthropic({ task, userPrompt, apiKey }) {
   const cleanKey = String(apiKey || "").trim();
   const body = {
     model: String(task.model.modelId || "").trim(),
-    max_tokens: task.model.maxTokens ?? 4096,
-    temperature: task.model.temperature ?? 0.4,
+    max_tokens: resolveAnthropicMaxTokens(task.model),
     messages: [{ role: "user", content: userPrompt }],
   };
+  if (acceptsTemperature("anthropic", task.model.modelId)) {
+    body.temperature = task.model.temperature ?? 0.4;
+  }
   if (task.prompt?.system) body.system = task.prompt.system;
   if (task.model.webSearch) {
     body.tools = [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }];
@@ -1803,8 +1825,11 @@ async function callAnthropic({ task, userPrompt, apiKey }) {
     .map((c) => c.text || "")
     .join("\\n")
     .trim();
+  if (!text) {
+    throw new Error(\`Anthropic API 빈 응답 (stop_reason=\${data?.stop_reason || "unknown"}, max_tokens=\${body.max_tokens})\`);
+  }
   return {
-    text: text || "(빈 응답)",
+    text,
     inputTokens: data?.usage?.input_tokens || 0,
     outputTokens: data?.usage?.output_tokens || 0,
   };
@@ -2318,7 +2343,9 @@ async function submitGeminiBatch({ task, userPrompt, apiKey, runId }) {
   const requestObj = {
     contents: [{ role: "user", parts: [{ text: userPrompt }] }],
     generationConfig: {
-      temperature: task.model.temperature ?? 0.4,
+      ...(acceptsTemperature("gemini", cleanModelId)
+        ? { temperature: task.model.temperature ?? 0.4 }
+        : {}),
       maxOutputTokens,
     },
   };
@@ -2359,6 +2386,13 @@ async function submitGeminiBatch({ task, userPrompt, apiKey, runId }) {
   return { externalBatchId, inputFileId: null };
 }
 
+// Only a definitive answer from the provider may end a batch. Rate limits, outages and
+// key problems keep the pending file so the paid result can still be collected later.
+function batchHttpFailure(status, error) {
+  const isFinal = status === 400 || status === 404 || status === 410;
+  return { state: isFinal ? "failed" : "retry", error };
+}
+
 async function pollGeminiBatch(pending, apiKey) {
   const base = (process.env.LINDA_GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\\/$/, "");
   const cleanKey = String(apiKey || "").trim();
@@ -2371,10 +2405,10 @@ async function pollGeminiBatch(pending, apiKey) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    return {
-      state: "failed",
-      error: \`Gemini Batch 조회 실패 (\${res.status}): \${data?.error?.message || JSON.stringify(data)}\`,
-    };
+    return batchHttpFailure(
+      res.status,
+      \`Gemini Batch 조회 실패 (\${res.status}): \${data?.error?.message || JSON.stringify(data)}\`
+    );
   }
 
   const state = data?.metadata?.state || data?.state || "";
@@ -2427,10 +2461,12 @@ async function submitAnthropicBatch({ task, userPrompt, apiKey, runId }) {
   const cleanKey = String(apiKey || "").trim();
   const params = {
     model: String(task.model.modelId || "").trim(),
-    max_tokens: Math.min(65536, Math.max(256, Number(task.model.maxTokens) || 8192)),
-    temperature: task.model.temperature ?? 0.4,
+    max_tokens: resolveAnthropicMaxTokens(task.model),
     messages: [{ role: "user", content: userPrompt }],
   };
+  if (acceptsTemperature("anthropic", task.model.modelId)) {
+    params.temperature = task.model.temperature ?? 0.4;
+  }
   if (task.prompt?.system) params.system = task.prompt.system;
 
   const res = await fetchWithRetry(\`\${base}/v1/messages/batches\`, {
@@ -2467,10 +2503,10 @@ async function pollAnthropicBatch(pending, apiKey) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    return {
-      state: "failed",
-      error: \`Anthropic Batch 조회 실패 (\${res.status}): \${data?.error?.message || JSON.stringify(data)}\`,
-    };
+    return batchHttpFailure(
+      res.status,
+      \`Anthropic Batch 조회 실패 (\${res.status}): \${data?.error?.message || JSON.stringify(data)}\`
+    );
   }
   if (data?.processing_status !== "ended") {
     return { state: "pending" };
@@ -2516,7 +2552,7 @@ async function pollAnthropicBatch(pending, apiKey) {
     }
   );
   if (!resultsRes.ok) {
-    return { state: "failed", error: \`Anthropic Batch 결과 다운로드 실패 (\${resultsRes.status})\` };
+    return batchHttpFailure(resultsRes.status, \`Anthropic Batch 결과 다운로드 실패 (\${resultsRes.status})\`);
   }
   const raw = await resultsRes.text();
   const lines = raw.split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
@@ -2566,7 +2602,7 @@ async function submitOpenAIBatch({ task, userPrompt, apiKey, runId }) {
     max_output_tokens: Math.min(65536, Math.max(256, Number(task.model.maxTokens) || 8192)),
   };
   if (task.prompt?.system) body.instructions = task.prompt.system;
-  if (typeof task.model.temperature === "number" && !task.model.modelId.startsWith("o")) {
+  if (typeof task.model.temperature === "number" && acceptsTemperature("openai", task.model.modelId)) {
     body.temperature = task.model.temperature;
   }
 
@@ -2623,10 +2659,10 @@ async function pollOpenAIBatch(pending, apiKey) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    return {
-      state: "failed",
-      error: \`OpenAI Batch 조회 실패 (\${res.status}): \${data?.error?.message || JSON.stringify(data)}\`,
-    };
+    return batchHttpFailure(
+      res.status,
+      \`OpenAI Batch 조회 실패 (\${res.status}): \${data?.error?.message || JSON.stringify(data)}\`
+    );
   }
 
   const status = data?.status || "";
@@ -2646,7 +2682,7 @@ async function pollOpenAIBatch(pending, apiKey) {
     headers,
   });
   if (!outRes.ok) {
-    return { state: "failed", error: \`OpenAI Batch 결과 다운로드 실패 (\${outRes.status})\` };
+    return batchHttpFailure(outRes.status, \`OpenAI Batch 결과 다운로드 실패 (\${outRes.status})\`);
   }
   const raw = await outRes.text();
   const lines = raw.split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
@@ -4063,34 +4099,44 @@ async function collectPendingBatches({ cwd, noGit }) {
     const ageHours = (Date.now() - submittedDate.getTime()) / (3600 * 1000);
     let polled;
 
-    if (Number.isFinite(ageHours) && ageHours > 48) {
+    try {
+      if (pending.provider === "gemini") {
+        const key = process.env.GEMINI_API_KEY;
+        if (!key) throw new Error("GEMINI_API_KEY 환경변수가 설정되지 않았습니다.");
+        polled = await pollGeminiBatch(pending, key);
+      } else if (pending.provider === "openai") {
+        const key = process.env.OPENAI_API_KEY;
+        if (!key) throw new Error("OPENAI_API_KEY 환경변수가 설정되지 않았습니다.");
+        polled = await pollOpenAIBatch(pending, key);
+      } else if (pending.provider === "anthropic") {
+        const key = process.env.ANTHROPIC_API_KEY;
+        if (!key) throw new Error("ANTHROPIC_API_KEY 환경변수가 설정되지 않았습니다.");
+        polled = await pollAnthropicBatch(pending, key);
+      } else {
+        polled = { state: "failed", error: \`지원하지 않는 배치 제공사: \${pending.provider}\` };
+      }
+    } catch (err) {
+      polled = {
+        state: err?.code === "LINDA_BLOCKED_URL" ? "failed" : "retry",
+        error: maskSecrets(formatErrorDetail(err), secretValues),
+      };
+    }
+
+    // Poll before checking age: a result that finished while collection was down is still usable.
+    const isUnresolved = polled.state === "pending" || polled.state === "retry";
+    if (isUnresolved && Number.isFinite(ageHours) && ageHours > 48) {
+      const lastError = polled.error ? \` 마지막 조회 오류: \${polled.error}\` : "";
       polled = {
         state: "failed",
-        error: "배치 제출 후 48시간이 지나 응답이 만료되어 자동 정리했습니다.",
+        error: \`배치 제출 후 48시간이 지나 응답이 만료되어 자동 정리했습니다. (배치 ID: \${pending.externalBatchId})\${lastError}\`,
       };
-    } else {
-      try {
-        if (pending.provider === "gemini") {
-          const key = process.env.GEMINI_API_KEY;
-          if (!key) throw new Error("GEMINI_API_KEY 환경변수가 설정되지 않았습니다.");
-          polled = await pollGeminiBatch(pending, key);
-        } else if (pending.provider === "openai") {
-          const key = process.env.OPENAI_API_KEY;
-          if (!key) throw new Error("OPENAI_API_KEY 환경변수가 설정되지 않았습니다.");
-          polled = await pollOpenAIBatch(pending, key);
-        } else if (pending.provider === "anthropic") {
-          const key = process.env.ANTHROPIC_API_KEY;
-          if (!key) throw new Error("ANTHROPIC_API_KEY 환경변수가 설정되지 않았습니다.");
-          polled = await pollAnthropicBatch(pending, key);
-        } else {
-          polled = { state: "failed", error: \`지원하지 않는 배치 제공사: \${pending.provider}\` };
-        }
-      } catch (err) {
-        polled = {
-          state: "failed",
-          error: maskSecrets(formatErrorDetail(err), secretValues),
-        };
-      }
+    }
+
+    if (polled.state === "retry") {
+      console.warn(
+        \`[Linda] 배치 조회 일시 오류, 다음 수집 때 다시 시도합니다: \${pending.taskId} (\${pending.externalBatchId}) \${maskSecrets(polled.error, secretValues)}\`
+      );
+      continue;
     }
 
     if (polled.state === "pending") {

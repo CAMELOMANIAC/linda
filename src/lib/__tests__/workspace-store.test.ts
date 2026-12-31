@@ -7,6 +7,7 @@ import {
   loadTasksFromPaths,
   parseWorkspaceConfig,
   readWorkspaceConfig,
+  WorkspaceConfigError,
   type WorkspaceFileReader,
 } from "../providers/workspace-store";
 import type { LindaTask } from "../schemas";
@@ -101,11 +102,13 @@ describe("workspace-store", () => {
       expect(parseWorkspaceConfig("")).toEqual(DEFAULT_CONFIG);
     });
 
-    it("returns DEFAULT_CONFIG when raw content is malformed JSON or fails schema validation", () => {
-      expect(parseWorkspaceConfig("{not valid json")).toEqual(DEFAULT_CONFIG);
-      expect(
+    it("throws WorkspaceConfigError instead of returning defaults when config exists but is invalid", () => {
+      expect(() => parseWorkspaceConfig("{not valid json")).toThrow(
+        WorkspaceConfigError
+      );
+      expect(() =>
         parseWorkspaceConfig(JSON.stringify({ schemaVersion: "not-a-number" }))
-      ).toEqual(DEFAULT_CONFIG);
+      ).toThrow(/schemaVersion/);
     });
 
     it("parses valid config JSON and applies schema defaults", () => {
@@ -120,7 +123,7 @@ describe("workspace-store", () => {
       expect(parsed.notifications).toEqual(DEFAULT_CONFIG.notifications);
     });
 
-    it("reads .linda/config.json and falls back to DEFAULT_CONFIG when missing or invalid", async () => {
+    it("reads .linda/config.json and returns DEFAULT_CONFIG only when missing", async () => {
       const missing = makeReader({});
       await expect(readWorkspaceConfig(missing.reader, MOCK_REPO)).resolves.toEqual(
         DEFAULT_CONFIG
@@ -130,7 +133,7 @@ describe("workspace-store", () => {
       const malformed = makeReader({ ".linda/config.json": "{broken" });
       await expect(
         readWorkspaceConfig(malformed.reader, MOCK_REPO)
-      ).resolves.toEqual(DEFAULT_CONFIG);
+      ).rejects.toBeInstanceOf(WorkspaceConfigError);
 
       const valid = makeReader({
         ".linda/config.json": JSON.stringify({ timezone: "America/New_York" }),

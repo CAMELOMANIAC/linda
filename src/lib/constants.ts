@@ -1,6 +1,6 @@
 import type { AiProvider, LindaConfig } from "./schemas";
 
-export const LATEST_RUNNER_VERSION = "0.8.0";
+export const LATEST_RUNNER_VERSION = "0.8.1";
 export const DEFAULT_WORKSPACE_REPO_NAME = "linda-workspace";
 export const LINDA_DIR = ".linda";
 
@@ -13,59 +13,85 @@ export interface ModelPreset {
   badge?: string;
 }
 
+export const DEFAULT_MODEL_IDS = {
+  gemini: "gemini-3.5-flash-lite",
+  openai: "gpt-6-luna",
+  anthropic: "claude-sonnet-5-6",
+} as const;
+
+/**
+ * Models that still honor a custom `temperature`. Newer models either reject the
+ * parameter with HTTP 400 (OpenAI, Anthropic) or ignore it (Gemini), so the runner
+ * only sends it when the model ID matches one of these patterns.
+ */
+export const TEMPERATURE_MODEL_PATTERNS = {
+  openai: /^(?:gpt-3|gpt-4|chatgpt-4)/,
+  anthropic: /^claude-(?:3|sonnet-4|haiku-4|opus-4(?!-[78]))/,
+  gemini: /^gemini-[12](?![0-9])/,
+} as const;
+
+export function supportsTemperature(
+  provider: AiProvider,
+  modelId: string
+): boolean {
+  if (provider === "custom") return true;
+  const normalized = modelId.trim().toLowerCase().replace(/^models\//, "");
+  return TEMPERATURE_MODEL_PATTERNS[provider].test(normalized);
+}
+
 export const MODEL_CATALOG: ModelPreset[] = [
   {
     provider: "gemini",
-    modelId: "gemini-2.5-flash",
-    label: "Gemini 2.5 Flash",
+    modelId: "gemini-3.5-flash-lite",
+    label: "Gemini 3.5 Flash-Lite",
     supportsWebSearch: true,
     secretName: "GEMINI_API_KEY",
     badge: "빠름·가성비",
   },
   {
     provider: "gemini",
-    modelId: "gemini-2.5-pro",
-    label: "Gemini 2.5 Pro",
+    modelId: "gemini-3.8-flash",
+    label: "Gemini 3.8 Flash",
     supportsWebSearch: true,
     secretName: "GEMINI_API_KEY",
     badge: "심층 추론",
   },
   {
     provider: "openai",
-    modelId: "gpt-4.1-mini",
-    label: "GPT-4.1 Mini",
+    modelId: "gpt-6-luna",
+    label: "GPT-6 Luna",
+    supportsWebSearch: true,
+    secretName: "OPENAI_API_KEY",
+    badge: "빠름·가성비",
+  },
+  {
+    provider: "openai",
+    modelId: "gpt-6.1-terra",
+    label: "GPT-6.1 Terra",
     supportsWebSearch: true,
     secretName: "OPENAI_API_KEY",
     badge: "밸런스",
   },
   {
     provider: "openai",
-    modelId: "gpt-4.1",
-    label: "GPT-4.1",
+    modelId: "gpt-6.2-sol",
+    label: "GPT-6.2 Sol",
     supportsWebSearch: true,
     secretName: "OPENAI_API_KEY",
     badge: "고성능",
   },
   {
-    provider: "openai",
-    modelId: "o4-mini",
-    label: "o4-mini",
-    supportsWebSearch: true,
-    secretName: "OPENAI_API_KEY",
-    badge: "추론",
-  },
-  {
     provider: "anthropic",
-    modelId: "claude-sonnet-4-5",
-    label: "Claude Sonnet 4.5",
+    modelId: "claude-sonnet-5-6",
+    label: "Claude Sonnet 5.6",
     supportsWebSearch: true,
     secretName: "ANTHROPIC_API_KEY",
     badge: "작문·분석",
   },
   {
     provider: "anthropic",
-    modelId: "claude-3-5-haiku-latest",
-    label: "Claude 3.5 Haiku",
+    modelId: "claude-haiku-5-5",
+    label: "Claude Haiku 5.5",
     supportsWebSearch: true,
     secretName: "ANTHROPIC_API_KEY",
     badge: "초경량",
@@ -78,14 +104,14 @@ export const STANDARD_SECRETS = [
     label: "Google Gemini API Key",
     provider: "gemini" as const,
     placeholder: "AIza...",
-    hint: "Gemini 2.5 Flash / Pro 및 Google Search 그라운딩에 사용됩니다.",
+    hint: "Gemini 3.5 Flash-Lite / 3.8 Flash 및 Google Search 그라운딩에 사용됩니다.",
   },
   {
     name: "OPENAI_API_KEY",
     label: "OpenAI API Key",
     provider: "openai" as const,
     placeholder: "sk-...",
-    hint: "GPT-4.1 / o4-mini 및 웹 검색 도구에 사용됩니다.",
+    hint: "GPT-6 계열 및 웹 검색 도구에 사용됩니다.",
   },
   {
     name: "ANTHROPIC_API_KEY",
@@ -129,7 +155,7 @@ export const CODING_AGENT_CLI_PRESETS: CodingAgentCliPreset[] = [
     binary: "claude",
     secretName: "ANTHROPIC_API_KEY",
     provider: "anthropic",
-    fallbackModelId: "claude-sonnet-4-5",
+    fallbackModelId: "claude-sonnet-5-6",
     hint: "코드베이스 탐색·리팩터링·테스트 자가 수정에 강점",
   },
   {
@@ -139,7 +165,7 @@ export const CODING_AGENT_CLI_PRESETS: CodingAgentCliPreset[] = [
     binary: "codex",
     secretName: "OPENAI_API_KEY",
     provider: "openai",
-    fallbackModelId: "gpt-4.1",
+    fallbackModelId: "gpt-6.2-sol",
     hint: "OpenAI 기반 자율 코드 수정 (--full-auto)",
   },
   {
@@ -149,7 +175,7 @@ export const CODING_AGENT_CLI_PRESETS: CodingAgentCliPreset[] = [
     binary: "gemini",
     secretName: "GEMINI_API_KEY",
     provider: "gemini",
-    fallbackModelId: "gemini-2.5-pro",
+    fallbackModelId: "gemini-3.8-flash",
     hint: "넓은 컨텍스트 및 빠른 실행 (--yolo)",
   },
 ];
@@ -171,7 +197,7 @@ export const DEFAULT_CONFIG: LindaConfig = {
   timezone: "Asia/Seoul",
   defaultModel: {
     provider: "gemini",
-    modelId: "gemini-2.5-flash",
+    modelId: DEFAULT_MODEL_IDS.gemini,
   },
   customEndpoints: [],
   batchCollector: {

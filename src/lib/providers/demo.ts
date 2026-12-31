@@ -60,7 +60,7 @@ function buildSeedStore(): DemoStore {
       },
       model: {
         provider: "gemini",
-        modelId: "gemini-2.5-flash",
+        modelId: "gemini-3.5-flash-lite",
         customEndpointId: null,
         executionMode: "realtime",
         temperature: 0.3,
@@ -106,7 +106,7 @@ function buildSeedStore(): DemoStore {
       },
       model: {
         provider: "anthropic",
-        modelId: "claude-sonnet-4-5",
+        modelId: "claude-sonnet-5-6",
         customEndpointId: null,
         executionMode: "realtime",
         temperature: 0.4,
@@ -145,7 +145,7 @@ function buildSeedStore(): DemoStore {
       },
       model: {
         provider: "openai",
-        modelId: "gpt-4.1-mini",
+        modelId: "gpt-6-luna",
         customEndpointId: null,
         executionMode: "realtime",
         temperature: 0.3,
@@ -184,7 +184,7 @@ function buildSeedStore(): DemoStore {
       },
       model: {
         provider: "openai",
-        modelId: "gpt-4.1-mini",
+        modelId: "gpt-6-luna",
         customEndpointId: null,
         executionMode: "realtime",
         temperature: 0.5,
@@ -223,7 +223,7 @@ function buildSeedStore(): DemoStore {
       },
       model: {
         provider: "anthropic",
-        modelId: "claude-sonnet-4-5",
+        modelId: "claude-sonnet-5-6",
         customEndpointId: null,
         executionMode: "realtime",
         temperature: 0.3,
@@ -270,7 +270,7 @@ function buildSeedStore(): DemoStore {
         finishedAt: atHour(d2, 8, 2).toISOString(),
         durationMs: 11400,
         provider: "gemini",
-        modelId: "gemini-2.5-flash",
+        modelId: "gemini-3.5-flash-lite",
         inputTokens: 1620,
         outputTokens: 1180,
         outputPath: `outputs/morning-ai-news/${format(d2, "yyyy-MM-dd")}_0802.md`,
@@ -293,7 +293,7 @@ function buildSeedStore(): DemoStore {
         finishedAt: atHour(d2, 8, 3).toISOString(),
         durationMs: 15800,
         provider: "anthropic",
-        modelId: "claude-sonnet-4-5",
+        modelId: "claude-sonnet-5-6",
         inputTokens: 2150,
         outputTokens: 780,
         outputPath: `outputs/standup-briefing/${format(d2, "yyyy-MM-dd")}_0803.md`,
@@ -308,7 +308,7 @@ function buildSeedStore(): DemoStore {
       body: `## 스탠드업 3분 브리핑 (${format(d2, "MM/dd")})
 
 ### 주목할 포인트
-- **역할별 모델 분리 전략**: 현재 린다에서도 수집은 \`gemini-2.5-flash\`, 요약은 \`claude-sonnet-4-5\`로 자동 연결되어 있어 즉시 비용 효율을 체감할 수 있습니다.
+- **역할별 모델 분리 전략**: 현재 린다에서도 수집은 \`gemini-3.5-flash-lite\`, 요약은 \`claude-sonnet-5-6\`로 자동 연결되어 있어 즉시 비용 효율을 체감할 수 있습니다.
 - **CI 실행 시간 절감**: Zero-dep \`runner.mjs\` 덕분에 GitHub Actions 무료 한도(월 2,000분) 내에서 수천 회 작업이 가능합니다.
 
 ### 오늘 논의 질문
@@ -325,7 +325,7 @@ function buildSeedStore(): DemoStore {
         finishedAt: atHour(d1, 8, 1).toISOString(),
         durationMs: 12300,
         provider: "gemini",
-        modelId: "gemini-2.5-flash",
+        modelId: "gemini-3.5-flash-lite",
         inputTokens: 1790,
         outputTokens: 1320,
         outputPath: `outputs/morning-ai-news/${format(d1, "yyyy-MM-dd")}_0801.md`,
@@ -347,7 +347,7 @@ function buildSeedStore(): DemoStore {
         finishedAt: atHour(d1, 8, 2).toISOString(),
         durationMs: 2100,
         provider: "anthropic",
-        modelId: "claude-sonnet-4-5",
+        modelId: "claude-sonnet-5-6",
         inputTokens: 0,
         outputTokens: 0,
         outputPath: `outputs/standup-briefing/${format(d1, "yyyy-MM-dd")}_0802.md`,
@@ -373,7 +373,7 @@ Anthropic API 429: Rate limit exceeded. 잠시 후 다시 시도하세요.
         finishedAt: atHour(d0, 8, 1).toISOString(),
         durationMs: 10900,
         provider: "gemini",
-        modelId: "gemini-2.5-flash",
+        modelId: "gemini-3.5-flash-lite",
         inputTokens: 1540,
         outputTokens: 1210,
         outputPath: `outputs/morning-ai-news/${format(d0, "yyyy-MM-dd")}_0800.md`,
@@ -395,7 +395,7 @@ Anthropic API 429: Rate limit exceeded. 잠시 후 다시 시도하세요.
         finishedAt: atHour(d0, 8, 2).toISOString(),
         durationMs: 14200,
         provider: "anthropic",
-        modelId: "claude-sonnet-4-5",
+        modelId: "claude-sonnet-5-6",
         inputTokens: 2040,
         outputTokens: 890,
         outputPath: `outputs/standup-briefing/${format(d0, "yyyy-MM-dd")}_0802.md`,
@@ -426,7 +426,7 @@ Anthropic API 429: Rate limit exceeded. 잠시 후 다시 시도하세요.
         finishedAt: atHour(d2, 8, 5).toISOString(),
         durationMs: 9400,
         provider: "openai",
-        modelId: "gpt-4.1-mini",
+        modelId: "gpt-6-luna",
         inputTokens: 1840,
         outputTokens: 610,
         outputPath: `outputs/action-items-digest/${format(d2, "yyyy-MM-dd")}_0805.md`,
@@ -445,7 +445,7 @@ Anthropic API 429: Rate limit exceeded. 잠시 후 다시 시도하세요.
       body: `## 팀 액션 아이템 체크리스트 (${format(d2, "MM/dd")})
 
 - [ ] **P0 · 인프라**: 사내 GitLab 러너 URL 프리페치 타임아웃(10s) 실측 및 조정 검토
-- [ ] **P1 · AI 파이프라인**: 수집(\`gemini-2.5-flash\`) → 요약(\`claude-sonnet-4-5\`) → 액션 추출(\`gpt-4.1-mini\`) 비용 대시보드 공유
+- [ ] **P1 · AI 파이프라인**: 수집(\`gemini-3.5-flash-lite\`) → 요약(\`claude-sonnet-5-6\`) → 액션 추출(\`gpt-6-luna\`) 비용 대시보드 공유
 - [ ] **P2 · 문서화**: Zero-dep \`runner.mjs\` 온보딩 가이드 업데이트`,
     },
     {
@@ -459,7 +459,7 @@ Anthropic API 429: Rate limit exceeded. 잠시 후 다시 시도하세요.
         finishedAt: atHour(d0, 8, 5).toISOString(),
         durationMs: 8800,
         provider: "openai",
-        modelId: "gpt-4.1-mini",
+        modelId: "gpt-6-luna",
         inputTokens: 1920,
         outputTokens: 640,
         outputPath: `outputs/action-items-digest/${format(d0, "yyyy-MM-dd")}_0805.md`,

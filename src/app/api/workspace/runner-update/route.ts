@@ -4,6 +4,7 @@ import { createProviderFromSession } from "@/lib/providers/factory";
 import {
   loadAllTasks,
   readWorkspaceConfig,
+  WorkspaceConfigError,
 } from "@/lib/providers/workspace-store";
 import {
   generateGitHubBatchCollectorYaml,
@@ -117,7 +118,7 @@ export async function POST() {
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "러너 업데이트 실패" },
-      { status: 500 }
+      { status: err instanceof WorkspaceConfigError ? 409 : 500 }
     );
   }
 }

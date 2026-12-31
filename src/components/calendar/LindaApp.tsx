@@ -113,6 +113,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
 
   const [config, setConfig] = useState<LindaConfig>(DEFAULT_CONFIG);
+  const [configError, setConfigError] = useState<string | null>(null);
   const [tasks, setTasks] = useState<LindaTask[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [activeRuns, setActiveRuns] = useState<ActiveRunStatus[]>([]);
@@ -375,6 +376,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       try {
         const workspace = await fetchFullWorkspace(monthsParamRef.current);
         setConfig(workspace.config || DEFAULT_CONFIG);
+        setConfigError(workspace.configError ?? null);
         setTasks(
           mergeServerTasksWithPending(
             workspace.tasks,
@@ -755,6 +757,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   }, [selectedDate, viewMode]);
 
   const runnerNeedsUpdate =
+    !configError &&
     config.runnerVersion && config.runnerVersion !== latestRunnerVersion;
 
   const monthlyUsage = useMemo(
@@ -1198,6 +1201,16 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           >
             가이드 이어하기
           </button>
+        </div>
+      ) : null}
+
+      {/* Unreadable config banner */}
+      {configError ? (
+        <div
+          role="alert"
+          className="border-b border-rose-500/35 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
+        >
+          {configError} 지금 화면에는 기본 설정이 표시됩니다.
         </div>
       ) : null}
 

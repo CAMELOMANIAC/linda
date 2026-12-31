@@ -94,7 +94,7 @@ export function buildOptimisticCreatedTask(
     },
     model: payload.model || {
       provider: "gemini",
-      modelId: "gemini-2.5-flash",
+      modelId: "gemini-3.5-flash-lite",
       customEndpointId: null,
       executionMode: "realtime",
       temperature: 0.4,
@@ -928,6 +928,7 @@ export interface LogsPayload {
 
 export interface WorkspacePayload extends LogsPayload {
   config?: LindaConfig;
+  configError?: string | null;
   tasks: LindaTask[];
   latestRunnerVersion?: string;
   secretNames?: string[];
@@ -999,6 +1000,8 @@ export async function fetchFullWorkspace(
   ]);
   return {
     config: tasksData.config,
+    configError:
+      typeof tasksData.configError === "string" ? tasksData.configError : null,
     tasks: Array.isArray(tasksData.tasks) ? tasksData.tasks : [],
     latestRunnerVersion: tasksData.latestRunnerVersion,
     logs: Array.isArray(logsData.logs) ? logsData.logs : [],

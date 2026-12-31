@@ -500,7 +500,7 @@ export const LindaConfigSchema = z.object({
     })
     .default({
       provider: "gemini",
-      modelId: "gemini-2.5-flash",
+      modelId: "gemini-3.5-flash-lite",
     }),
   customEndpoints: z.array(CustomEndpointSchema).default([]),
   batchCollector: z

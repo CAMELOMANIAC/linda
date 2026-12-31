@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import {
   CODING_AGENT_CLI_PRESETS,
+  supportsTemperature,
   TASK_COLORS,
 } from "@/lib/constants";
 import { ModelSelector } from "@/components/shared/ModelSelector";
@@ -260,7 +261,7 @@ export function TaskEditorDrawer({
   const [runOnParentStatus, setRunOnParentStatus] = useState<"success" | "failure" | "always">("success");
 
   const [provider, setProvider] = useState<AiProvider>("gemini");
-  const [modelId, setModelId] = useState("gemini-2.5-flash");
+  const [modelId, setModelId] = useState("gemini-3.5-flash-lite");
   const [customEndpointId, setCustomEndpointId] = useState<string | null>(null);
   const [manualModelId, setManualModelId] = useState(false);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>("realtime");
@@ -1547,9 +1548,15 @@ export function TaskEditorDrawer({
                       min="0"
                       max="2"
                       value={temperature}
+                      disabled={!supportsTemperature(provider, modelId)}
                       onChange={(e) => setTemperature(Number(e.target.value))}
-                      className="w-full rounded border linda-border linda-panel px-2 py-1 font-mono"
+                      className="w-full rounded border linda-border linda-panel px-2 py-1 font-mono disabled:opacity-50"
                     />
+                    {!supportsTemperature(provider, modelId) ? (
+                      <p className="mt-1 text-[10px] linda-muted">
+                        이 모델은 Temperature를 지원하지 않아 적용되지 않습니다.
+                      </p>
+                    ) : null}
                   </div>
                   <div>
                     <label className="block text-[11px] linda-muted mb-1">

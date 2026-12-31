@@ -181,3 +181,9 @@
 
 ### [x] 보안 강화 & 페이지네이션 (`SEC-01`, `SEC-02`, `BUG-02`)
 - 프로덕션 `LINDA_SESSION_SECRET` 폴백 차단, `LINDA_BLOCK_PRIVATE_URLS=true` 옵트인 SSRF 가드(`src/lib/url-guard.ts`), GitHub `Link` 및 GitLab `x-next-page` 기반 저장소·시크릿 페이지네이션 적용.
+
+
+### [x] 종료된 모델 교체 · 설정 덮어쓰기 방지 · 배치 결과 유실 방지
+- 기본 모델 목록을 현행 모델로 교체하고, `temperature`를 받지 않는 모델에는 보내지 않도록 변경(`src/lib/constants.ts`, 러너 v0.8.1).
+- `.linda/config.json`이 유효하지 않으면 기본값으로 대체해 저장하지 않고 409로 중단하며, 화면에 원인을 표시.
+- 배치 조회의 일시 오류(429·5xx·인증·네트워크)는 대기 상태로 유지하고, 48시간 만료 판정은 결과 조회 이후에 수행.

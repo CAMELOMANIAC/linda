@@ -89,7 +89,7 @@ export function SetupWizardModal({
     config.defaultModel.provider || "gemini"
   );
   const [selectedModelId, setSelectedModelId] = useState<string>(
-    config.defaultModel.modelId || "gemini-2.5-flash"
+    config.defaultModel.modelId || "gemini-3.5-flash-lite"
   );
   const [useCustomModelId, setUseCustomModelId] = useState<boolean>(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
@@ -99,7 +99,7 @@ export function SetupWizardModal({
   const [customSecretName, setCustomSecretName] = useState(
     "LINDA_CUSTOM_LLM_API_KEY"
   );
-  const [customModelId, setCustomModelId] = useState("openai/gpt-4.1-mini");
+  const [customModelId, setCustomModelId] = useState("openai/gpt-6-luna");
   const [step1Busy, setStep1Busy] = useState<"verify" | "save" | "skip" | null>(
     null
   );
@@ -117,7 +117,7 @@ export function SetupWizardModal({
     config.defaultModel.provider || "gemini"
   );
   const [taskModelId, setTaskModelId] = useState<string>(
-    config.defaultModel.modelId || "gemini-2.5-flash"
+    config.defaultModel.modelId || "gemini-3.5-flash-lite"
   );
   const [taskCustomEndpointId, setTaskCustomEndpointId] = useState<
     string | null
@@ -163,7 +163,7 @@ export function SetupWizardModal({
       setTimezone(config.timezone || "Asia/Seoul");
       setWebhookFormat(config.notifications.defaultWebhookFormat || "slack");
       const initProv = config.defaultModel.provider || "gemini";
-      const initModel = config.defaultModel.modelId || "gemini-2.5-flash";
+      const initModel = config.defaultModel.modelId || "gemini-3.5-flash-lite";
       setSelectedProvider(initProv);
       setSelectedModelId(initModel);
       setUseCustomModelId(
@@ -368,7 +368,7 @@ export function SetupWizardModal({
       let nextModelId =
         selectedModelId.trim() ||
         activeGuide?.defaultModelId ||
-        "gemini-2.5-flash";
+        "gemini-3.5-flash-lite";
 
       if (isCustom) {
         const newEp = normalizeCustomEndpoint({
@@ -846,7 +846,7 @@ export function SetupWizardModal({
                           type="text"
                           value={customModelId}
                           onChange={(e) => setCustomModelId(e.target.value)}
-                          placeholder="openai/gpt-4.1-mini"
+                          placeholder="openai/gpt-6-luna"
                           className="w-full rounded-lg border linda-border linda-panel px-3 py-2 text-xs font-mono outline-none focus:border-indigo-500"
                         />
                       </div>
@@ -1104,7 +1104,7 @@ export function SetupWizardModal({
                       onModelIdChange={setTaskModelId}
                       onCustomEndpointIdChange={setTaskCustomEndpointId}
                       onManualChange={setTaskManualModel}
-                      manualInputPlaceholder="예: gemini-2.5-pro, gpt-4.1, claude-sonnet-4-5"
+                      manualInputPlaceholder="예: gemini-3.8-flash, gpt-6.1-terra, claude-sonnet-5-6"
                       selectClassName="w-full rounded-lg border linda-border linda-panel px-3 py-2 text-xs outline-none focus:border-indigo-500"
                       inputClassName="mt-2 w-full rounded-lg border linda-border linda-panel px-3 py-1.5 text-xs font-mono outline-none focus:border-indigo-500"
                     />

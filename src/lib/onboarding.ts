@@ -1,3 +1,4 @@
+import { DEFAULT_MODEL_IDS } from "./constants";
 import type { ActiveRunStatus } from "./providers/types";
 import type {
   AiProvider,
@@ -25,7 +26,7 @@ export const PROVIDER_KEY_GUIDES: ProviderKeyGuide[] = [
     secretName: "GEMINI_API_KEY",
     label: "Google Gemini",
     shortLabel: "Gemini",
-    defaultModelId: "gemini-2.5-flash",
+    defaultModelId: DEFAULT_MODEL_IDS.gemini,
     placeholder: "AIza...",
     docsUrl: "https://aistudio.google.com/apikey",
     docsLabel: "Google AI Studio에서 발급",
@@ -37,11 +38,11 @@ export const PROVIDER_KEY_GUIDES: ProviderKeyGuide[] = [
     secretName: "OPENAI_API_KEY",
     label: "OpenAI",
     shortLabel: "OpenAI",
-    defaultModelId: "gpt-4.1-mini",
+    defaultModelId: DEFAULT_MODEL_IDS.openai,
     placeholder: "sk-...",
     docsUrl: "https://platform.openai.com/api-keys",
     docsLabel: "OpenAI Platform에서 발급",
-    hint: "GPT-4.1 Mini / GPT-4.1 / o4-mini 및 네이티브 웹 검색 지원",
+    hint: "GPT-6 Luna / GPT-6.1 Terra / GPT-6.2 Sol 및 네이티브 웹 검색 지원",
     badge: "밸런스",
   },
   {
@@ -49,7 +50,7 @@ export const PROVIDER_KEY_GUIDES: ProviderKeyGuide[] = [
     secretName: "ANTHROPIC_API_KEY",
     label: "Anthropic Claude",
     shortLabel: "Claude",
-    defaultModelId: "claude-sonnet-4-5",
+    defaultModelId: DEFAULT_MODEL_IDS.anthropic,
     placeholder: "sk-ant-...",
     docsUrl: "https://console.anthropic.com/settings/keys",
     docsLabel: "Anthropic Console에서 발급",
