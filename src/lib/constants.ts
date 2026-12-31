@@ -203,6 +203,7 @@ export const DEFAULT_CONFIG: LindaConfig = {
   batchCollector: {
     intervalMinutes: 30,
   },
+  ciRunner: { mode: "default", labels: [] },
   budget: {
     monthlyLimitUsd: null,
     warnThresholdPct: 80,

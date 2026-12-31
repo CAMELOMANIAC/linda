@@ -23,7 +23,13 @@ import {
   validateWebhookUrl,
   verifySecret,
 } from "@/lib/client-secrets";
+import { CiRunnerSettings } from "@/components/calendar/CiRunnerSettings";
 import { ModelSelector } from "@/components/shared/ModelSelector";
+import {
+  countRunnerAuthTasks,
+  parseRunnerLabels,
+  validateCiRunner,
+} from "@/lib/ci-runner";
 import {
   STANDARD_SECRETS,
   TIMEZONE_OPTIONS,
@@ -32,7 +38,13 @@ import { syncGitTokenSecret } from "@/lib/git-token-sync";
 import { isCatalogModel } from "@/lib/model-selection";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import type { RepoDescriptor } from "@/lib/providers/types";
-import type { AiProvider, LindaConfig, LogEntry } from "@/lib/schemas";
+import type {
+  AiProvider,
+  CiRunnerConfig,
+  LindaConfig,
+  LindaTask,
+  LogEntry,
+} from "@/lib/schemas";
 import type { PublicSession } from "@/lib/session";
 
 type SettingsTab = "secrets" | "endpoints" | "general" | "workspace";
@@ -46,6 +58,7 @@ interface SettingsDialogProps {
   onSecretNamesChange: (names: string[]) => void;
   latestRunnerVersion: string;
   logs: LogEntry[];
+  tasks: LindaTask[];
   onClose: () => void;
   onConfigUpdated: (config: LindaConfig) => void;
   onRunnerUpdate: () => Promise<void>;
@@ -62,6 +75,7 @@ export function SettingsDialog({
   onSecretNamesChange,
   latestRunnerVersion,
   logs,
+  tasks,
   onClose,
   onConfigUpdated,
   onRunnerUpdate,
@@ -102,6 +116,12 @@ export function SettingsDialog({
   );
   const [batchInterval, setBatchInterval] = useState<15 | 30 | 60>(
     config.batchCollector?.intervalMinutes || 30
+  );
+  const [ciRunnerMode, setCiRunnerMode] = useState<CiRunnerConfig["mode"]>(
+    config.ciRunner.mode
+  );
+  const [ciRunnerLabels, setCiRunnerLabels] = useState(
+    config.ciRunner.labels.join(", ")
   );
   const [monthlyLimitInput, setMonthlyLimitInput] = useState<string>(
     config.budget?.monthlyLimitUsd != null
@@ -193,6 +213,8 @@ export function SettingsDialog({
       setTimezone(config.timezone);
       setWebhookFormat(config.notifications.defaultWebhookFormat);
       setBatchInterval(config.batchCollector?.intervalMinutes || 30);
+      setCiRunnerMode(config.ciRunner.mode);
+      setCiRunnerLabels(config.ciRunner.labels.join(", "));
       setMonthlyLimitInput(
         config.budget?.monthlyLimitUsd != null
           ? String(config.budget.monthlyLimitUsd)
@@ -414,6 +436,12 @@ export function SettingsDialog({
       setConfirmLogout(false);
     }
   };
+
+  // Unsaved label text must not block or leak into a "default" save
+  const ciRunnerDraft: CiRunnerConfig =
+    ciRunnerMode === "custom"
+      ? { mode: "custom", labels: parseRunnerLabels(ciRunnerLabels) }
+      : { mode: "default", labels: [] };
 
   const customSecretItems = (config.customEndpoints || []).map((ep) => ({
     name: ep.apiKeySecretName,
@@ -885,9 +913,22 @@ export function SettingsDialog({
                 </p>
               </div>
 
+              <CiRunnerSettings
+                provider={session.provider}
+                mode={ciRunnerMode}
+                labelsInput={ciRunnerLabels}
+                runnerAuthTaskCount={countRunnerAuthTasks(tasks)}
+                onModeChange={setCiRunnerMode}
+                onLabelsInputChange={setCiRunnerLabels}
+              />
+
               <button
                 type="button"
-                disabled={savingConfig || !defaultModelId.trim()}
+                disabled={
+                  savingConfig ||
+                  !defaultModelId.trim() ||
+                  validateCiRunner(ciRunnerDraft) !== null
+                }
                 onClick={() =>
                   persistConfig({
                     ...config,
@@ -899,6 +940,7 @@ export function SettingsDialog({
                     batchCollector: {
                       intervalMinutes: batchInterval,
                     },
+                    ciRunner: ciRunnerDraft,
                     notifications: {
                       ...config.notifications,
                       defaultWebhookFormat: webhookFormat,

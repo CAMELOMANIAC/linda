@@ -61,6 +61,7 @@ import {
   toWorkspaceLoadError,
   type WorkspaceLoadError,
 } from "@/lib/optimistic-tasks";
+import { findStalledRuns } from "@/lib/ci-runner";
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "@/lib/schemas";
 import type { PublicSession } from "@/lib/session";
@@ -452,6 +453,9 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     onboardingProgress.hasAiKey,
     onboardingProgress.hasTask,
   ]);
+
+  // Recomputed on every 10s poll, which replaces activeRuns
+  const stalledRuns = useMemo(() => findStalledRuns(activeRuns), [activeRuns]);
 
   // Poll logs every 10s when CI runs are active
   useEffect(() => {
@@ -1214,6 +1218,33 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         </div>
       ) : null}
 
+      {/* Runs waiting for a runner */}
+      {stalledRuns.length > 0 ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 border-b border-amber-500/35 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            <strong>러너를 기다리는 중 {stalledRuns.length}건</strong> — 10분 넘게
+            시작되지 않았습니다. 러너가 꺼져 있거나 다른 작업을 실행 중일 수
+            있습니다.
+          </span>
+          {stalledRuns.slice(0, 3).map((run) => (
+            <a
+              key={run.externalRunId}
+              href={run.webUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="font-medium underline"
+            >
+              {tasks.find((t) => t.id === run.taskId)?.title ||
+                (run.taskId === "batch-collector" ? "배치 결과 수집" : run.taskId)}
+            </a>
+          ))}
+        </div>
+      ) : null}
+
       {/* Pending Batch API banner */}
       {pendingBatches.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-4 py-1.5 text-xs">
@@ -1553,6 +1584,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         onSecretNamesChange={setSecretNames}
         latestRunnerVersion={latestRunnerVersion}
         logs={logs}
+        tasks={tasks}
         onClose={() => setSettingsOpen(false)}
         onConfigUpdated={setConfig}
         onRunnerUpdate={handleRunnerUpdate}

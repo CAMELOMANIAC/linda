@@ -105,8 +105,12 @@
 
 워크플로우 파일이 `# Managed by Linda — DO NOT EDIT MANUALLY`로 덮어써지므로, 실무 요구사항을 UI/스키마로 흡수해 수동 편집 이탈을 줄여야 하는 항목들입니다.
 
-### [ ] CI-01. 사내망·셀프호스티드 CI 러너 설정 지원
-- GitHub Actions `runs-on`, `timeout-minutes` 및 GitLab CI `image`, Runner `tags`, `HTTP_PROXY` / `NODE_EXTRA_CA_CERTS` 설정 UI 및 생성기 반영.
+### [~] CI-01. 사내망·셀프호스티드 CI 러너 설정 지원
+- **완료**: 워크스페이스 기본 러너 지정(`config.json`의 `ciRunner` → GitHub `runs-on` 라벨 / GitLab `tags`), 비공개 저장소 제한, 러너 상태 확인, 10분 이상 대기 경고.
+- **남은 과제**:
+  - 작업별 러너 지정 (GitLab은 공용 `.gitlab-ci.yml`을 러너 조합별로 나누고 작업 저장·삭제 시 재생성 필요).
+  - GitHub `timeout-minutes`, 러너 그룹, GitLab `image`, `HTTP_PROXY` / `NODE_EXTRA_CA_CERTS` 설정.
+  - Windows 러너 지원, 사내 AI 주소 허용, GitLab 밀린 실행의 중복 방지(`resource_group`).
 
 ### [ ] CI-02. 시간 스케줄 외 이벤트 트리거 지원
 - Cron·단발·`after_task` 외에 `push`, `pull_request`, `issues`, `repository_dispatch` 등 이벤트 기반 트리거 지원.

@@ -34,6 +34,12 @@ export interface ActiveRunStatus {
   webUrl: string;
 }
 
+export interface CiRunnerStatus {
+  name: string;
+  online: boolean;
+  busy: boolean;
+}
+
 export interface SchedulerProvider {
   readonly kind: "github" | "gitlab" | "demo";
 
@@ -78,6 +84,14 @@ export interface SchedulerProvider {
     repo: RepoDescriptor
   ): Promise<{ externalRunId?: string; webUrl?: string; collectedCount?: number }>;
   listActiveRuns(repo: RepoDescriptor): Promise<ActiveRunStatus[]>;
+
+  // CI runners
+  isRepoPrivate(repo: RepoDescriptor): Promise<boolean>;
+  /** Runners registered for the repo that carry every given label/tag. */
+  listMatchingRunners(
+    repo: RepoDescriptor,
+    labels: string[]
+  ): Promise<CiRunnerStatus[]>;
 
   // Secrets / CI Variables
   listSecretNames(repo: RepoDescriptor): Promise<string[]>;

@@ -3,6 +3,7 @@ import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "../constants";
 import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "../schemas";
 import type {
   ActiveRunStatus,
+  CiRunnerStatus,
   DirectoryFileEntry,
   FileChange,
   ReadDirectoryFilesOptions,
@@ -856,6 +857,14 @@ error: null
   }
 
   async listActiveRuns(): Promise<ActiveRunStatus[]> {
+    return [];
+  }
+
+  async isRepoPrivate(): Promise<boolean> {
+    return true;
+  }
+
+  async listMatchingRunners(): Promise<CiRunnerStatus[]> {
     return [];
   }
 

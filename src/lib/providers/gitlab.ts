@@ -16,6 +16,7 @@ import {
 } from "../url-guard";
 import type {
   ActiveRunStatus,
+  CiRunnerStatus,
   DirectoryFileEntry,
   FileChange,
   ReadDirectoryFilesOptions,
@@ -1048,6 +1049,38 @@ export class GitLabCIProvider implements SchedulerProvider {
     );
 
     return results;
+  }
+
+  async isRepoPrivate(repo: RepoDescriptor): Promise<boolean> {
+    return (await this.getProjectById(repo.projectId ?? repo.fullName)).private;
+  }
+
+  async listMatchingRunners(
+    repo: RepoDescriptor,
+    labels: string[]
+  ): Promise<CiRunnerStatus[]> {
+    // GitLab returns only runners that carry every tag in tag_list
+    const tagList = labels.map(encodeURIComponent).join(",");
+    const pages = await this.fetchPaginatedPages<
+      Array<{
+        id: number;
+        description?: string | null;
+        name?: string | null;
+        status?: string;
+        paused?: boolean;
+        job_execution_status?: string;
+      }>
+    >(
+      (page) =>
+        `/projects/${this.projectId(repo)}/runners?tag_list=${tagList}&paused=false&per_page=100&page=${page}`
+    );
+    return pages
+      .flatMap((data) => data || [])
+      .map((runner) => ({
+        name: runner.description || runner.name || `#${runner.id}`,
+        online: runner.status === "online",
+        busy: runner.job_execution_status === "active",
+      }));
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {

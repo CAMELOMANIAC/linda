@@ -21,16 +21,33 @@ export async function PUT(request: Request) {
   }
   try {
     const body = await request.json();
-    const parsed = LindaConfigSchema.safeParse(body);
+    const provider = createProviderFromSession(session);
+    // The client may be holding defaults if the stored config is unreadable; never overwrite it.
+    const stored = await readWorkspaceConfig(provider, session.repo);
+    // A tab opened before ciRunner existed omits it; keep the stored runner instead of resetting it.
+    const parsed = LindaConfigSchema.safeParse(
+      body && typeof body === "object" && !("ciRunner" in body)
+        ? { ...body, ciRunner: stored.ciRunner }
+        : body
+    );
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message || "설정 형식이 올바르지 않습니다." },
         { status: 400 }
       );
     }
-    const provider = createProviderFromSession(session);
-    // The client may be holding defaults if the stored config is unreadable; never overwrite it.
-    await readWorkspaceConfig(provider, session.repo);
+    if (
+      parsed.data.ciRunner.mode === "custom" &&
+      !(await provider.isRepoPrivate(session.repo))
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "비공개 저장소에서만 러너를 직접 지정할 수 있습니다. 공개 저장소에서는 외부인이 러너에서 명령을 실행할 수 있습니다.",
+        },
+        { status: 400 }
+      );
+    }
     const changes = [
       {
         path: ".linda/config.json",

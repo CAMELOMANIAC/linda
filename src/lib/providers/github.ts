@@ -17,6 +17,7 @@ import {
 import type { LindaConfig, LindaTask } from "../schemas";
 import type {
   ActiveRunStatus,
+  CiRunnerStatus,
   DirectoryFileEntry,
   FileChange,
   ReadDirectoryFilesOptions,
@@ -1337,6 +1338,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
           path: string;
           status: string;
           created_at: string;
+          run_started_at?: string;
           html_url: string;
         }>;
       }>(`/repos/${repoPath}/actions/runs?status=in_progress&per_page=20`).catch(
@@ -1348,6 +1350,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
           path: string;
           status: string;
           created_at: string;
+          run_started_at?: string;
           html_url: string;
         }>;
       }>(`/repos/${repoPath}/actions/runs?status=queued&per_page=20`).catch(
@@ -1368,11 +1371,48 @@ export class GitHubActionsProvider implements SchedulerProvider {
         taskId: m[1],
         externalRunId: String(run.id),
         status: run.status === "in_progress" ? "in_progress" : "queued",
-        startedAt: run.created_at,
+        startedAt: run.run_started_at || run.created_at,
         webUrl: run.html_url,
       });
     }
     return results;
+  }
+
+  async isRepoPrivate(repo: RepoDescriptor): Promise<boolean> {
+    const { data } = await this.request<{
+      private: boolean;
+      visibility?: string;
+    }>(`/repos/${this.repoPath(repo.fullName)}`);
+    // "internal" repos report private: true but are readable enterprise-wide
+    return data.private && (data.visibility ?? "private") === "private";
+  }
+
+  async listMatchingRunners(
+    repo: RepoDescriptor,
+    labels: string[]
+  ): Promise<CiRunnerStatus[]> {
+    const repoPath = this.repoPath(repo.fullName);
+    const required = ["self-hosted", ...labels].map((l) => l.toLowerCase());
+    const pages = await this.fetchPaginatedPages<{
+      runners: Array<{
+        name: string;
+        status: string;
+        busy: boolean;
+        labels: Array<{ name: string }>;
+      }>;
+    }>(`/repos/${repoPath}/actions/runners?per_page=100`);
+
+    return pages
+      .flatMap((data) => data?.runners || [])
+      .filter((runner) => {
+        const names = new Set(runner.labels.map((l) => l.name.toLowerCase()));
+        return required.every((l) => names.has(l));
+      })
+      .map((runner) => ({
+        name: runner.name,
+        online: runner.status === "online",
+        busy: runner.busy,
+      }));
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {

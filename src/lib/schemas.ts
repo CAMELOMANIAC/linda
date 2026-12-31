@@ -3,6 +3,7 @@ import { z } from "zod";
 
 export const TASK_ID_REGEX = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
 export const SECRET_NAME_REGEX = /^[A-Z][A-Z0-9_]{0,63}$/;
+export const RUNNER_LABEL_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,49}$/;
 export const TIMEZONE_REGEX = /^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)*$/;
 export const CRON_5_FIELD_REGEX =
   /^[0-9*,/-]+ [0-9*,/-]+ [0-9*,/-]+ [0-9*,/A-Z-]+ [0-9*,/A-Z-]+$/;
@@ -486,6 +487,28 @@ export const CustomEndpointSchema = z.object({
 });
 export type CustomEndpoint = z.infer<typeof CustomEndpointSchema>;
 
+export const CiRunnerSchema = z
+  .object({
+    mode: z.enum(["default", "custom"]).default("default"),
+    // GitHub runner labels ("self-hosted" is implied) or GitLab runner tags
+    labels: z
+      .array(
+        z
+          .string()
+          .regex(
+            RUNNER_LABEL_REGEX,
+            "러너 이름표는 영문·숫자로 시작하고 영문·숫자·점·밑줄·하이픈만 사용할 수 있습니다(최대 50자)."
+          )
+      )
+      .max(10, "러너 이름표는 최대 10개까지 지정할 수 있습니다.")
+      .default([]),
+  })
+  .refine((val) => val.mode === "default" || val.labels.length > 0, {
+    path: ["labels"],
+    message: "직접 지정할 러너의 이름표를 하나 이상 입력하세요.",
+  });
+export type CiRunnerConfig = z.infer<typeof CiRunnerSchema>;
+
 export const LindaConfigSchema = z.object({
   schemaVersion: z.number().int().default(1),
   runnerVersion: z.string().default("0.6.0"),
@@ -512,6 +535,7 @@ export const LindaConfigSchema = z.object({
     .default({
       intervalMinutes: 30,
     }),
+  ciRunner: CiRunnerSchema.default({ mode: "default", labels: [] }),
   budget: z
     .object({
       monthlyLimitUsd: z.number().min(0).max(10000).nullable().default(null),

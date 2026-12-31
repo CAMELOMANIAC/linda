@@ -3,6 +3,7 @@ import { TEMPERATURE_MODEL_PATTERNS } from "./constants";
 import { MODEL_PRICING_TABLE } from "./pricing";
 import {
   CRON_5_FIELD_REGEX,
+  RUNNER_LABEL_REGEX,
   SECRET_NAME_REGEX,
   TASK_ID_REGEX,
   TIMEZONE_REGEX,
@@ -46,6 +47,34 @@ function assertValidTimezoneForYaml(timezone: string): string {
     throw new Error("Invalid IANA timezone for workflow YAML generation");
   }
   return timezone;
+}
+
+function assertValidRunnerLabels(config: LindaConfig): string[] {
+  const runner = config.ciRunner;
+  if (!runner || runner.mode === "default") return [];
+  if (
+    !Array.isArray(runner.labels) ||
+    runner.labels.length === 0 ||
+    runner.labels.some(
+      (label) => typeof label !== "string" || !RUNNER_LABEL_REGEX.test(label)
+    )
+  ) {
+    throw new Error("Invalid runner labels for workflow YAML generation");
+  }
+  return runner.labels;
+}
+
+function gitHubRunsOn(config: LindaConfig): string {
+  const labels = assertValidRunnerLabels(config);
+  if (labels.length === 0) return "ubuntu-latest";
+  const custom = labels.filter((l) => l.toLowerCase() !== "self-hosted");
+  return `[${["self-hosted", ...custom.map((l) => `"${l}"`)].join(", ")}]`;
+}
+
+function gitLabTagsBlock(config: LindaConfig): string {
+  const tags = assertValidRunnerLabels(config);
+  if (tags.length === 0) return "";
+  return `  tags: [${tags.map((t) => `"${t}"`).join(", ")}]\n`;
 }
 
 export type CodingAgentCli = "claude" | "codex" | "gemini";
@@ -4471,7 +4500,7 @@ concurrency:
 
 jobs:
   run-task:
-    runs-on: ubuntu-latest
+    runs-on: ${gitHubRunsOn(config)}
     timeout-minutes: ${reqs.timeoutMinutes}
     steps:
       - name: Checkout workspace
@@ -4557,7 +4586,7 @@ concurrency:
 
 jobs:
   collect-batches:
-    runs-on: ubuntu-latest
+    runs-on: ${gitHubRunsOn(config)}
     timeout-minutes: 10
     steps:
       - name: Checkout workspace
@@ -4608,6 +4637,7 @@ export function generateGitLabCiYaml(config: LindaConfig): string {
   const tz = assertValidTimezoneForYaml(config.timezone || "Asia/Seoul");
   const pkgMapJson = JSON.stringify(CODING_AGENT_CLI_PACKAGES);
   const cacheDir = GITLAB_AGENT_CLI_CACHE_DIR;
+  const tagsBlock = gitLabTagsBlock(config);
   return `# Managed by Linda (린다)
 image: node:20
 
@@ -4620,7 +4650,7 @@ stages:
 
 linda-task:
   stage: run
-  cache:
+${tagsBlock}  cache:
     key: "linda-agent-cli-${GITLAB_AGENT_CLI_CACHE_VERSION}"
     paths:
       - ${cacheDir}/
@@ -4693,7 +4723,7 @@ linda-task:
 
 linda-batch-collect:
   stage: run
-  rules:
+${tagsBlock}  rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $LINDA_ACTION == "collect_batches"'
     - if: '$CI_PIPELINE_SOURCE == "api" && $LINDA_ACTION == "collect_batches"'
     - if: '$CI_PIPELINE_SOURCE == "web" && $LINDA_ACTION == "collect_batches"'
