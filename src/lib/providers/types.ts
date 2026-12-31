@@ -84,6 +84,11 @@ export interface SchedulerProvider {
     task: LindaTask,
     prevTask?: LindaTask
   ): Promise<LindaTask>;
+  /**
+   * Creates a new sticker and its whole chain in one commit, so that a failure
+   * never leaves half of it. No task may depend on one outside the list.
+   */
+  createTasks(repo: RepoDescriptor, tasks: LindaTask[]): Promise<LindaTask[]>;
   deleteTask(repo: RepoDescriptor, task: LindaTask): Promise<void>;
 
   /** Task file commits between two ISO times, newest first. */

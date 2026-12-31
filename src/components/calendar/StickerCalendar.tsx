@@ -14,6 +14,10 @@ import { Sticker } from "./Sticker";
 const MAX_STICKERS = { open: 4, folded: 3 };
 const OPEN_SIZES = [112, 94, 84, 72];
 
+/** The place where a sticker from the book would land. */
+export const DROP_TARGET_CLASS =
+  "z-10 bg-[var(--surface-elevated)] outline-3 -outline-offset-3 outline-dashed outline-[var(--text-primary)]";
+
 export const STATUS_LABELS: Record<StickerStatus, string> = {
   done: "완료",
   failed: "실패",
@@ -35,6 +39,9 @@ interface StickerCalendarProps {
   stickersByDay: ReadonlyMap<string, DaySticker[]>;
   onSelectDate: (date: Date) => void;
   onPickSticker: (date: Date, stickerKey: string) => void;
+  /** A sticker from the book is dragged over the calendar. */
+  dropping: boolean;
+  dropKey: string | null;
 }
 
 /** Month view: the selected week is large, the others are folded. */
@@ -45,6 +52,8 @@ export const StickerCalendar = memo(function StickerCalendar({
   stickersByDay,
   onSelectDate,
   onPickSticker,
+  dropping,
+  dropKey,
 }: StickerCalendarProps) {
   const selectedKey = format(selectedDate, "yyyy-MM-dd");
 
@@ -87,6 +96,8 @@ export const StickerCalendar = memo(function StickerCalendar({
                 stickers={stickersByDay.get(cell.dateKey) ?? []}
                 onSelect={onSelectDate}
                 onPick={onPickSticker}
+                isDimmed={dropping && cell.dateKey < todayKey}
+                isDropTarget={cell.dateKey === dropKey}
               />
             ))}
           </div>
@@ -105,6 +116,8 @@ interface DayCellProps {
   stickers: DaySticker[];
   onSelect: (date: Date) => void;
   onPick: (date: Date, stickerKey: string) => void;
+  isDimmed: boolean;
+  isDropTarget: boolean;
 }
 
 function DayCell({
@@ -116,6 +129,8 @@ function DayCell({
   stickers,
   onSelect,
   onPick,
+  isDimmed,
+  isDropTarget,
 }: DayCellProps) {
   const max = isOpen ? MAX_STICKERS.open : MAX_STICKERS.folded;
   const visible = stickers.slice(0, max);
@@ -147,7 +162,7 @@ function DayCell({
         dayOfWeek > 0 ? "sm:border-l" : ""
       } ${isSelected ? "bg-[var(--surface-elevated)]" : ""} ${
         isOpen ? "flex-col" : "max-sm:flex-col"
-      }`}
+      } ${isDimmed ? "opacity-35" : ""} ${isDropTarget ? DROP_TARGET_CLASS : ""}`}
     >
       <span
         data-thread-behind

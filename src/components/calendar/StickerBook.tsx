@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Play, Plus, X } from "lucide-react";
-import { describeSchedule } from "@/lib/cron-utils";
+import { CalendarPlus, Loader2, Play, Plus, X } from "lucide-react";
+import { describeSchedule, getZonedDateKey } from "@/lib/cron-utils";
 import type { LindaTask, LogEntry } from "@/lib/schemas";
+import { formatDay, getCopyOwnerId } from "@/lib/sticker-copy";
 import {
   assignStickerShapes,
   getFlowRootId,
@@ -19,8 +20,16 @@ interface StickerBookProps {
   logs: LogEntry[];
   timezone: string;
   syncingTaskIds: ReadonlySet<string>;
-  /** The sticker editor is open on top of the drawer. */
+  /** Something else is open on top of the drawer. */
   covered: boolean;
+  /** Out of sight while one of its stickers is dragged to the calendar. */
+  hidden: boolean;
+  onStick: (task: LindaTask, shape: StickerShape) => void;
+  onDragStart: (
+    task: LindaTask,
+    shape: StickerShape,
+    start: { x: number; y: number }
+  ) => void;
   onRunTask: (taskId: string) => Promise<void>;
   onToggleTask: (task: LindaTask) => void;
   onEditTask: (task: LindaTask) => void;
@@ -34,7 +43,36 @@ interface BookEntry {
   /** Later steps of the same chain. */
   steps: Array<{ task: LindaTask; shape: StickerShape }>;
   shape: StickerShape;
+  /** One-time copies of this sticker, latest first. */
+  copies: LindaTask[];
   lastLog: LogEntry | null;
+}
+
+const DRAG_THRESHOLD_PX = 6;
+const MAX_COPIES_SHOWN = 3;
+
+/** Starts a drag once the pointer has clearly moved, so clicks still work. */
+function trackDrag(
+  e: React.PointerEvent,
+  onStart: (start: { x: number; y: number }) => void
+) {
+  // On touch screens a drag scrolls the list; the button sticks it instead.
+  if (e.button !== 0 || e.pointerType === "touch") return;
+  const { clientX, clientY } = e;
+  const stop = () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", stop);
+    window.removeEventListener("pointercancel", stop);
+  };
+  const move = (next: PointerEvent) => {
+    const { clientX: x, clientY: y } = next;
+    if (Math.hypot(x - clientX, y - clientY) <= DRAG_THRESHOLD_PX) return;
+    stop();
+    onStart({ x, y });
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", stop);
+  window.addEventListener("pointercancel", stop);
 }
 
 /** Drawer with every sticker the user made, also those switched off. */
@@ -44,6 +82,9 @@ export function StickerBook({
   timezone,
   syncingTaskIds,
   covered,
+  hidden,
+  onStick,
+  onDragStart,
   onRunTask,
   onToggleTask,
   onEditTask,
@@ -74,6 +115,7 @@ export function StickerBook({
         root: task,
         steps: [],
         shape: shapes.get(task.id) ?? getStickerShape(task.id),
+        copies: [],
         lastLog: null,
       });
     }
@@ -96,7 +138,17 @@ export function StickerBook({
         entry.lastLog = log;
       }
     }
-    const all = [...entries.values()];
+    const all: BookEntry[] = [];
+    for (const entry of entries.values()) {
+      const owner = entries.get(getCopyOwnerId(entry.root, taskMap) ?? "");
+      if (owner) owner.copies.push(entry.root);
+      else all.push(entry);
+    }
+    for (const { copies } of all) {
+      copies.sort((a, b) =>
+        (b.trigger.oneTimeAt ?? "").localeCompare(a.trigger.oneTimeAt ?? "")
+      );
+    }
     return {
       current: all.filter((e) => e.root.status !== "completed"),
       finished: all.filter((e) => e.root.status === "completed"),
@@ -111,6 +163,8 @@ export function StickerBook({
       isSyncing={[entry.root, ...entry.steps.map((s) => s.task)].some(
         (t) => syncingTaskIds.has(t.id)
       )}
+      onStick={onStick}
+      onDragStart={onDragStart}
       onRunTask={onRunTask}
       onToggleTask={onToggleTask}
       onEditTask={onEditTask}
@@ -119,24 +173,32 @@ export function StickerBook({
   );
 
   return (
-    <div className="fixed inset-0 z-30 flex justify-end" inert={covered}>
+    <div
+      className="fixed inset-0 z-30 flex justify-end overflow-hidden"
+      inert={covered || hidden}
+    >
       <div
         data-testid="sticker-book-backdrop"
-        className="absolute inset-0 bg-black/25"
+        className={`absolute inset-0 bg-black/25 transition-opacity ${hidden ? "opacity-0" : ""}`}
         onClick={onClose}
       />
       <section
         role="dialog"
         aria-modal="true"
         aria-label="스티커북"
-        className="linda-drawer linda-panel relative flex w-full flex-col shadow-2xl sm:w-[440px]"
+        className={`linda-drawer linda-panel relative flex w-full flex-col transition-transform duration-200 motion-reduce:transition-none sm:w-[440px] ${
+          hidden ? "translate-x-full shadow-none" : "shadow-2xl"
+        }`}
       >
       <div className="flex shrink-0 items-start gap-3 px-5 pt-4 pb-3">
         <div className="flex-1">
           <h2 className="text-2xl font-black tracking-tighter">스티커북</h2>
           <p className="text-[15px] linda-secondary break-keep">
-            만들어 둔 스티커 {current.length}개입니다. 끄면 캘린더에 더 붙지
-            않습니다.
+            만들어 둔 스티커 {current.length}개입니다.
+            <span className="pointer-coarse:hidden">
+              {" "}
+              캘린더로 끌어다 놓으면 하나 더 붙습니다.
+            </span>
           </p>
         </div>
         <button
@@ -173,9 +235,11 @@ export function StickerBook({
 }
 
 function BookCard({
-  entry: { root, steps, shape, lastLog },
+  entry: { root, steps, shape, copies, lastLog },
   timezone,
   isSyncing,
+  onStick,
+  onDragStart,
   onRunTask,
   onToggleTask,
   onEditTask,
@@ -185,7 +249,13 @@ function BookCard({
   isSyncing: boolean;
 } & Pick<
   StickerBookProps,
-  "timezone" | "onRunTask" | "onToggleTask" | "onEditTask" | "onShowResults"
+  | "timezone"
+  | "onStick"
+  | "onDragStart"
+  | "onRunTask"
+  | "onToggleTask"
+  | "onEditTask"
+  | "onShowResults"
 >) {
   const [starting, setStarting] = useState(false);
   const isFinished = root.status === "completed";
@@ -199,13 +269,18 @@ function BookCard({
 
   return (
     <li className="border-t linda-border py-4">
-      <div className="flex gap-4">
+      <div
+        className="flex gap-4 pointer-fine:cursor-grab pointer-fine:select-none"
+        onPointerDown={(e) =>
+          trackDrag(e, (start) => onDragStart(root, shape, start))
+        }
+      >
         <button
           type="button"
           tabIndex={-1}
           aria-hidden="true"
           onClick={() => onEditTask(root)}
-          className={`shrink-0 cursor-pointer self-start ${root.enabled ? "" : "opacity-35"}`}
+          className={`shrink-0 cursor-[inherit] self-start ${root.enabled ? "" : "opacity-35"}`}
         >
           <Sticker
             title={root.title}
@@ -257,6 +332,9 @@ function BookCard({
                 <button
                   type="button"
                   onClick={() => onEditTask(task)}
+                  onPointerDown={(e) =>
+                    trackDrag(e, (start) => onDragStart(task, stepShape, start))
+                  }
                   className="min-h-11 min-w-0 flex-1 cursor-pointer truncate text-left font-medium hover:underline"
                 >
                   {task.title}
@@ -267,7 +345,39 @@ function BookCard({
           />
         </div>
       ) : null}
+      {copies.length > 0 ? (
+        <ul className="pt-2 text-[15px] linda-secondary">
+          {copies.slice(0, MAX_COPIES_SHOWN).map((copy) => (
+            <li key={copy.id}>
+              <button
+                type="button"
+                onClick={() => onEditTask(copy)}
+                className="min-h-8 cursor-pointer text-left underline"
+              >
+                {copy.trigger.oneTimeAt
+                  ? `${formatDay(getZonedDateKey(new Date(copy.trigger.oneTimeAt), timezone))}에 `
+                  : ""}
+                한 번 더 붙임
+                {copy.status === "completed" ? " (끝남)" : ""}
+                {copy.status === "paused" ? " (꺼짐)" : ""}
+              </button>
+            </li>
+          ))}
+          {copies.length > MAX_COPIES_SHOWN ? (
+            <li>그 전에 {copies.length - MAX_COPIES_SHOWN}번 더 붙였습니다.</li>
+          ) : null}
+        </ul>
+      ) : null}
       <div className="flex flex-wrap gap-2 pt-3">
+        <button
+          type="button"
+          disabled={isSyncing}
+          onClick={() => onStick(root, shape)}
+          className="linda-btn"
+        >
+          <CalendarPlus className="h-4 w-4" />
+          붙이기
+        </button>
         <button
           type="button"
           disabled={starting || isSyncing}

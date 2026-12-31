@@ -14,7 +14,7 @@ import {
   generateRunnerScript,
   mergeGitAttributes,
 } from "../runner-template";
-import { buildTaskCommitMessage, buildTaskDeleteMessage } from "../task-commits";
+import { buildTaskCommitMessage, buildTaskDeleteMessage, buildTasksCreateMessage } from "../task-commits";
 import type { LindaConfig, LindaTask } from "../schemas";
 import type {
   ActiveRunStatus,
@@ -1160,6 +1160,60 @@ export class GitHubActionsProvider implements SchedulerProvider {
     }
 
     return task;
+  }
+
+  async createTasks(
+    repo: RepoDescriptor,
+    tasks: LindaTask[]
+  ): Promise<LindaTask[]> {
+    const collectorPath = ".github/workflows/linda-batch-collector.yml";
+    const usesBatch = tasks.some(
+      (t) =>
+        t.model.executionMode === "batch" && t.enabled && t.status === "active"
+    );
+    const usesWebhook = tasks.some(
+      (t) => t.notifications.overrideWebhookSecretName
+    );
+    const [config, collector] = await Promise.all([
+      readWorkspaceConfig(this, repo),
+      usesBatch || usesWebhook ? this.readFile(repo, collectorPath) : null,
+    ]);
+
+    const changes: FileChange[] = tasks.flatMap((task) => [
+      {
+        path: `.linda/tasks/${task.id}.json`,
+        content: JSON.stringify(task, null, 2) + "\n",
+      },
+      {
+        path: `.github/workflows/linda-${task.id}.yml`,
+        content: generateGitHubWorkflowYaml(task, config, tasks),
+      },
+    ]);
+
+    const createsCollector = usesBatch && !collector;
+    if (createsCollector || (usesWebhook && collector)) {
+      const content = generateGitHubBatchCollectorYaml(config, [
+        ...(await this.listTasks(repo)),
+        ...tasks,
+      ]);
+      if (content !== collector?.content) {
+        changes.push({ path: collectorPath, content });
+      }
+    }
+
+    await this.commitChanges(repo, buildTasksCreateMessage(tasks), changes);
+
+    if (createsCollector) {
+      const pending = await this.listFiles(repo, ".linda/pending-batches");
+      if (!pending.some((p) => p.endsWith(".json"))) {
+        await this.setWorkflowEnabled(
+          repo,
+          "linda-batch-collector.yml",
+          false
+        ).catch(() => {});
+      }
+    }
+    return tasks;
   }
 
   async deleteTask(repo: RepoDescriptor, task: LindaTask): Promise<void> {

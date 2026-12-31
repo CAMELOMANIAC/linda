@@ -30,3 +30,13 @@ export function setMentionDays(
     id === taskId ? `@${id}${days ? `:${days}d` : ""}` : match
   );
 }
+
+/** Points mentions to other tasks, given the new id of each old one. */
+export function renameMentions(
+  text: string,
+  newIds: ReadonlyMap<string, string>
+): string {
+  return text.replace(MENTION_PATTERN, (match, id: string) =>
+    newIds.has(id) ? `@${newIds.get(id)}${match.slice(id.length + 1)}` : match
+  );
+}

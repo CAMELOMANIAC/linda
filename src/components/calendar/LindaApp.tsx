@@ -61,7 +61,20 @@ import {
   type WorkspaceLoadError,
 } from "@/lib/optimistic-tasks";
 import { findStalledRuns } from "@/lib/ci-runner";
-import { describeRunError, findUnresolvedFailures } from "@/lib/stickers";
+import {
+  buildCopies,
+  formatDay,
+  getDefaultPlan,
+  getFirstRunDay,
+  getUsualTime,
+  type CopyPlan,
+} from "@/lib/sticker-copy";
+import {
+  assignStickerShapes,
+  describeRunError,
+  findUnresolvedFailures,
+  type StickerShape,
+} from "@/lib/stickers";
 import type { ActiveRunStatus } from "@/lib/providers/types";
 import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "@/lib/schemas";
 import type { PublicSession } from "@/lib/session";
@@ -78,6 +91,8 @@ import { ResultsView } from "./results/ResultsView";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sticker } from "./Sticker";
 import { ReadThreads } from "./ReadThreads";
+import { StickDialog } from "./StickDialog";
+import { StickDrag, type DropTarget } from "./StickDrag";
 import { StickerBook } from "./StickerBook";
 import { StickerCalendar } from "./StickerCalendar";
 import { useStickerDays } from "./useStickerDays";
@@ -87,6 +102,17 @@ import type { AppView, CalendarMode, ToastItem } from "./types";
 
 interface LindaAppProps {
   initialSession: PublicSession;
+}
+
+/** A sticker from the book on its way to the calendar. */
+interface Sticking {
+  task: LindaTask;
+  shape: StickerShape;
+  /** Where the drag began; null when the button was used. */
+  dragStart: { x: number; y: number } | null;
+  /** Set once the day is known, which opens the dialog. */
+  plan: CopyPlan | null;
+  dropPoint: { x: number; y: number } | null;
 }
 
 const CALENDAR_MODE_KEY = "linda:calendar-mode";
@@ -112,6 +138,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const router = useRouter();
   const [view, setView] = useState<AppView>("calendar");
   const [bookOpen, setBookOpen] = useState(false);
+  const [sticking, setSticking] = useState<Sticking | null>(null);
+  const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
   const [calendarMode, setCalendarMode] = useState<CalendarMode>("month");
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
 
@@ -931,6 +959,97 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     await handleRunNow(taskId).catch(() => {});
   };
 
+  // Dropping a sticker from the book sticks an independent copy
+  const isDraggingBook = sticking !== null && sticking.plan === null;
+
+  const isPastTarget = ({ dateKey, hour }: DropTarget) =>
+    hour === null
+      ? dateKey < todayKey
+      : buildZonedDate(dateKey, hour, 0, timezone).getTime() <= Date.now();
+
+  const stopSticking = () => {
+    setSticking(null);
+    setDropTarget(null);
+  };
+
+  const startStickDrag = (
+    task: LindaTask,
+    shape: StickerShape,
+    start: { x: number; y: number }
+  ) => {
+    setView("calendar");
+    setSticking({ task, shape, dragStart: start, plan: null, dropPoint: null });
+  };
+
+  const openStickDialog = (task: LindaTask, shape: StickerShape) => {
+    const day = selectedDateKey < todayKey ? todayKey : selectedDateKey;
+    setSticking({
+      task,
+      shape,
+      dragStart: null,
+      plan: getDefaultPlan(day, getUsualTime(task, tasks, timezone), timezone),
+      dropPoint: null,
+    });
+  };
+
+  const dropSticker = ({ dateKey, hour }: DropTarget, x: number, y: number) => {
+    setDropTarget(null);
+    setSticking((prev) => {
+      if (!prev) return prev;
+      const time =
+        hour === null
+          ? getUsualTime(prev.task, tasks, timezone)
+          : `${String(hour).padStart(2, "0")}:00`;
+      return {
+        ...prev,
+        plan: getDefaultPlan(dateKey, time, timezone),
+        dropPoint: { x, y },
+      };
+    });
+  };
+
+  const stickCopy = async (
+    plan: CopyPlan,
+    openEditor: boolean
+  ): Promise<string | null> => {
+    if (!sticking) return null;
+    const source =
+      tasks.find((t) => t.id === sticking.task.id) ?? sticking.task;
+    const copies = buildCopies({
+      source,
+      tasks,
+      plan,
+      timezone,
+      shapes: assignStickerShapes(new Map(tasks.map((t) => [t.id, t]))),
+      usedIds: tasks.map((t) => t.id),
+    });
+    try {
+      const res = await fetch("/api/tasks/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tasks: copies }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.tasks) {
+        throw new Error(data.error || "스티커를 붙이지 못했습니다.");
+      }
+      const saved = data.tasks as LindaTask[];
+      const savedIds = new Set(saved.map((t) => t.id));
+      setTasks((prev) => [...prev.filter((t) => !savedIds.has(t.id)), ...saved]);
+      const day = getFirstRunDay(plan, timezone);
+      const [year, month, date] = day.split("-").map(Number);
+      setView("calendar");
+      pickSticker(new Date(year, month - 1, date), `${day}_${saved[0].id}`);
+      stopSticking();
+      setBookOpen(false);
+      addToast("success", `'${source.title}' 스티커를 ${formatDay(day)}에 붙였습니다.`);
+      if (openEditor) handleEditTask(saved[0]);
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : "스티커를 붙이지 못했습니다.";
+    }
+  };
+
   const openSettings = (tab: typeof settingsInitialTab) => {
     setSettingsInitialTab(tab);
     setSettingsOpen(true);
@@ -1137,7 +1256,11 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   }
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden linda-desk">
+    <div
+      className={`flex h-dvh flex-col overflow-hidden linda-desk ${
+        isDraggingBook ? "cursor-copy select-none" : ""
+      }`}
+    >
       <header
         inert={bookOpen}
         className="flex shrink-0 items-center gap-2 px-4 py-3 sm:gap-4 sm:px-8">
@@ -1223,7 +1346,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
 
       {/* Main Content */}
       <div
-        inert={bookOpen}
+        inert={bookOpen && !isDraggingBook}
         className="flex min-h-0 flex-1 overflow-hidden"
       >
           {loading ? (
@@ -1333,6 +1456,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                         stickersByDay={stickersByDay}
                         onSelectDate={selectDate}
                         onPickSticker={pickSticker}
+                        dropping={isDraggingBook}
+                        dropKey={dropTarget?.dateKey ?? null}
                       />
                     ) : (
                       <WeekCalendar
@@ -1342,6 +1467,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                         days={weekDays}
                         stickersByDay={stickersByDay}
                         pickedKey={pickedSticker?.key ?? null}
+                        dropping={isDraggingBook}
+                        dropTarget={dropTarget}
                         onSelectDate={selectDate}
                         onPickSticker={pickSticker}
                         onAddTask={openNewTask}
@@ -1434,7 +1561,10 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           logs={logs}
           timezone={timezone}
           syncingTaskIds={syncingTaskIds}
-          covered={editorOpen}
+          covered={editorOpen || sticking !== null}
+          hidden={sticking?.dragStart != null}
+          onStick={openStickDialog}
+          onDragStart={startStickDrag}
           onRunTask={runTask}
           onToggleTask={handleToggleTask}
           onEditTask={handleEditTask}
@@ -1444,6 +1574,29 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           }}
           onNewTask={() => openNewTask(null)}
           onClose={() => setBookOpen(false)}
+        />
+      ) : null}
+      {sticking?.dragStart && !sticking.plan ? (
+        <StickDrag
+          task={sticking.task}
+          shape={sticking.shape}
+          start={sticking.dragStart}
+          isPast={isPastTarget}
+          onTarget={setDropTarget}
+          onDrop={dropSticker}
+          onCancel={stopSticking}
+        />
+      ) : null}
+      {sticking?.plan ? (
+        <StickDialog
+          source={sticking.task}
+          shape={sticking.shape}
+          tasks={tasks}
+          timezone={timezone}
+          initialPlan={sticking.plan}
+          at={sticking.dropPoint}
+          onStick={stickCopy}
+          onClose={stopSticking}
         />
       ) : null}
       {editorOpen ? (

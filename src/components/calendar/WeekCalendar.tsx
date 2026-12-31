@@ -20,7 +20,7 @@ import {
 } from "@/lib/sticker-thread";
 import { WeekdayLabel } from "./CalendarPaper";
 import { Sticker } from "./Sticker";
-import { STATUS_LABELS, type CalendarCell } from "./StickerCalendar";
+import { DROP_TARGET_CLASS, STATUS_LABELS, type CalendarCell } from "./StickerCalendar";
 
 const DRAG_THRESHOLD_PX = 6;
 const COLUMNS =
@@ -53,13 +53,16 @@ interface WeekCalendarProps {
   days: CalendarCell[];
   stickersByDay: ReadonlyMap<string, DaySticker[]>;
   pickedKey: string | null;
+  /** A sticker from the book is dragged over the calendar. */
+  dropping: boolean;
+  dropTarget: { dateKey: string; hour: number | null } | null;
   onSelectDate: (date: Date) => void;
   onPickSticker: (date: Date, stickerKey: string) => void;
   onAddTask: (date: Date) => void;
   onRescheduleTask: (task: LindaTask, newDate: Date) => void;
 }
 
-function findSlot(x: number, y: number): Slot | null {
+export function findSlot(x: number, y: number): Slot | null {
   for (const el of document.elementsFromPoint(x, y)) {
     if (!(el instanceof HTMLElement) || !el.dataset.slotDate) continue;
     const from = Number(el.dataset.from);
@@ -83,6 +86,8 @@ export const WeekCalendar = memo(function WeekCalendar({
   days,
   stickersByDay,
   pickedKey,
+  dropping,
+  dropTarget,
   onSelectDate,
   onPickSticker,
   onAddTask,
@@ -263,7 +268,11 @@ export const WeekCalendar = memo(function WeekCalendar({
             const stickers = row.busy
               ? (stickersBySlot.get(`${dateKey}_${row.from}`) ?? [])
               : [];
-            const target = dragging ? dragging.slot : drag ? null : hover;
+            const target = dragging
+              ? dragging.slot
+              : drag || dropping
+                ? null
+                : hover;
             const active =
               target?.dateKey === dateKey &&
               target.hour >= row.from &&
@@ -272,11 +281,18 @@ export const WeekCalendar = memo(function WeekCalendar({
                 : null;
             const minute = dragging?.minute ?? 0;
             const blocked = active ? isPast(active, minute) : false;
+            const isDropTarget =
+              dropTarget?.dateKey === dateKey &&
+              dropTarget.hour !== null &&
+              dropTarget.hour >= row.from &&
+              dropTarget.hour < row.to;
             return (
               <div
                 key={dateKey}
                 className={`relative min-w-0 border-l linda-border ${
                   dateKey === selectedKey ? "bg-[var(--surface-elevated)]" : ""
+                } ${dropping && dateKey < todayKey ? "opacity-35" : ""} ${
+                  isDropTarget ? DROP_TARGET_CLASS : ""
                 }`}
               >
                 <button

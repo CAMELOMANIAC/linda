@@ -1,6 +1,6 @@
 import { format, subDays, addDays, setHours, setMinutes, setSeconds } from "date-fns";
 import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "../constants";
-import { buildTaskCommitMessage, buildTaskDeleteMessage } from "../task-commits";
+import { buildTaskCommitMessage, buildTaskDeleteMessage, buildTasksCreateMessage } from "../task-commits";
 import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "../schemas";
 import type {
   ActiveRunStatus,
@@ -685,6 +685,21 @@ export class DemoProvider implements SchedulerProvider {
     recordTaskCommit(store, buildTaskCommitMessage(task, prevTask));
     store.files.set(`.linda/tasks/${task.id}.json`, JSON.stringify(task, null, 2));
     return task;
+  }
+
+  async createTasks(
+    _repo: RepoDescriptor,
+    tasks: LindaTask[]
+  ): Promise<LindaTask[]> {
+    const store = getStore();
+    recordTaskCommit(store, buildTasksCreateMessage(tasks));
+    for (const task of tasks) {
+      store.files.set(
+        `.linda/tasks/${task.id}.json`,
+        JSON.stringify(task, null, 2)
+      );
+    }
+    return tasks;
   }
 
   async deleteTask(_repo: RepoDescriptor, task: LindaTask): Promise<void> {

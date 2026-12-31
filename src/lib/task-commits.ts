@@ -85,6 +85,15 @@ export function buildTaskCommitMessage(
     : buildMessage("create", task);
 }
 
+/** One commit for a sticker and the chain copied with it. */
+export function buildTasksCreateMessage([root, ...rest]: LindaTask[]): string {
+  return buildMessage(
+    "create",
+    root,
+    rest.length > 0 ? [`이어진 스티커 ${rest.length}장도 함께 붙임`] : []
+  );
+}
+
 export function buildTaskDeleteMessage(task: LindaTask): string {
   return buildMessage("delete", task);
 }

@@ -459,6 +459,8 @@ export const LindaTaskSchema = z
     }),
     // Opt-in: asks the AI what changed since the last result
     changeSummary: z.boolean().optional(),
+    // The sticker that this one was copied from in the sticker book
+    copiedFrom: z.string().regex(TASK_ID_REGEX).optional().catch(undefined),
     providerMeta: ProviderMetaSchema,
     createdAt: z.string(),
     updatedAt: z.string(),
