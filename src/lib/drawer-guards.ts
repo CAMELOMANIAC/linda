@@ -33,6 +33,7 @@ export interface TaskDraftSnapshotInput {
   promptBody: string;
   sources: ContextSource[];
   notifyEnabled: boolean;
+  changeSummaryEnabled: boolean;
   createIssueEnabled: boolean;
   issueProvider: "github" | "gitlab";
   issueRepo: string;

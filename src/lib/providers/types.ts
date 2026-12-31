@@ -40,6 +40,15 @@ export interface CiRunnerStatus {
   busy: boolean;
 }
 
+/** A commit that touched `.linda/tasks/`. */
+export interface TaskCommit {
+  sha: string;
+  message: string;
+  author: string;
+  date: string;
+  webUrl: string;
+}
+
 export interface SchedulerProvider {
   readonly kind: "github" | "gitlab" | "demo";
 
@@ -74,6 +83,12 @@ export interface SchedulerProvider {
     prevTask?: LindaTask
   ): Promise<LindaTask>;
   deleteTask(repo: RepoDescriptor, task: LindaTask): Promise<void>;
+
+  /** Task file commits between two ISO times, newest first. */
+  listTaskCommits(
+    repo: RepoDescriptor,
+    range: { since: string; until: string }
+  ): Promise<TaskCommit[]>;
 
   // Execution & Live Status
   triggerTaskNow(

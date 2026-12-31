@@ -445,6 +445,8 @@ export const LindaTaskSchema = z
       onSuccess: true,
       onFailure: true,
     }),
+    // Opt-in: asks the AI what changed since the last result
+    changeSummary: z.boolean().optional(),
     providerMeta: ProviderMetaSchema,
     createdAt: z.string(),
     updatedAt: z.string(),
@@ -584,6 +586,8 @@ export const LogEntrySchema = z.object({
   outputTokens: z.number().nonnegative().default(0),
   outputPath: z.string().optional(),
   triggerSource: z.enum(["schedule", "manual", "after_task"]).default("schedule"),
+  runBy: z.string().optional(), // who started a manual run
+  changes: z.array(z.string()).optional(), // [] = compared, nothing new
   executionMode: ExecutionModeSchema.optional(),
   taskKind: TaskKindSchema.optional(),
   createdIssues: z.array(CreatedIssueRecordSchema).optional(),
@@ -604,6 +608,7 @@ export const PendingBatchSchema = z.object({
   inputFileId: z.string().nullable().optional(),
   submittedAt: z.string(),
   triggerSource: z.enum(["schedule", "manual", "after_task"]).default("schedule"),
+  runBy: z.string().optional(),
   resolvedMentions: z
     .array(
       z.object({

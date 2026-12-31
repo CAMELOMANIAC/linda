@@ -81,6 +81,7 @@ import { TaskDetailView } from "./TaskDetailView";
 import { TaskEditorDrawer } from "./TaskEditorDrawer";
 import { TaskPreviewDrawer } from "./TaskPreviewDrawer";
 import { useStickerDays } from "./useStickerDays";
+import { WeeklyChanges } from "./WeeklyChanges";
 import { WeekTimeGrid } from "./WeekTimeGrid";
 import type {
   CalendarViewMode,
@@ -1385,8 +1386,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             />
           ) : viewMode === "month" ? (
             <main className="flex-1 overflow-y-auto linda-scroll">
-              <div className="mx-auto flex max-w-[1400px] flex-col gap-5 px-3 pt-3 pb-8 sm:px-8 lg:flex-row lg:items-start">
-                <div className="min-w-0 flex-1">
+              <div className="mx-auto flex max-w-[1400px] flex-col gap-5 px-3 pt-3 pb-8 sm:px-8 lg:grid lg:grid-cols-[minmax(0,1fr)_340px] lg:grid-rows-[auto_1fr] lg:items-start">
+                <div className="min-w-0">
                   <StickerCalendar
                     selectedDate={selectedDate}
                     todayKey={todayKey}
@@ -1396,7 +1397,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                     onNavigateMonth={handleNavigate}
                   />
                 </div>
-                <div className="flex flex-col gap-4 lg:w-[340px] lg:shrink-0">
+                <div className="flex flex-col gap-4 lg:row-span-2">
                   <DayPanel
                     key={selectedDateKey}
                     date={selectedDate}
@@ -1422,6 +1423,16 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                   />
                   <NoticeList notices={notices} />
                 </div>
+                <WeeklyChanges
+                  selectedDate={selectedDate}
+                  todayKey={todayKey}
+                  timezone={config.timezone || "Asia/Seoul"}
+                  tasks={tasks}
+                  logs={logs}
+                  stickersByDay={stickersByDay}
+                  isSaving={loading || syncingTaskIds.size > 0}
+                  onOpenLog={setViewingLog}
+                />
               </div>
             </main>
           ) : (

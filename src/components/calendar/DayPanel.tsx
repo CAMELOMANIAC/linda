@@ -23,6 +23,7 @@ import {
   type StepStatus,
   type StickerStep,
 } from "@/lib/stickers";
+import { getRunChanges, getStickerRunner } from "@/lib/weekly-changes";
 import { Sticker } from "./Sticker";
 import { STATUS_LABELS } from "./StickerCalendar";
 
@@ -261,6 +262,8 @@ function PickedSticker({
   const { steps, status } = sticker;
   const failed = steps.find((s) => s.status === "failed");
   const lastDone = steps.findLast((s) => s.status === "done" && s.log);
+  const lastChanges = lastDone?.log ? getRunChanges(lastDone.log) : null;
+  const runner = getStickerRunner(sticker);
   const rootTask = steps[0].task;
   const runTarget = failed?.task ?? rootTask;
 
@@ -301,6 +304,9 @@ function PickedSticker({
           >
             {isSyncing ? "저장하는 중" : STATUS_LABELS[status]}
           </p>
+          {runner ? (
+            <p className="text-sm linda-secondary">{runner} 님이 직접 실행</p>
+          ) : null}
         </div>
       </div>
 
@@ -321,9 +327,29 @@ function PickedSticker({
             </p>
           ) : null}
         </div>
-      ) : lastDone?.log?.outputPath ? (
-        <OutputPreview path={lastDone.log.outputPath} />
-      ) : null}
+      ) : (
+        <>
+          {lastChanges ? (
+            <div className="space-y-1 border-t linda-border pt-4 text-[15px]">
+              <h3 className="font-bold">바뀐 점</h3>
+              {lastChanges.length > 0 ? (
+                <ul className="space-y-1">
+                  {lastChanges.map((line) => (
+                    <li key={line} className="break-words">
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="linda-secondary">새로 알아야 할 점이 없습니다.</p>
+              )}
+            </div>
+          ) : null}
+          {lastDone?.log?.outputPath ? (
+            <OutputPreview path={lastDone.log.outputPath} />
+          ) : null}
+        </>
+      )}
 
       <div className="flex flex-wrap gap-2">
         {!failed && lastDone?.log ? (

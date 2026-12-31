@@ -34,6 +34,7 @@ function makeBaseDraft(): TaskDraftSnapshotInput {
     promptBody: "오늘 주요 AI 기술 뉴스를 요약해 주세요.",
     sources: [],
     notifyEnabled: true,
+    changeSummaryEnabled: true,
     createIssueEnabled: false,
     issueProvider: "github",
     issueRepo: "",

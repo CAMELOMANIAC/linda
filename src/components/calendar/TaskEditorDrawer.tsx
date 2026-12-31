@@ -40,6 +40,7 @@ import {
   getRequiredSecretForCodingAgent,
   getRequiredSecretForTaskModel,
 } from "@/lib/onboarding";
+import { PRODUCT_CHANGES_TEMPLATE } from "@/lib/product-changes-template";
 import type { RepoDescriptor } from "@/lib/providers/types";
 import type {
   AiProvider,
@@ -126,7 +127,9 @@ function GitRepoField({
       {repos.length > 0 && !isManual ? (
         <select
           value={
-            repos.some((r) => r.fullName === repo) ? repo : "__manual__"
+            !repo || repos.some((r) => r.fullName === repo)
+              ? repo
+              : "__manual__"
           }
           onChange={(e) => {
             if (e.target.value === "__manual__") {
@@ -281,6 +284,7 @@ export function TaskEditorDrawer({
   const [syncingGitToken, setSyncingGitToken] = useState(false);
   const [manualRepoIndexes, setManualRepoIndexes] = useState<Record<number, boolean>>({});
   const [notifyEnabled, setNotifyEnabled] = useState(true);
+  const [changeSummaryEnabled, setChangeSummaryEnabled] = useState(false);
 
   // Automatic issue creation post-action state (for AI report tasks)
   const [createIssueEnabled, setCreateIssueEnabled] = useState(false);
@@ -452,6 +456,7 @@ export function TaskEditorDrawer({
         promptBody: editingTask.prompt.body,
         sources: editingTask.contextSources || [],
         notifyEnabled: editingTask.notifications?.enabled ?? true,
+        changeSummaryEnabled: Boolean(editingTask.changeSummary),
         createIssueEnabled: issueAct ? issueAct.enabled !== false : false,
         issueProvider: issueAct ? issueAct.provider : defaultGitProvider,
         issueRepo: issueAct ? issueAct.repo : "",
@@ -521,6 +526,7 @@ export function TaskEditorDrawer({
         promptBody: "",
         sources: [],
         notifyEnabled: true,
+        changeSummaryEnabled: false,
         createIssueEnabled: false,
         issueProvider: defaultGitProvider,
         issueRepo: "",
@@ -574,6 +580,7 @@ export function TaskEditorDrawer({
     setSources(initialDraft.sources);
     setManualRepoIndexes({});
     setNotifyEnabled(initialDraft.notifyEnabled);
+    setChangeSummaryEnabled(initialDraft.changeSummaryEnabled);
     setCreateIssueEnabled(initialDraft.createIssueEnabled);
     setIssueProvider(initialDraft.issueProvider);
     setIssueRepo(initialDraft.issueRepo);
@@ -667,6 +674,7 @@ export function TaskEditorDrawer({
         promptBody,
         sources,
         notifyEnabled,
+        changeSummaryEnabled,
         createIssueEnabled,
         issueProvider,
         issueRepo,
@@ -715,6 +723,7 @@ export function TaskEditorDrawer({
       promptBody,
       sources,
       notifyEnabled,
+      changeSummaryEnabled,
       createIssueEnabled,
       issueProvider,
       issueRepo,
@@ -794,6 +803,33 @@ export function TaskEditorDrawer({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, isMentionPopoverOpen, requestClose]);
+
+  const applyProductChangesTemplate = () => {
+    const template = PRODUCT_CHANGES_TEMPLATE;
+    const gitProvider = providerKind === "gitlab" ? "gitlab" : "github";
+    setTaskKind("ai");
+    setTitle(template.title);
+    setTriggerTab("recurring");
+    setSchedulePreset("weekly");
+    setSelectedDays(template.days);
+    setTimeStr(template.time);
+    setSystemPrompt(template.system);
+    setShowSystem(true);
+    setPromptBody(template.body);
+    setChangeSummaryEnabled(true);
+    setManualRepoIndexes({});
+    // The repo stays empty so that nobody summarizes the wrong product by accident
+    setSources([
+      {
+        ...template.source,
+        provider: gitProvider,
+        repo: "",
+        ...(gitProvider === "gitlab" && sessionBaseUrl
+          ? { baseUrl: sessionBaseUrl }
+          : {}),
+      },
+    ]);
+  };
 
   const computedCron = useMemo(() => {
     if (schedulePreset === "custom") return customCron.trim();
@@ -898,6 +934,13 @@ export function TaskEditorDrawer({
     }
     if (!promptBody.trim()) {
       setError("프롬프트 내용을 입력하세요.");
+      return;
+    }
+    if (
+      promptBody.trim() === PRODUCT_CHANGES_TEMPLATE.body &&
+      !sources.some((s) => s.type === "git_commits" && s.repo.trim())
+    ) {
+      setError("바뀐 점을 요약할 제품 저장소를 선택하세요.");
       return;
     }
     if (triggerTab === "after_task" && !parentTaskId) {
@@ -1056,6 +1099,7 @@ export function TaskEditorDrawer({
         onSuccess: true,
         onFailure: true,
       },
+      changeSummary: changeSummaryEnabled || undefined,
     };
 
     void onSave(payload, Boolean(editingTask));
@@ -1139,6 +1183,17 @@ export function TaskEditorDrawer({
               <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-400">
                 {error}
               </div>
+            ) : null}
+
+            {!editingTask ? (
+              <button
+                type="button"
+                onClick={applyProductChangesTemplate}
+                className="linda-btn w-full"
+              >
+                <GitBranch className="h-4 w-4" />
+                &ldquo;제품 바뀐 점 요약&rdquo; 템플릿으로 채우기
+              </button>
             ) : null}
 
             {/* Title + Enabled */}
@@ -2088,6 +2143,7 @@ export function TaskEditorDrawer({
                           <option value={5}>5개</option>
                           <option value={10}>10개</option>
                           <option value={20}>20개</option>
+                          <option value={30}>30개</option>
                         </select>
                       </label>
                       <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -2111,7 +2167,7 @@ export function TaskEditorDrawer({
                     {src.sinceMode === "last_run" ? (
                       <p className="text-[10px] linda-muted">
                         주말·휴일을 건너뛰어도 이전 성공 실행 이후 커밋을 누락 없이
-                        수집합니다 (첫 실행 시 최근 24시간).
+                        수집합니다 (첫 실행 시 최근 {src.sinceHours / 24}일).
                       </p>
                     ) : null}
 
@@ -2526,6 +2582,23 @@ export function TaskEditorDrawer({
                   </div>
                 ) : null}
               </section>
+            ) : null}
+
+            {taskKind === "ai" ? (
+              <label className="flex items-center justify-between rounded-xl border linda-border linda-elevated px-3.5 py-2.5 cursor-pointer">
+                <div className="flex items-center gap-2 text-xs">
+                  <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>
+                    지난 결과와 비교해 바뀐 점 요약 (같은 대상을 반복해서 확인할 때)
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={changeSummaryEnabled}
+                  onChange={(e) => setChangeSummaryEnabled(e.target.checked)}
+                  className="h-4 w-4"
+                />
+              </label>
             ) : null}
 
             {/* Notifications */}

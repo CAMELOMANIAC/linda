@@ -10,6 +10,7 @@ import {
   mergeGitAttributes,
   mergeGitIgnore,
 } from "../runner-template";
+import { buildTaskCommitMessage, buildTaskDeleteMessage } from "../task-commits";
 import type { LindaConfig, LindaTask } from "../schemas";
 import {
   safeFetch,
@@ -22,6 +23,7 @@ import type {
   ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
+  TaskCommit,
 } from "./types";
 import {
   DIRECTORY_READ_CONCURRENCY,
@@ -870,9 +872,7 @@ export class GitLabCIProvider implements SchedulerProvider {
 
     await this.commitChanges(
       repo,
-      prevTask
-        ? `chore(linda): update task ${nextTask.id}`
-        : `feat(linda): create task ${nextTask.id}`,
+      buildTaskCommitMessage(nextTask, prevTask),
       [
         {
           path: `.linda/tasks/${nextTask.id}.json`,
@@ -961,9 +961,42 @@ export class GitLabCIProvider implements SchedulerProvider {
         }).catch(() => {});
       }
     }
-    await this.commitChanges(repo, `chore(linda): delete task ${task.id}`, [
+    await this.commitChanges(repo, buildTaskDeleteMessage(task), [
       { path: `.linda/tasks/${task.id}.json`, content: null, exists: true },
     ]);
+  }
+
+  async listTaskCommits(
+    repo: RepoDescriptor,
+    range: { since: string; until: string }
+  ): Promise<TaskCommit[]> {
+    const pages = await this.fetchPaginatedPages<
+      Array<{
+        id: string;
+        message: string;
+        author_name?: string;
+        committed_date?: string;
+        created_at?: string;
+        web_url?: string;
+      }>
+    >((page) => {
+      const query = new URLSearchParams({
+        path: ".linda/tasks",
+        ref_name: repo.defaultBranch || "main",
+        since: range.since,
+        until: range.until,
+        per_page: "100",
+        page: String(page),
+      });
+      return `/projects/${this.projectId(repo)}/repository/commits?${query.toString()}`;
+    });
+    return pages.flat().map((c) => ({
+      sha: c.id,
+      message: c.message,
+      author: c.author_name || "",
+      date: c.committed_date || c.created_at || "",
+      webUrl: c.web_url || `${repo.webUrl}/-/commit/${c.id}`,
+    }));
   }
 
   async triggerTaskNow(

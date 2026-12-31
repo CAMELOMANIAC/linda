@@ -437,7 +437,9 @@ export function OutputViewerDrawer({
             {log.triggerSource === "after_task"
               ? "연쇄 실행"
               : log.triggerSource === "manual"
-                ? "수동 실행"
+                ? log.runBy
+                  ? `${log.runBy} 님이 직접 실행`
+                  : "수동 실행"
                 : "정기 스케줄"}
           </span>
           {(log.createdIssues || doc?.frontmatter?.createdIssues || []).map(

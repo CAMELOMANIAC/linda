@@ -14,6 +14,7 @@ import {
   generateRunnerScript,
   mergeGitAttributes,
 } from "../runner-template";
+import { buildTaskCommitMessage, buildTaskDeleteMessage } from "../task-commits";
 import type { LindaConfig, LindaTask } from "../schemas";
 import type {
   ActiveRunStatus,
@@ -23,6 +24,7 @@ import type {
   ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
+  TaskCommit,
 } from "./types";
 import {
   DIRECTORY_READ_CONCURRENCY,
@@ -1138,11 +1140,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
       }
     }
 
-    const message = prevTask
-      ? `chore(linda): update task ${task.id}`
-      : `feat(linda): create task ${task.id}`;
-
-    await this.commitChanges(repo, message, changes);
+    await this.commitChanges(repo, buildTaskCommitMessage(task, prevTask), changes);
 
     if (createdCollector) {
       const pendingFiles = await this.listFiles(repo, ".linda/pending-batches");
@@ -1178,7 +1176,39 @@ export class GitHubActionsProvider implements SchedulerProvider {
         }
       }
     }
-    await this.commitChanges(repo, `chore(linda): delete task ${task.id}`, changes);
+    await this.commitChanges(repo, buildTaskDeleteMessage(task), changes);
+  }
+
+  async listTaskCommits(
+    repo: RepoDescriptor,
+    range: { since: string; until: string }
+  ): Promise<TaskCommit[]> {
+    const query = new URLSearchParams({
+      path: ".linda/tasks",
+      sha: repo.defaultBranch || "main",
+      since: range.since,
+      until: range.until,
+      per_page: "100",
+    });
+    const pages = await this.fetchPaginatedPages<
+      Array<{
+        sha: string;
+        html_url: string;
+        author: { login?: string } | null;
+        commit: {
+          message: string;
+          author: { name?: string; date?: string } | null;
+          committer: { date?: string } | null;
+        };
+      }>
+    >(`/repos/${this.repoPath(repo.fullName)}/commits?${query.toString()}`);
+    return pages.flat().map((c) => ({
+      sha: c.sha,
+      message: c.commit.message,
+      author: c.author?.login || c.commit.author?.name || "",
+      date: c.commit.committer?.date || c.commit.author?.date || "",
+      webUrl: c.html_url,
+    }));
   }
 
   async triggerTaskNow(

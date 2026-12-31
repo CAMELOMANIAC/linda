@@ -1,5 +1,6 @@
 import { format, subDays, addDays, setHours, setMinutes, setSeconds } from "date-fns";
 import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "../constants";
+import { buildTaskCommitMessage, buildTaskDeleteMessage } from "../task-commits";
 import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "../schemas";
 import type {
   ActiveRunStatus,
@@ -9,11 +10,13 @@ import type {
   ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
+  TaskCommit,
 } from "./types";
 
 interface DemoStore {
   files: Map<string, string>;
   secrets: Set<string>;
+  taskCommits: TaskCommit[];
 }
 
 const DEMO_REPO: RepoDescriptor = {
@@ -162,6 +165,7 @@ function buildSeedStore(): DemoStore {
       codingAgent: null,
       mentionOptions: { maxCharsPerMention: 24000, onMissingMention: "warn_and_continue" },
       notifications: { enabled: true, overrideWebhookSecretName: null, onSuccess: true, onFailure: true },
+      changeSummary: true,
       providerMeta: {},
       createdAt: subDays(now, 8).toISOString(),
       updatedAt: subDays(now, 1).toISOString(),
@@ -431,6 +435,7 @@ Anthropic API 429: Rate limit exceeded. 잠시 후 다시 시도하세요.
         inputTokens: 1840,
         outputTokens: 610,
         outputPath: `outputs/action-items-digest/${format(d2, "yyyy-MM-dd")}_0805.md`,
+        changes: ["사내 GitLab 러너의 대기 시간을 확인하는 일이 새로 생겼습니다."],
         triggerSource: "after_task",
       },
       mentions: [
@@ -464,6 +469,10 @@ Anthropic API 429: Rate limit exceeded. 잠시 후 다시 시도하세요.
         inputTokens: 1920,
         outputTokens: 640,
         outputPath: `outputs/action-items-digest/${format(d0, "yyyy-MM-dd")}_0805.md`,
+        changes: [
+          "사내 AI 서버 연결 시험이 가장 급한 일이 되었습니다.",
+          "금요일 기술 레이더에 이번 주 브리핑을 연결하는 일이 추가되었습니다.",
+        ],
         triggerSource: "after_task",
       },
       mentions: [
@@ -537,7 +546,27 @@ Anthropic API 429: Rate limit exceeded. 잠시 후 다시 시도하세요.
       "OPENAI_API_KEY",
       "LINDA_WEBHOOK_URL",
     ]),
+    taskCommits: [
+      {
+        sha: "demo-seed",
+        message:
+          "chore(linda): update task standup-briefing\n\nLinda-Task: 스탠드업 브리핑 작성\nLinda-Change: 프롬프트 수정",
+        author: "민지",
+        date: atHour(d1, 17, 40).toISOString(),
+        webUrl: `${DEMO_REPO.webUrl}/commits/main/.linda/tasks`,
+      },
+    ],
   };
+}
+
+function recordTaskCommit(store: DemoStore, message: string): void {
+  store.taskCommits.unshift({
+    sha: `demo-${Date.now().toString(16)}`,
+    message,
+    author: "데모 사용자",
+    date: new Date().toISOString(),
+    webUrl: `${DEMO_REPO.webUrl}/commits/main/.linda/tasks`,
+  });
 }
 
 function getStore(): DemoStore {
@@ -645,9 +674,11 @@ export class DemoProvider implements SchedulerProvider {
 
   async upsertTask(
     _repo: RepoDescriptor,
-    task: LindaTask
+    task: LindaTask,
+    prevTask?: LindaTask
   ): Promise<LindaTask> {
     const store = getStore();
+    recordTaskCommit(store, buildTaskCommitMessage(task, prevTask));
     store.files.set(`.linda/tasks/${task.id}.json`, JSON.stringify(task, null, 2));
     return task;
   }
@@ -655,6 +686,16 @@ export class DemoProvider implements SchedulerProvider {
   async deleteTask(_repo: RepoDescriptor, task: LindaTask): Promise<void> {
     const store = getStore();
     store.files.delete(`.linda/tasks/${task.id}.json`);
+    recordTaskCommit(store, buildTaskDeleteMessage(task));
+  }
+
+  async listTaskCommits(
+    _repo: RepoDescriptor,
+    range: { since: string; until: string }
+  ): Promise<TaskCommit[]> {
+    return getStore().taskCommits.filter(
+      (c) => c.date >= range.since && c.date <= range.until
+    );
   }
 
   async triggerTaskNow(
@@ -733,6 +774,10 @@ export class DemoProvider implements SchedulerProvider {
       outputTokens: 640 + Math.floor(Math.random() * 500),
       outputPath,
       triggerSource: "manual",
+      runBy: "데모 사용자",
+      ...(task.kind !== "coding_agent" && task.changeSummary
+        ? { changes: [] }
+        : {}),
       executionMode: "realtime",
       taskKind: task.kind || "ai",
       ...(createdIssues.length > 0 ? { createdIssues } : {}),

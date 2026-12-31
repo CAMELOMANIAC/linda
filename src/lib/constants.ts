@@ -1,6 +1,6 @@
 import type { AiProvider, LindaConfig } from "./schemas";
 
-export const LATEST_RUNNER_VERSION = "0.8.1";
+export const LATEST_RUNNER_VERSION = "0.9.0";
 export const DEFAULT_WORKSPACE_REPO_NAME = "linda-workspace";
 export const LINDA_DIR = ".linda";
 
