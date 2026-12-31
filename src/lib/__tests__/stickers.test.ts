@@ -9,6 +9,7 @@ import {
   getFlowRootId,
   getStickerInk,
   getStickerLines,
+  runsAfter,
 } from "../stickers";
 
 const TZ = "Asia/Seoul";
@@ -207,6 +208,15 @@ describe("getFlowRootId", () => {
     const b = makeTask({ id: "b", title: "b", trigger: after("a") });
     expect(["a", "b"]).toContain(getFlowRootId("a", mapOf([a, b])));
     expect(getFlowRootId("brief", mapOf([child]))).toBe("brief");
+  });
+});
+
+describe("runsAfter", () => {
+  it("finds direct and indirect follow-ups only", () => {
+    const map = mapOf(chain);
+    expect(runsAfter(grandchild, "news", map)).toBe(true);
+    expect(runsAfter(child, "news", map)).toBe(true);
+    expect(runsAfter(root, "actions", map)).toBe(false);
   });
 });
 

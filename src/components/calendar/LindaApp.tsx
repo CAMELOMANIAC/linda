@@ -71,6 +71,7 @@ import {
 } from "../onboarding/SetupWizardModal";
 import { AgendaView } from "./AgendaView";
 import { DayPanel } from "./DayPanel";
+import { StickerEditor } from "./editor/StickerEditor";
 import { NoticeBar, NoticeList, type Notice } from "./NoticeList";
 import { OutputViewerDrawer } from "./OutputViewerDrawer";
 import { SettingsDialog } from "./SettingsDialog";
@@ -78,7 +79,6 @@ import { Sidebar } from "./Sidebar";
 import { Sticker } from "./Sticker";
 import { StickerCalendar } from "./StickerCalendar";
 import { TaskDetailView } from "./TaskDetailView";
-import { TaskEditorDrawer } from "./TaskEditorDrawer";
 import { TaskPreviewDrawer } from "./TaskPreviewDrawer";
 import { useStickerDays } from "./useStickerDays";
 import { WeeklyChanges } from "./WeeklyChanges";
@@ -202,6 +202,14 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const addToastRef = useRef(addToast);
   addToastRef.current = addToast;
 
+  // Tasks to run once their pending save reaches the repo
+  const runAfterSaveRef = useRef(new Set<string>());
+  const runNowRef = useRef<(taskId: string) => Promise<unknown>>(null);
+  const runIfRequested = useCallback((queuedId: string, savedId: string) => {
+    if (!runAfterSaveRef.current.delete(queuedId)) return;
+    void runNowRef.current?.(savedId).catch(() => {});
+  }, []);
+
   const getMutationQueue = useCallback((): TaskMutationQueue => {
     if (!mutationQueueRef.current) {
       mutationQueueRef.current = new TaskMutationQueue({
@@ -261,8 +269,9 @@ export function LindaApp({ initialSession }: LindaAppProps) {
               );
               addToastRef.current(
                 "success",
-                `'${serverTask.title}' 작업을 예약했습니다.`
+                `'${serverTask.title}' 스티커를 붙였습니다.`
               );
+              runIfRequested(optimisticId, serverTask.id);
             } else if (followUpTask) {
               setTasks((prev) =>
                 reconcileCreatedTask(prev, optimisticId, followUpTask)
@@ -273,6 +282,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
             }
           },
           onCreateFailed: (optimisticId, error) => {
+            runAfterSaveRef.current.delete(optimisticId);
             setTasks((prev) => rollbackCreatedTask(prev, optimisticId));
             addToastRef.current(
               "error",
@@ -287,10 +297,12 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                 meta?.successMessage ||
                   `'${serverTask.title}' 작업을 저장하고 스케줄을 반영했습니다.`
               );
+              runIfRequested(taskId, serverTask.id);
             }
           },
-          onUpdateFailed: (_taskId, previousTask, error, { hasFollowUp, meta }) => {
+          onUpdateFailed: (taskId, previousTask, error, { hasFollowUp, meta }) => {
             if (!hasFollowUp) {
+              runAfterSaveRef.current.delete(taskId);
               setTasks((prev) => rollbackUpdatedTask(prev, previousTask));
               addToastRef.current(
                 "error",
@@ -323,7 +335,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       });
     }
     return mutationQueueRef.current;
-  }, []);
+  }, [runIfRequested]);
 
   useEffect(() => {
     return () => {
@@ -491,7 +503,11 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   };
 
   const handleSaveTask = useCallback(
-    async (payload: Partial<LindaTask>, isEdit: boolean) => {
+    async (
+      payload: Partial<LindaTask>,
+      isEdit: boolean,
+      options?: { runAfterSave?: boolean }
+    ) => {
       const queue = getMutationQueue();
 
       if (isEdit && payload.id) {
@@ -504,6 +520,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
         const optimisticTask = buildOptimisticUpdatedTask(currentTask, payload);
         setTasks((prev) => applyOptimisticUpdate(prev, optimisticTask));
 
+        if (options?.runAfterSave) runAfterSaveRef.current.add(taskId);
         void queue.enqueueUpdate({
           taskId,
           payload: optimisticTask,
@@ -528,6 +545,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       const optimisticTask = buildOptimisticCreatedTask(payload, optimisticId);
       setTasks((prev) => applyOptimisticCreate(prev, optimisticTask));
 
+      if (options?.runAfterSave) runAfterSaveRef.current.add(optimisticId);
       void queue.enqueueCreate({
         optimisticId,
         payload: { ...payload, id: optimisticId },
@@ -674,6 +692,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       throw err;
     }
   };
+
+  runNowRef.current = handleRunNow;
 
   const handleOpenWizard = useCallback((step: WizardStep = 1) => {
     setWizardInitialStep(step);
@@ -955,7 +975,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     setSettingsOpen(true);
   };
 
-  const openNewTask = (date: Date) => {
+  const openNewTask = (date: Date | null) => {
     setEditingTask(null);
     setInitialSlotDate(date);
     setEditorOpen(true);
@@ -1191,7 +1211,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           </button>
           <button
             type="button"
-            onClick={() => openNewTask(new Date())}
+            onClick={() => openNewTask(null)}
             className="linda-btn linda-btn-primary"
           >
             <Plus className="h-4.5 w-4.5" />새 스티커
@@ -1504,8 +1524,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       </nav>
 
       {/* Drawers & Modals */}
-      <TaskEditorDrawer
-        open={editorOpen}
+      {editorOpen ? (
+      <StickerEditor
         editingTask={editingTask}
         initialSlotDate={initialSlotDate}
         allTasks={tasks}
@@ -1525,6 +1545,7 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           await handleRunNow(task.id).catch(() => {});
         }}
       />
+      ) : null}
 
       <OutputViewerDrawer
         log={viewingLog}

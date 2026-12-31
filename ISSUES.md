@@ -17,7 +17,8 @@
 
 ### [~] UX-05. 스티커 캘린더로 프론트 전면 개편
 - **완료**: 첫 화면을 스티커 캘린더로 교체(`StickerCalendar`, `DayPanel`). 연쇄 작업은 하루에 스티커 하나로 묶고, 선택한 주만 크게 표시. 상단 알림 띠를 `확인할 일` 목록(`NoticeList`)으로 통합. 메뉴는 `캘린더 · 시간표 · 결과`, 휴대폰은 하단 메뉴. 계산은 `src/lib/stickers.ts`, `src/lib/month-chips.ts`.
-- **남은 과제**: 결과, 스티커 만들기(모양 직접 선택), 스티커북, 설정, 처음 시작하기 화면.
+- **완료**: 작업 편집 서랍을 전체 화면 `editor/StickerEditor`로 교체. 할 일, 시간, 꾸미기 순서로 입력하고 나머지는 `세부 설정`에 접음. 고른 모양은 작업 파일의 `stickerShape`에 저장(없으면 자동). 폼 계산은 `src/lib/task-draft.ts`.
+- **남은 과제**: 결과, 스티커북, 설정, 처음 시작하기 화면.
 
 ### [~] FEAT-15. 바뀐 점 요약 (팀 활동)
 - **완료**: 요약을 켠 작업(`LindaTask.changeSummary`, 기본 꺼짐)은 실행마다 AI가 지난 결과와 비교해 바뀐 점을 최대 3줄로 남기고(`LogEntry.changes`, 답변 끝의 `<linda_changes>` 블록을 러너가 분리), 캘린더 아래 `바뀐 점` 목록(내용이 없으면 숨김)과 스티커 상세에 표시. 작업 저장 커밋 메시지에 바뀐 항목(`Linda-Task`, `Linda-Change`)을 남겨 누가 무엇을 바꿨는지 함께 표시(`src/lib/task-commits.ts`). 직접 실행한 사람 기록(`LogEntry.runBy`). 작업 편집기에 `제품 바뀐 점 요약` 템플릿 추가(요약 켜짐). 러너 0.9.0 필요.
@@ -54,7 +55,7 @@
   - 멀티 모델 연쇄 프리셋 템플릿: `Step 1 수집(웹 검색)` → `Step 2 비판적 감사/Red-Team(@step1)` → `Step 3 최종 종합(@step1, @step2)` 3개 작업을 한 번에 생성(비긴급 Step 2·3은 Batch API 50% 절감 혼합 가능).
   - 통합 결과 뷰어(`chainRunId`): 같은 연쇄 실행으로 묶인 `after_task` 결과(코딩 에이전트 연쇄 포함)를 단일 뷰어 내 탭(`최종 결론 | 1단계 | 2단계`)으로 비교.
   - 실패 복구: 중간 단계 실패 시 `onMissingMention: "fail"` 기본 적용 및 실패 단계부터 재실행 안내.
-  - 캘린더 정체성 유지를 위해 별도 온디맨드 수동 실행 사이드바 확장은 지양하고, 기존 스케줄/`after_task` 워크플로우와 `TaskEditorDrawer` 복잡도 관리에 집중.
+  - 캘린더 정체성 유지를 위해 별도 온디맨드 수동 실행 사이드바 확장은 지양하고, 기존 스케줄/`after_task` 워크플로우와 `StickerEditor` 복잡도 관리에 집중.
 
 ### [ ] FEAT-14. 자기 회고형 프롬프트 & Prompt Tuning PR (Self-Tuning Prompt Loop)
 - **핵심 가치**: 결과 뷰어(`OutputViewerDrawer`)에서 남긴 짧은 피드백을 `.linda/feedback/{task-id}.jsonl`에 축적하고, 일정 건수 이상 쌓이면 러너가 `.linda/tasks/{task-id}.json`의 프롬프트 개선안과 변경 근거를 **Draft PR/MR**로 자동 제안해 "돌릴수록 똑똑해지는 GitOps 하네스" 구현.
@@ -129,7 +130,7 @@
 - `pnpm audit`, 테스트 실행, `gh` CLI 조회 등 전처리·후처리 커스텀 스텝을 워크플로우에 안전하게 선언할 수 있는 구조.
 
 ### [ ] UX-04. 스키마·러너에 구현된 세부 옵션의 UI 노출
-- **위치**: `src/components/calendar/TaskEditorDrawer.tsx`
+- **위치**: `src/components/calendar/editor/`
 - **내용**:
   - 작업별 웹훅 채널 분리(`notifications.overrideWebhookSecretName`) 및 성공/실패 개별 알림(`onSuccess`, `onFailure`) UI 노출 (현재 저장 시 `true`로 덮어쓰는 문제 해결).
   - `mentionOptions`(`onMissingMention`, `maxCharsPerMention`), `RSS/URL`의 `maxItems`·`label`, `git_commits`의 `maxDiffChars` 조절 UI 노출.

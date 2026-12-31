@@ -181,14 +181,14 @@ export const CODING_AGENT_CLI_PRESETS: CodingAgentCliPreset[] = [
 ];
 
 export const TASK_COLORS = [
-  { name: "인디고", value: "#6366f1" },
-  { name: "에메랄드", value: "#10b981" },
-  { name: "앰버", value: "#f59e0b" },
-  { name: "로즈", value: "#f43f5e" },
-  { name: "스카이", value: "#0ea5e9" },
-  { name: "바이올렛", value: "#8b5cf6" },
-  { name: "틸", value: "#14b8a6" },
-  { name: "오렌지", value: "#f97316" },
+  { name: "파랑", value: "#6366f1" },
+  { name: "초록", value: "#10b981" },
+  { name: "노랑", value: "#f59e0b" },
+  { name: "분홍", value: "#f43f5e" },
+  { name: "하늘", value: "#0ea5e9" },
+  { name: "보라", value: "#8b5cf6" },
+  { name: "청록", value: "#14b8a6" },
+  { name: "주황", value: "#f97316" },
 ];
 
 export const DEFAULT_CONFIG: LindaConfig = {

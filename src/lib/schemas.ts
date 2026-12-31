@@ -421,12 +421,24 @@ export const CreatedPrRecordSchema = z.object({
 });
 export type CreatedPrRecord = z.infer<typeof CreatedPrRecordSchema>;
 
+export const STICKER_SHAPES = [
+  "sun",
+  "flower",
+  "oval",
+  "ticket",
+  "arch",
+  "pill",
+] as const;
+export type StickerShape = (typeof STICKER_SHAPES)[number];
+
 export const LindaTaskSchema = z
   .object({
     id: z.string().regex(TASK_ID_REGEX, "작업 ID는 소문자, 숫자, 하이픈(3~50자)만 사용할 수 있습니다."),
     title: z.string().min(1, "작업 제목을 입력하세요.").max(100),
     kind: TaskKindSchema.default("ai"),
     color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#6366f1"),
+    // Unset (or unknown to this version): picked automatically from the task id
+    stickerShape: z.enum(STICKER_SHAPES).optional().catch(undefined),
     enabled: z.boolean().default(true),
     status: z.enum(["active", "paused", "completed"]).default("active"),
     trigger: TaskTriggerSchema,

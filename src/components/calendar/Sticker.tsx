@@ -7,7 +7,7 @@ import {
 } from "@/lib/stickers";
 
 /** Outlines in a 100x100 box. */
-const SHAPE_PATHS: Record<StickerShape, string> = {
+export const SHAPE_PATHS: Record<StickerShape, string> = {
   sun: "M50 1L60 13L74 8L77 23L92 26L87 40L99 50L87 60L92 74L77 77L74 92L60 87L50 99L40 87L26 92L23 77L8 74L13 60L1 50L13 40L8 26L23 23L26 8L40 13Z",
   oval: "M2 50C2 27 23 13 50 13S98 27 98 50 77 87 50 87 2 73 2 50Z",
   ticket: "M4 20H96V40A10 10 0 0 0 96 60V80H4V60A10 10 0 0 0 4 40Z",

@@ -11,6 +11,7 @@ function makeBaseDraft(): TaskDraftSnapshotInput {
     title: "아침 AI 뉴스 요약",
     taskKind: "ai",
     color: "#6366f1",
+    stickerShape: null,
     enabled: true,
     triggerTab: "recurring",
     schedulePreset: "weekdays",

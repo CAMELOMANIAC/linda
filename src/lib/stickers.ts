@@ -1,14 +1,14 @@
 import type { ActiveRunStatus } from "./providers/types";
-import type { LindaTask, LogEntry, PendingBatch } from "./schemas";
+import {
+  STICKER_SHAPES,
+  type LindaTask,
+  type LogEntry,
+  type PendingBatch,
+  type StickerShape,
+} from "./schemas";
 import type { DayChip } from "./month-chips";
 
-export type StickerShape =
-  | "sun"
-  | "oval"
-  | "ticket"
-  | "arch"
-  | "flower"
-  | "pill";
+export type { StickerShape };
 
 export type StepStatus =
   | "done"
@@ -46,14 +46,7 @@ export interface DaySticker {
 export const LATE_RUN_GRACE_MS = 60 * 60 * 1000;
 export const FAILURE_NOTICE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-const SHAPES: StickerShape[] = [
-  "sun",
-  "flower",
-  "oval",
-  "ticket",
-  "arch",
-  "pill",
-];
+const SHAPES = STICKER_SHAPES;
 
 /** Softer sticker inks for the preset task colors saved in task files. */
 const STICKER_COLORS: Record<string, string> = {
@@ -95,7 +88,8 @@ export function getStickerShape(taskId: string): StickerShape {
 }
 
 /**
- * Gives each flow its own shape, reusing one only when all are taken.
+ * Uses the shape saved with the task. Other flows get one of their own, reusing
+ * a shape only when all are taken.
  * Older tasks pick first, so a new task never changes an existing sticker.
  */
 export function assignStickerShapes(
@@ -109,13 +103,15 @@ export function assignStickerShapes(
         (a.id < b.id ? -1 : 1)
     );
   const shapes = new Map<string, StickerShape>();
-  let free = new Set(SHAPES);
-  for (const { id } of roots) {
+  let free = new Set<StickerShape>(SHAPES);
+  for (const { id, stickerShape } of roots) {
     if (free.size === 0) free = new Set(SHAPES);
     const start = SHAPES.indexOf(getStickerShape(id));
-    const shape = SHAPES.map(
-      (_, i) => SHAPES[(start + i) % SHAPES.length]
-    ).find((s) => free.has(s))!;
+    const shape =
+      stickerShape ??
+      SHAPES.map((_, i) => SHAPES[(start + i) % SHAPES.length]).find((s) =>
+        free.has(s)
+      )!;
     free.delete(shape);
     shapes.set(id, shape);
   }
@@ -180,6 +176,23 @@ export function getFlowRootId(
     current = parent;
   }
   return taskId;
+}
+
+/** Whether `task` runs, directly or through others, after `ancestorId`. */
+export function runsAfter(
+  task: LindaTask,
+  ancestorId: string,
+  taskMap: ReadonlyMap<string, LindaTask>
+): boolean {
+  const seen = new Set<string>();
+  let current: LindaTask | undefined = task;
+  while (current?.trigger.type === "after_task" && !seen.has(current.id)) {
+    seen.add(current.id);
+    const parentId: string | null = current.trigger.parentTaskId;
+    if (parentId === ancestorId) return true;
+    current = taskMap.get(parentId ?? "");
+  }
+  return false;
 }
 
 function getFlowDepth(
