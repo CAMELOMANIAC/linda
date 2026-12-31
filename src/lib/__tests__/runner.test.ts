@@ -1448,6 +1448,7 @@ describe("runner.mjs end-to-end", () => {
       defaultModel: { provider: "gemini", modelId: "gemini-2.5-flash" },
       customEndpoints: [],
       batchCollector: { intervalMinutes: 30 },
+      ciRunner: { mode: "default", labels: [] },
       budget: {
         monthlyLimitUsd: null,
         warnThresholdPct: 80,
@@ -1692,6 +1693,7 @@ describe("runner.mjs end-to-end", () => {
         },
       ],
       batchCollector: { intervalMinutes: 30 as const },
+      ciRunner: { mode: "default" as const, labels: [] },
       budget: {
         monthlyLimitUsd: null,
         warnThresholdPct: 80,

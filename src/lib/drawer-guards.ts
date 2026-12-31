@@ -3,6 +3,7 @@ import type {
   CodingAgentCli,
   ContextSource,
   ExecutionMode,
+  StickerShape,
   TaskKind,
 } from "@/lib/schemas";
 
@@ -10,6 +11,8 @@ export interface TaskDraftSnapshotInput {
   title: string;
   taskKind: TaskKind;
   color: string;
+  /** Null while the shape is still picked automatically. */
+  stickerShape: StickerShape | null;
   enabled: boolean;
   triggerTab: "recurring" | "once" | "after_task";
   schedulePreset: "daily" | "weekdays" | "weekly" | "monthly" | "custom";
@@ -33,6 +36,7 @@ export interface TaskDraftSnapshotInput {
   promptBody: string;
   sources: ContextSource[];
   notifyEnabled: boolean;
+  changeSummaryEnabled: boolean;
   createIssueEnabled: boolean;
   issueProvider: "github" | "gitlab";
   issueRepo: string;

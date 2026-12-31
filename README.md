@@ -1,6 +1,6 @@
 # 린다 (Linda) — 캘린더 기반 GitOps AI 자동화 하네스
 
-채팅 중심 AI의 피로도를 줄이고, 시간표·타임라인 GUI에서 여러 AI 모델에게 업무 스케줄을 배정하는 **DB 없는 GitOps 비동기 AI 워크플로우 앱**입니다.
+채팅 중심 AI의 피로도를 줄이고, 스티커를 붙이는 캘린더에서 여러 AI 모델에게 업무 스케줄을 배정하는 **DB 없는 GitOps 비동기 AI 워크플로우 앱**입니다.
 
 ## 제품 포지셔닝
 
@@ -15,7 +15,7 @@
 - **멀티 백엔드 어댑터 (`SchedulerProvider`)**:
   - **GitHub Actions**: 작업별 `.github/workflows/linda-{id}.yml` 자동 생성, 사용자 타임존 → UTC/요일 시프트 자동 변환, Secrets 암호화(`crypto_box_seal`).
   - **GitLab CI/CD**: GitLab.com OAuth 및 **사내망 셀프호스티드 GitLab(URL + PAT)** 지원, `cron_timezone` 네이티브 활용, Pipeline Schedules REST API CRUD.
-  - **데모 모드**: 토큰 없이 즉시 주간 캘린더, `@멘션` 자동완성, 결과 뷰어, 시뮬레이션 실행을 체험할 수 있습니다.
+  - **데모 모드**: 토큰 없이 즉시 스티커 캘린더, `@멘션` 자동완성, 결과 뷰어, 시뮬레이션 실행을 체험할 수 있습니다.
 - **무의존성 공용 러너 (`.linda/runner.mjs`)**: Node.js 20+ 내장 `fetch`만 사용해 매 실행 시 `npm install` 시간이 사라집니다.
   - OpenAI · Anthropic · Gemini · OpenAI 호환 커스텀 엔드포인트(OpenRouter, 사내 LLM)
   - 네이티브 웹 검색 옵션 + URL / RSS 사전 수집
@@ -59,6 +59,16 @@ pnpm test       # Cron 변환, GitHub Secret 암호화, runner.mjs E2E 통합 �
 pnpm typecheck  # TypeScript 정적 검증
 pnpm build      # Next.js 프로덕션 빌드
 ```
+
+## 셀프호스팅 러너에서 작업 실행
+
+설정의 "알림 & 기본 설정" 탭에서 **기본 실행 러너**를 "직접 지정"으로 바꾸고 러너의 라벨(GitHub) 또는 태그(GitLab)를 입력하면 모든 작업과 배치 결과 수집이 그 러너에서 실행됩니다.
+
+- **비공개 저장소**에서만 사용할 수 있으며, 리눅스 러너만 지원합니다.
+- **GitHub**: 러너에 `git`과 `curl`이 필요합니다. `self-hosted` 라벨은 자동으로 포함됩니다.
+- **GitLab**: Docker 방식 러너를 권장합니다. 셸 방식이면 `git`과 Node.js 20을 미리 설치하세요.
+- 저장소에 접근할 수 있는 사람은 러너에서 명령을 실행할 수 있습니다. 권한을 제한한 전용 계정과 항상 켜져 있는 공용 서버를 사용하세요.
+- 러너가 꺼져 있으면 작업은 대기하며, 클라우드로 자동 전환되지 않습니다.
 
 ## Docker 셀프호스팅
 

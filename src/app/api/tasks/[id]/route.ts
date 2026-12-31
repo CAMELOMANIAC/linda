@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createProviderFromSession } from "@/lib/providers/factory";
+import { WorkspaceConfigError } from "@/lib/providers/workspace-store";
 import { LindaTaskSchema, TASK_ID_REGEX } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
 import {
@@ -61,7 +62,7 @@ export async function PUT(
     }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "작업 수정 실패" },
-      { status: 500 }
+      { status: err instanceof WorkspaceConfigError ? 409 : 500 }
     );
   }
 }

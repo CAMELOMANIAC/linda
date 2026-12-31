@@ -34,12 +34,29 @@ export interface ActiveRunStatus {
   webUrl: string;
 }
 
+export interface CiRunnerStatus {
+  name: string;
+  online: boolean;
+  busy: boolean;
+}
+
+/** A commit that touched `.linda/tasks/`. */
+export interface TaskCommit {
+  sha: string;
+  message: string;
+  author: string;
+  date: string;
+  webUrl: string;
+}
+
 export interface SchedulerProvider {
   readonly kind: "github" | "gitlab" | "demo";
 
   // Workspace & Repo
   getCurrentUser(): Promise<{ id: string; username: string; avatarUrl?: string }>;
   listRepositories(): Promise<RepoDescriptor[]>;
+  /** The user's own workspace repo, or null when there is none yet. */
+  findWorkspaceRepo(repoName?: string): Promise<RepoDescriptor | null>;
   findOrCreateWorkspaceRepo(repoName?: string): Promise<RepoDescriptor>;
   ensureInitialized(repo: RepoDescriptor, timezone: string): Promise<void>;
 
@@ -67,7 +84,18 @@ export interface SchedulerProvider {
     task: LindaTask,
     prevTask?: LindaTask
   ): Promise<LindaTask>;
+  /**
+   * Creates a new sticker and its whole chain in one commit, so that a failure
+   * never leaves half of it. No task may depend on one outside the list.
+   */
+  createTasks(repo: RepoDescriptor, tasks: LindaTask[]): Promise<LindaTask[]>;
   deleteTask(repo: RepoDescriptor, task: LindaTask): Promise<void>;
+
+  /** Task file commits between two ISO times, newest first. */
+  listTaskCommits(
+    repo: RepoDescriptor,
+    range: { since: string; until: string }
+  ): Promise<TaskCommit[]>;
 
   // Execution & Live Status
   triggerTaskNow(
@@ -78,6 +106,14 @@ export interface SchedulerProvider {
     repo: RepoDescriptor
   ): Promise<{ externalRunId?: string; webUrl?: string; collectedCount?: number }>;
   listActiveRuns(repo: RepoDescriptor): Promise<ActiveRunStatus[]>;
+
+  // CI runners
+  isRepoPrivate(repo: RepoDescriptor): Promise<boolean>;
+  /** Runners registered for the repo that carry every given label/tag. */
+  listMatchingRunners(
+    repo: RepoDescriptor,
+    labels: string[]
+  ): Promise<CiRunnerStatus[]>;
 
   // Secrets / CI Variables
   listSecretNames(repo: RepoDescriptor): Promise<string[]>;

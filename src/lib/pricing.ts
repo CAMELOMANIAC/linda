@@ -10,6 +10,16 @@ export interface ModelPricingRate {
  * Batch API runs automatically apply a 50% discount.
  */
 export const MODEL_PRICING_TABLE: Record<string, ModelPricingRate> = {
+  "gemini-3.5-flash-lite": { inputPer1M: 0.3, outputPer1M: 2.5 },
+  // Standard rate from 2027-01-01 (promotional 0.75 / 3.75 before that)
+  "gemini-3.8-flash": { inputPer1M: 1.5, outputPer1M: 7.5 },
+  "gpt-6-luna": { inputPer1M: 0.1, outputPer1M: 0.5 },
+  "gpt-6.1-terra": { inputPer1M: 1.0, outputPer1M: 5.0 },
+  "gpt-6.2-sol": { inputPer1M: 2.0, outputPer1M: 10.0 },
+  "claude-sonnet-5-6": { inputPer1M: 2.0, outputPer1M: 10.0 },
+  // Rate for prompts up to 100K tokens
+  "claude-haiku-5-5": { inputPer1M: 0.1, outputPer1M: 0.5 },
+  // Older models are kept so past runs still show an estimated cost
   "gemini-2.5-flash": { inputPer1M: 0.3, outputPer1M: 2.5 },
   "gemini-2.5-pro": { inputPer1M: 1.25, outputPer1M: 10.0 },
   "gemini-2.0-flash": { inputPer1M: 0.1, outputPer1M: 0.4 },

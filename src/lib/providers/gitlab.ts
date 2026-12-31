@@ -10,19 +10,20 @@ import {
   mergeGitAttributes,
   mergeGitIgnore,
 } from "../runner-template";
+import { buildTaskCommitMessage, buildTaskDeleteMessage, buildTasksCreateMessage } from "../task-commits";
 import type { LindaConfig, LindaTask } from "../schemas";
 import {
-  assertSafeOutboundUrl,
-  isPrivateUrlBlockingEnabled,
   safeFetch,
 } from "../url-guard";
 import type {
   ActiveRunStatus,
+  CiRunnerStatus,
   DirectoryFileEntry,
   FileChange,
   ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
+  TaskCommit,
 } from "./types";
 import {
   DIRECTORY_READ_CONCURRENCY,
@@ -355,9 +356,9 @@ export class GitLabCIProvider implements SchedulerProvider {
     return this.toRepoDescriptor(data);
   }
 
-  async findOrCreateWorkspaceRepo(
+  async findWorkspaceRepo(
     repoName: string = DEFAULT_WORKSPACE_REPO_NAME
-  ): Promise<RepoDescriptor> {
+  ): Promise<RepoDescriptor | null> {
     const user = await this.getCurrentUser();
     const targetPath = `${user.username}/${repoName}`;
     try {
@@ -366,8 +367,16 @@ export class GitLabCIProvider implements SchedulerProvider {
       );
       return this.toRepoDescriptor(data);
     } catch (err) {
-      if ((err as { status?: number }).status !== 404) throw err;
+      if ((err as { status?: number }).status === 404) return null;
+      throw err;
     }
+  }
+
+  async findOrCreateWorkspaceRepo(
+    repoName: string = DEFAULT_WORKSPACE_REPO_NAME
+  ): Promise<RepoDescriptor> {
+    const existing = await this.findWorkspaceRepo(repoName);
+    if (existing) return existing;
 
     const { data: created } = await this.request<GitLabProjectRaw>("/projects", {
       method: "POST",
@@ -757,6 +766,97 @@ export class GitLabCIProvider implements SchedulerProvider {
     }
   }
 
+  private getScheduleBody(
+    repo: RepoDescriptor,
+    task: LindaTask,
+    config: LindaConfig
+  ) {
+    const tz = task.trigger.timezone || config.timezone || "Asia/Seoul";
+    let cron = task.trigger.cron || "0 9 * * 1-5";
+    if (task.trigger.mode === "once" && task.trigger.oneTimeAt) {
+      cron = oneTimeToCron(task.trigger.oneTimeAt, tz, false);
+    }
+    return {
+      description: `Linda: ${task.title} (${task.id})`,
+      ref: repo.defaultBranch || "main",
+      cron,
+      cron_timezone: tz,
+      active: task.enabled && task.status === "active",
+    };
+  }
+
+  private async createSchedule(
+    repo: RepoDescriptor,
+    taskId: string,
+    body: ReturnType<GitLabCIProvider["getScheduleBody"]>
+  ): Promise<number> {
+    const { data: created } = await this.request<{ id: number }>(
+      `/projects/${this.projectId(repo)}/pipeline_schedules`,
+      { method: "POST", body: JSON.stringify(body) }
+    );
+    try {
+      await this.request(
+        `/projects/${this.projectId(repo)}/pipeline_schedules/${created.id}/variables`,
+        {
+          method: "POST",
+          body: JSON.stringify({ key: "LINDA_TASK_ID", value: taskId }),
+        }
+      );
+    } catch (err) {
+      await this.deleteSchedule(repo, created.id).catch(() => {});
+      throw err;
+    }
+    return created.id;
+  }
+
+  async createTasks(
+    repo: RepoDescriptor,
+    tasks: LindaTask[]
+  ): Promise<LindaTask[]> {
+    const config = await readWorkspaceConfig(this, repo);
+    const saved: LindaTask[] = [];
+    try {
+      for (const task of tasks) {
+        const gitlabScheduleId =
+          task.trigger.type === "schedule"
+            ? await this.createSchedule(
+                repo,
+                task.id,
+                this.getScheduleBody(repo, task, config)
+              )
+            : null;
+        saved.push({ ...task, providerMeta: { gitlabScheduleId } });
+      }
+      await this.commitChanges(
+        repo,
+        buildTasksCreateMessage(saved),
+        saved.map((task) => ({
+          path: `.linda/tasks/${task.id}.json`,
+          content: JSON.stringify(task, null, 2) + "\n",
+        }))
+      );
+    } catch (err) {
+      // A schedule without its task file would start pipelines that fail.
+      for (const { providerMeta } of saved) {
+        if (!providerMeta.gitlabScheduleId) continue;
+        await this.deleteSchedule(repo, providerMeta.gitlabScheduleId).catch(
+          () => {}
+        );
+      }
+      throw err;
+    }
+    const usesBatch = saved.some(
+      (t) =>
+        t.model.executionMode === "batch" && t.enabled && t.status === "active"
+    );
+    if (usesBatch) {
+      await this.ensureBatchCollectorSchedule(repo, config, {
+        createIfMissing: true,
+      }).catch(() => {});
+    }
+    return saved;
+  }
+
   async upsertTask(
     repo: RepoDescriptor,
     task: LindaTask,
@@ -774,20 +874,7 @@ export class GitLabCIProvider implements SchedulerProvider {
       null;
 
     if (nextTask.trigger.type === "schedule") {
-      const tz = nextTask.trigger.timezone || config.timezone || "Asia/Seoul";
-      let cron = nextTask.trigger.cron || "0 9 * * 1-5";
-      if (nextTask.trigger.mode === "once" && nextTask.trigger.oneTimeAt) {
-        cron = oneTimeToCron(nextTask.trigger.oneTimeAt, tz, false);
-      }
-      const active = nextTask.enabled && nextTask.status === "active";
-
-      const scheduleBody = {
-        description: `Linda: ${nextTask.title} (${nextTask.id})`,
-        ref: repo.defaultBranch || "main",
-        cron,
-        cron_timezone: tz,
-        active,
-      };
+      const scheduleBody = this.getScheduleBody(repo, nextTask, config);
 
       if (existingScheduleId) {
         try {
@@ -803,41 +890,17 @@ export class GitLabCIProvider implements SchedulerProvider {
           nextTask.providerMeta.gitlabScheduleId = existingScheduleId;
         } catch {
           // If schedule was deleted externally in GitLab, recreate it
-          const { data: created } = await this.request<{ id: number }>(
-            `/projects/${this.projectId(repo)}/pipeline_schedules`,
-            {
-              method: "POST",
-              body: JSON.stringify(scheduleBody),
-            }
-          );
-          nextTask.providerMeta.gitlabScheduleId = created.id;
-          await this.request(
-            `/projects/${this.projectId(repo)}/pipeline_schedules/${
-              created.id
-            }/variables`,
-            {
-              method: "POST",
-              body: JSON.stringify({ key: "LINDA_TASK_ID", value: nextTask.id }),
-            }
+          nextTask.providerMeta.gitlabScheduleId = await this.createSchedule(
+            repo,
+            nextTask.id,
+            scheduleBody
           );
         }
       } else {
-        const { data: created } = await this.request<{ id: number }>(
-          `/projects/${this.projectId(repo)}/pipeline_schedules`,
-          {
-            method: "POST",
-            body: JSON.stringify(scheduleBody),
-          }
-        );
-        nextTask.providerMeta.gitlabScheduleId = created.id;
-        await this.request(
-          `/projects/${this.projectId(repo)}/pipeline_schedules/${
-            created.id
-          }/variables`,
-          {
-            method: "POST",
-            body: JSON.stringify({ key: "LINDA_TASK_ID", value: nextTask.id }),
-          }
+        nextTask.providerMeta.gitlabScheduleId = await this.createSchedule(
+          repo,
+          nextTask.id,
+          scheduleBody
         );
       }
     } else if (existingScheduleId) {
@@ -871,9 +934,7 @@ export class GitLabCIProvider implements SchedulerProvider {
 
     await this.commitChanges(
       repo,
-      prevTask
-        ? `chore(linda): update task ${nextTask.id}`
-        : `feat(linda): create task ${nextTask.id}`,
+      buildTaskCommitMessage(nextTask, prevTask),
       [
         {
           path: `.linda/tasks/${nextTask.id}.json`,
@@ -952,16 +1013,52 @@ export class GitLabCIProvider implements SchedulerProvider {
         excludeTaskId: task.id,
       });
       if (!hasOtherBatch) {
-        const config = await readWorkspaceConfig(this, repo);
+        // Deleting a task must work even if config.json is unreadable
+        const config = await readWorkspaceConfig(this, repo).catch(
+          () => DEFAULT_CONFIG
+        );
         await this.ensureBatchCollectorSchedule(repo, config, {
           createIfMissing: false,
           active: false,
         }).catch(() => {});
       }
     }
-    await this.commitChanges(repo, `chore(linda): delete task ${task.id}`, [
+    await this.commitChanges(repo, buildTaskDeleteMessage(task), [
       { path: `.linda/tasks/${task.id}.json`, content: null, exists: true },
     ]);
+  }
+
+  async listTaskCommits(
+    repo: RepoDescriptor,
+    range: { since: string; until: string }
+  ): Promise<TaskCommit[]> {
+    const pages = await this.fetchPaginatedPages<
+      Array<{
+        id: string;
+        message: string;
+        author_name?: string;
+        committed_date?: string;
+        created_at?: string;
+        web_url?: string;
+      }>
+    >((page) => {
+      const query = new URLSearchParams({
+        path: ".linda/tasks",
+        ref_name: repo.defaultBranch || "main",
+        since: range.since,
+        until: range.until,
+        per_page: "100",
+        page: String(page),
+      });
+      return `/projects/${this.projectId(repo)}/repository/commits?${query.toString()}`;
+    });
+    return pages.flat().map((c) => ({
+      sha: c.id,
+      message: c.message,
+      author: c.author_name || "",
+      date: c.committed_date || c.created_at || "",
+      webUrl: c.web_url || `${repo.webUrl}/-/commit/${c.id}`,
+    }));
   }
 
   async triggerTaskNow(
@@ -1047,6 +1144,38 @@ export class GitLabCIProvider implements SchedulerProvider {
     );
 
     return results;
+  }
+
+  async isRepoPrivate(repo: RepoDescriptor): Promise<boolean> {
+    return (await this.getProjectById(repo.projectId ?? repo.fullName)).private;
+  }
+
+  async listMatchingRunners(
+    repo: RepoDescriptor,
+    labels: string[]
+  ): Promise<CiRunnerStatus[]> {
+    // GitLab returns only runners that carry every tag in tag_list
+    const tagList = labels.map(encodeURIComponent).join(",");
+    const pages = await this.fetchPaginatedPages<
+      Array<{
+        id: number;
+        description?: string | null;
+        name?: string | null;
+        status?: string;
+        paused?: boolean;
+        job_execution_status?: string;
+      }>
+    >(
+      (page) =>
+        `/projects/${this.projectId(repo)}/runners?tag_list=${tagList}&paused=false&per_page=100&page=${page}`
+    );
+    return pages
+      .flatMap((data) => data || [])
+      .map((runner) => ({
+        name: runner.description || runner.name || `#${runner.id}`,
+        online: runner.status === "online",
+        busy: runner.job_execution_status === "active",
+      }));
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {

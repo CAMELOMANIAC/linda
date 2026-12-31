@@ -99,10 +99,10 @@ export function ModelSelector({
   const resolvedPlaceholder =
     manualInputPlaceholder ??
     (provider === "gemini"
-      ? "예: gemini-2.5-pro"
+      ? "예: gemini-3.8-flash"
       : provider === "openai"
-        ? "예: gpt-4.1"
-        : "예: claude-sonnet-4-5");
+        ? "예: gpt-6.1-terra"
+        : "예: claude-sonnet-5-6");
 
   const showManualInput =
     manualMode === "single"
@@ -166,7 +166,7 @@ export function ModelSelector({
               required={requiredManualInput}
               value={modelId}
               onChange={(e) => onModelIdChange(e.target.value)}
-              placeholder={manualInputPlaceholder ?? "모델 ID (예: gemini-2.5-pro)"}
+              placeholder={manualInputPlaceholder ?? "모델 ID (예: gemini-3.8-flash)"}
               className="sm:col-span-2 rounded-lg border linda-border linda-panel px-3 py-2 text-xs font-mono outline-none focus:border-indigo-500"
             />
           </div>
@@ -174,7 +174,7 @@ export function ModelSelector({
           <div>
             <label className="block text-[11px] linda-muted mb-1">
               {provider === "custom"
-                ? "커스텀 모델 ID (예: anthropic/claude-sonnet-4, qwen2.5-72b)"
+                ? "커스텀 모델 ID (예: anthropic/claude-sonnet-5.6, qwen2.5-72b)"
                 : `${provider} 모델 ID 직접 입력`}
             </label>
             <input

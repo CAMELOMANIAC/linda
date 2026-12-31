@@ -84,15 +84,39 @@ export async function readDirectoryFilesViaRest(
   return files.filter((entry): entry is DirectoryFileEntry => entry !== null);
 }
 
+/**
+ * Thrown when `.linda/config.json` exists but cannot be used. Callers must not
+ * substitute defaults and write them back, or the user's settings are lost.
+ */
+export class WorkspaceConfigError extends Error {
+  constructor(detail: string) {
+    super(
+      `.linda/config.json을 읽을 수 없어 기존 설정을 보호하기 위해 저장을 중단했습니다. 저장소에서 파일을 직접 수정한 뒤 다시 시도하세요. (${detail})`
+    );
+    this.name = "WorkspaceConfigError";
+  }
+}
+
+/** Returns defaults only when the file is missing or empty; throws when it is invalid. */
 export function parseWorkspaceConfig(
   rawContent: string | null | undefined
 ): LindaConfig {
-  if (!rawContent) return DEFAULT_CONFIG;
+  if (!rawContent?.trim()) return DEFAULT_CONFIG;
+  let json: unknown;
   try {
-    return LindaConfigSchema.parse(JSON.parse(rawContent));
+    json = JSON.parse(rawContent);
   } catch {
-    return DEFAULT_CONFIG;
+    throw new WorkspaceConfigError("JSON 형식이 올바르지 않습니다.");
   }
+  const parsed = LindaConfigSchema.safeParse(json);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const field = issue?.path.join(".");
+    throw new WorkspaceConfigError(
+      `${field ? `${field}: ` : ""}${issue?.message || "설정 형식이 올바르지 않습니다."}`
+    );
+  }
+  return parsed.data;
 }
 
 export async function readWorkspaceConfig(

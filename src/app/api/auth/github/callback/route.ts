@@ -1,12 +1,17 @@
 import { NextResponse } from "next/server";
+import { startSession } from "@/lib/login-workspace";
 import { GitHubActionsProvider } from "@/lib/providers/github";
-import { consumeOAuthState, setSession } from "@/lib/session";
+import { consumeOAuthState } from "@/lib/session";
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
   const expectedState = await consumeOAuthState();
+
+  if (state && state === expectedState && url.searchParams.has("error")) {
+    return NextResponse.redirect(new URL("/?error=access_denied", url.origin));
+  }
 
   if (!code || !state || !expectedState || state !== expectedState) {
     return NextResponse.redirect(new URL("/?error=invalid_oauth_state", url.origin));
@@ -47,17 +52,14 @@ export async function GET(request: Request) {
       accessToken: tokenJson.access_token,
     });
     const user = await provider.getCurrentUser();
-    const repo = await provider.findOrCreateWorkspaceRepo();
-    await provider.ensureInitialized(repo, "Asia/Seoul");
-
-    await setSession({
-      provider: "github",
-      authType: "oauth",
+    const session = {
+      provider: "github" as const,
+      authType: "oauth" as const,
       accessToken: tokenJson.access_token,
       user,
-      repo,
       createdAt: new Date().toISOString(),
-    });
+    };
+    await startSession(session, provider);
 
     return NextResponse.redirect(new URL("/", url.origin));
   } catch (err) {

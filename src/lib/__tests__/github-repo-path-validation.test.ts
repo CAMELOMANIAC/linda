@@ -18,6 +18,8 @@ const { getSessionMock, setSessionMock } = vi.hoisted(() => ({
 vi.mock("@/lib/session", () => ({
   getSession: getSessionMock,
   setSession: setSessionMock,
+  getRememberedWorkspace: async () => null,
+  rememberWorkspace: async () => {},
   toPublicSession: (s: LindaSession) => ({
     provider: s.provider,
     authType: s.authType,
@@ -395,7 +397,7 @@ describe("API route validation: POST /api/auth/github-pat & POST /api/workspace/
 
     const res = await workspaceSelectPost(req);
     expect(res.status).toBe(200);
-    expect(requestedUrls).toEqual([
+    expect([...new Set(requestedUrls)]).toEqual([
       "https://api.github.com/repos/testuser/other-repo",
       "https://api.github.com/repos/testuser/other-repo/contents/.linda/config.json?ref=main",
     ]);

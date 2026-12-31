@@ -5,7 +5,8 @@ import {
   INVALID_GITHUB_REPO_ERROR,
   isValidGitHubRepoFullName,
 } from "@/lib/repo-path";
-import { setSession, toPublicSession } from "@/lib/session";
+import { startSession } from "@/lib/login-workspace";
+import { toPublicSession } from "@/lib/session";
 
 const BodySchema = z.object({
   token: z.string().min(8, "유효한 GitHub Personal Access Token을 입력하세요."),
@@ -81,22 +82,19 @@ export async function POST(request: Request) {
     });
     await provider.verifyPatScopes();
     const user = await provider.getCurrentUser();
-    const repo = parsed.data.repoFullName?.trim()
+    const requestedRepo = parsed.data.repoFullName?.trim()
       ? await provider.getRepoByFullName(parsed.data.repoFullName.trim())
-      : await provider.findOrCreateWorkspaceRepo();
-
-    await provider.ensureInitialized(repo, "Asia/Seoul");
+      : undefined;
 
     const session = {
       provider: "github" as const,
       authType: "pat" as const,
       accessToken: token,
       user,
-      repo,
       createdAt: new Date().toISOString(),
     };
-    await setSession(session);
-    return NextResponse.json(toPublicSession(session));
+    const started = await startSession(session, provider, requestedRepo);
+    return NextResponse.json(toPublicSession(started));
   } catch (err) {
     const mapped = formatGitHubPatError(err);
     return NextResponse.json({ error: mapped.message }, { status: mapped.status });

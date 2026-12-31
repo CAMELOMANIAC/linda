@@ -18,10 +18,10 @@ describe("model-selection helpers", () => {
     });
 
     it("returns false for mismatched provider/modelId, unknown models, and custom provider", () => {
-      expect(isCatalogModel("openai", "gemini-2.5-flash")).toBe(false);
+      expect(isCatalogModel("openai", "gemini-3.5-flash-lite")).toBe(false);
       expect(isCatalogModel("gemini", "gemini-99-ultra")).toBe(false);
       expect(isCatalogModel("anthropic", "")).toBe(false);
-      expect(isCatalogModel("custom", "gemini-2.5-flash")).toBe(false);
+      expect(isCatalogModel("custom", "gemini-3.5-flash-lite")).toBe(false);
       expect(isCatalogModel("custom", "qwen2.5-72b")).toBe(false);
     });
   });
@@ -30,7 +30,7 @@ describe("model-selection helpers", () => {
     it("includes badge with em-dash when badge is present", () => {
       const preset: ModelPreset = {
         provider: "gemini",
-        modelId: "gemini-2.5-flash",
+        modelId: "gemini-3.5-flash-lite",
         label: "Gemini 2.5 Flash",
         supportsWebSearch: true,
         secretName: "GEMINI_API_KEY",
@@ -44,7 +44,7 @@ describe("model-selection helpers", () => {
     it("omits badge separator when badge is absent", () => {
       const preset: ModelPreset = {
         provider: "openai",
-        modelId: "gpt-4.1",
+        modelId: "gpt-6.1-terra",
         label: "GPT-4.1",
         supportsWebSearch: true,
         secretName: "OPENAI_API_KEY",
@@ -72,20 +72,20 @@ describe("model-selection helpers", () => {
       expect(
         encodeModelSelection({
           provider: "gemini",
-          modelId: "gemini-2.5-flash",
+          modelId: "gemini-3.5-flash-lite",
           isManual: false,
           manualMode: "per-provider",
         })
-      ).toBe("gemini::gemini-2.5-flash");
+      ).toBe("gemini::gemini-3.5-flash-lite");
 
       expect(
         encodeModelSelection({
           provider: "anthropic",
-          modelId: "claude-sonnet-4-5",
+          modelId: "claude-sonnet-5-6",
           isManual: false,
           manualMode: "single",
         })
-      ).toBe("anthropic::claude-sonnet-4-5");
+      ).toBe("anthropic::claude-sonnet-5-6");
     });
 
     it("encodes custom endpoints in per-provider mode", () => {
@@ -116,7 +116,7 @@ describe("model-selection helpers", () => {
       expect(
         encodeModelSelection({
           provider: "openai",
-          modelId: "gpt-4.1",
+          modelId: "gpt-6.1-terra",
           isManual: true,
           manualMode: "per-provider",
         })
@@ -136,7 +136,7 @@ describe("model-selection helpers", () => {
       expect(
         encodeModelSelection({
           provider: "gemini",
-          modelId: "gemini-2.5-flash",
+          modelId: "gemini-3.5-flash-lite",
           isManual: true,
           manualMode: "single",
         })
@@ -196,10 +196,10 @@ describe("model-selection helpers", () => {
     });
 
     it("parses catalog selections including model IDs containing ::", () => {
-      expect(parseModelSelection("gemini::gemini-2.5-flash")).toEqual({
+      expect(parseModelSelection("gemini::gemini-3.5-flash-lite")).toEqual({
         kind: "catalog",
         provider: "gemini",
-        modelId: "gemini-2.5-flash",
+        modelId: "gemini-3.5-flash-lite",
       });
       expect(parseModelSelection("openai::ft::custom-model")).toEqual({
         kind: "catalog",
@@ -212,7 +212,7 @@ describe("model-selection helpers", () => {
       expect(parseModelSelection("")).toBeNull();
       expect(parseModelSelection("custom::")).toBeNull();
       expect(parseModelSelection("manual::unknown")).toBeNull();
-      expect(parseModelSelection("unknown::gpt-4.1")).toBeNull();
+      expect(parseModelSelection("unknown::gpt-6.1-terra")).toBeNull();
       expect(parseModelSelection("gemini::")).toBeNull();
       expect(parseModelSelection("no-separator")).toBeNull();
       expect(parseModelSelection("__manual__")).toBeNull();
@@ -222,14 +222,14 @@ describe("model-selection helpers", () => {
     it("round-trips encoded values cleanly", () => {
       const encodedCatalog = encodeModelSelection({
         provider: "openai",
-        modelId: "o4-mini",
+        modelId: "gpt-6-luna",
         isManual: false,
         manualMode: "per-provider",
       });
       expect(parseModelSelection(encodedCatalog)).toEqual({
         kind: "catalog",
         provider: "openai",
-        modelId: "o4-mini",
+        modelId: "gpt-6-luna",
       });
 
       const encodedCustom = encodeModelSelection({

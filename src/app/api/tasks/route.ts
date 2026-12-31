@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
-import { LATEST_RUNNER_VERSION } from "@/lib/constants";
+import { DEFAULT_CONFIG, LATEST_RUNNER_VERSION } from "@/lib/constants";
 import { createProviderFromSession } from "@/lib/providers/factory";
 import {
   loadAllTasks,
   readWorkspaceConfig,
+  WorkspaceConfigError,
 } from "@/lib/providers/workspace-store";
 import { LindaTaskSchema, slugifyTaskId } from "@/lib/schemas";
 import { getSession } from "@/lib/session";
@@ -19,8 +20,13 @@ export async function GET() {
   }
   try {
     const provider = createProviderFromSession(session);
+    let configError: string | null = null;
     const [config, loadedTasks] = await Promise.all([
-      readWorkspaceConfig(provider, session.repo),
+      readWorkspaceConfig(provider, session.repo).catch((err) => {
+        if (!(err instanceof WorkspaceConfigError)) throw err;
+        configError = err.message;
+        return DEFAULT_CONFIG;
+      }),
       loadAllTasks(provider, session.repo),
     ]);
 
@@ -29,6 +35,7 @@ export async function GET() {
 
     return NextResponse.json({
       config,
+      configError,
       tasks,
       latestRunnerVersion: LATEST_RUNNER_VERSION,
     });
@@ -77,7 +84,7 @@ export async function POST(request: Request) {
     }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "작업 생성 실패" },
-      { status: 500 }
+      { status: err instanceof WorkspaceConfigError ? 409 : 500 }
     );
   }
 }

@@ -13,7 +13,27 @@
 - **해결**: 일반 AI 작업의 `postActions`(`create_issue`, 첫 `# 제목` 파싱·중복 `skip`/`comment`/`allow`·`<!-- linda:no-issue -->` 스킵)와 독립 `coding_agent` 작업(Claude Code / Codex CLI / Gemini CLI, PATH 우선→`npx` 폴백, 임시 폴더 강제 정리, 소프트 타임아웃, 기본 브랜치 직접 푸시 차단, Draft PR/MR + `Closes #N` 자동 연결, 연결 이슈 코멘트) 구현 및 워크플로 권한/타임아웃 자동 확장 완료.
 
 ### [x] UX-01. 캘린더 뷰 개편 (`일` 뷰 → `월` 뷰 전환)
-- **해결**: `주 · 월 · 목록` 3탭으로 개편하고 `MonthGrid`를 추가. 날짜 클릭 시 해당 주의 `주` 뷰 이동, 셀 `+` 버튼으로 새 작업 추가, 월 경계 포함 로그 조회(`/api/logs?months=...`) 연동 완료.
+- **해결**: `주 · 월 · 목록` 3탭으로 개편하고 `MonthGrid`를 추가. 날짜 클릭 시 해당 주의 `주` 뷰 이동, 셀 `+` 버튼으로 새 작업 추가, 월 경계 포함 로그 조회(`/api/logs?months=...`) 연동 완료. 이후 `MonthGrid`는 `UX-05`의 스티커 캘린더로 대체됨.
+
+### [~] UX-05. 스티커 캘린더로 프론트 전면 개편
+- **완료**: 첫 화면을 스티커 캘린더로 교체(`StickerCalendar`, `DayPanel`). 연쇄 작업은 하루에 한 묶음으로 보여 주고, 선택한 주만 크게 표시. 상단 알림 띠를 `확인할 일` 목록(`NoticeList`)으로 통합. 메뉴는 `캘린더 · 결과`, 스티커북 버튼은 오른쪽 위, 휴대폰은 하단 메뉴. 계산은 `src/lib/stickers.ts`, `src/lib/month-chips.ts`.
+- **완료**: 작업 편집 서랍을 전체 화면 `editor/StickerEditor`로 교체. 할 일, 시간, 꾸미기 순서로 입력하고 나머지는 `세부 설정`에 접음. 고른 모양은 작업 파일의 `stickerShape`에 저장(없으면 자동). 폼 계산은 `src/lib/task-draft.ts`.
+- **완료**: 겹치던 `시간표` 메뉴를 없애고 캘린더 안의 `월간 · 주간` 전환으로 합침(`CalendarPaper`, `WeekCalendar`). 주간은 스티커를 시각 순으로 놓고 빈 시간은 접음. 시각이 하나로 정해진 예정 스티커는 끌어서 옮길 수 있음. 계산은 `src/lib/week-rows.ts`.
+- **완료**: 결과 서랍과 목록을 `results/ResultsView` 한 화면으로 교체. 연쇄 작업은 실행 한 번이 한 줄이고 단계는 탭으로 전환. 이어서 묻기, 이슈·댓글, 다시 실행, 삭제 유지. 계산은 `src/lib/result-flows.ts`.
+- **완료**: 사이드바 작업 목록을 `StickerBook`으로 교체(실행, 켜고 끄기, 꺼진 작업 보기). 별도 화면이 아니라 오른쪽을 덮는 모달로 열림.
+- **완료**: 첫 화면(`StartScreen`)과 처음 시작하기를 `저장소 연결 · AI 키 등록 · 첫 스티커 붙이기` 3단계로 교체(`WorkspaceScreen`, `FirstSetup`). 로그인만으로 저장소를 만들지 않고 내 저장소와 팀 저장소 중에서 고르며, 마지막에 쓴 저장소를 기억해 다음부터 바로 엶(`src/lib/login-workspace.ts`). 린다 파일이 없는 저장소는 확인을 받은 뒤에만 파일을 추가.
+- **완료**: 이어지는 작업을 스티커 아래 실로 이은 작은 스티커로 표시(월간·주간, `src/lib/sticker-thread.ts`)하고, 하루 상세와 스티커북 목록도 실로 이음(`ThreadList`). 이어지는 작업도 모양과 색을 고를 수 있음.
+- **완료**: 다른 날의 결과를 읽는 관계(`@작업ID`, `@작업ID:7d`)를 가는 점선 실로 표시(`ReadThreads`, 계산은 `src/lib/read-links.ts`). 얽혀 보이지 않도록 선택한 스티커와 이어진 실만 그림.
+- **완료**: 스티커북의 스티커를 캘린더로 끌어다 놓거나 `붙이기`를 눌러 하나 더 붙임(`StickDrag`, `StickDialog`, 계산은 `src/lib/sticker-copy.ts`). 원본과 별개인 복사본이며, 날짜·시각·반복을 확인한 뒤 저장. 이어진 작업은 묶음째 커밋 하나로 저장(`POST /api/tasks/bulk`, `createTasks`). 한 번만 붙인 복사본은 `copiedFrom`으로 원본 카드 아래에 모음.
+- **남은 과제**: 설정 화면. 예약 없이 보관하는 템플릿, 끌면서 다음 달로 넘기기, 끝난 복사본의 워크플로 파일 정리.
+
+### [x] FEAT-16. 최근 며칠의 결과 모아 읽기
+- **완료**: 프롬프트의 `@작업ID`는 최신 결과 하나, `@작업ID:7d`는 최근 7일의 성공한 결과를 모두 읽음(1~99일, 최대 50개). 편집 화면의 참조 목록에서 기간을 고름(`src/lib/mentions.ts`). 길이는 결과끼리 고르게 나누며, 코딩 에이전트는 명령 인자 한도(128KB) 때문에 더 적게 읽음. 러너 0.10.0 필요.
+
+### [~] FEAT-15. 바뀐 점 요약 (팀 활동)
+- **완료**: 요약을 켠 작업(`LindaTask.changeSummary`, 기본 꺼짐)은 실행마다 AI가 지난 결과와 비교해 바뀐 점을 최대 3줄로 남기고(`LogEntry.changes`, 답변 끝의 `<linda_changes>` 블록을 러너가 분리), 캘린더 아래 `바뀐 점` 목록(내용이 없으면 숨김)과 스티커 상세에 표시. 작업 저장 커밋 메시지에 바뀐 항목(`Linda-Task`, `Linda-Change`)을 남겨 누가 무엇을 바꿨는지 함께 표시(`src/lib/task-commits.ts`). 직접 실행한 사람 기록(`LogEntry.runBy`). 작업 편집기에 `제품 바뀐 점 요약` 템플릿 추가(요약 켜짐). 러너 0.9.0 필요.
+- **원칙**: 커밋·실행 목록을 그대로 나열하지 않고, 팀원별 실행 횟수나 순위는 표시하지 않음. 프롬프트 본문은 커밋 메시지에 남기지 않음.
+- **남은 과제**: 지난 방문 이후 새 소식 표시.
 
 ### [ ] FEAT-11. Git 스냅샷 기반 정밀 변경 감지 (`url_diff` 모니터링)
 - **우선순위**: 1순위 (공통 기반 `FEAT-04`·`FEAT-06` 직후)
@@ -45,7 +65,7 @@
   - 멀티 모델 연쇄 프리셋 템플릿: `Step 1 수집(웹 검색)` → `Step 2 비판적 감사/Red-Team(@step1)` → `Step 3 최종 종합(@step1, @step2)` 3개 작업을 한 번에 생성(비긴급 Step 2·3은 Batch API 50% 절감 혼합 가능).
   - 통합 결과 뷰어(`chainRunId`): 같은 연쇄 실행으로 묶인 `after_task` 결과(코딩 에이전트 연쇄 포함)를 단일 뷰어 내 탭(`최종 결론 | 1단계 | 2단계`)으로 비교.
   - 실패 복구: 중간 단계 실패 시 `onMissingMention: "fail"` 기본 적용 및 실패 단계부터 재실행 안내.
-  - 캘린더 정체성 유지를 위해 별도 온디맨드 수동 실행 사이드바 확장은 지양하고, 기존 스케줄/`after_task` 워크플로우와 `TaskEditorDrawer` 복잡도 관리에 집중.
+  - 캘린더 정체성 유지를 위해 별도 온디맨드 수동 실행 사이드바 확장은 지양하고, 기존 스케줄/`after_task` 워크플로우와 `StickerEditor` 복잡도 관리에 집중.
 
 ### [ ] FEAT-14. 자기 회고형 프롬프트 & Prompt Tuning PR (Self-Tuning Prompt Loop)
 - **핵심 가치**: 결과 뷰어(`OutputViewerDrawer`)에서 남긴 짧은 피드백을 `.linda/feedback/{task-id}.jsonl`에 축적하고, 일정 건수 이상 쌓이면 러너가 `.linda/tasks/{task-id}.json`의 프롬프트 개선안과 변경 근거를 **Draft PR/MR**로 자동 제안해 "돌릴수록 똑똑해지는 GitOps 하네스" 구현.
@@ -82,6 +102,7 @@
 
 ### [ ] UX-02. 초기 진입 장벽 완화 및 타겟 포지셔닝 명확화
 - **문제**: 시작을 위해 GitHub/GitLab 계정 + PAT(`repo`, `workflow`) + AI API 키 종량제 + Private 저장소 개념을 모두 거쳐야 함. 비개발자에게는 허들이 높고, 개발자에게는 기존 cron/Actions/n8n 대비 명확한 차별점이 필요.
+- **진행**: 첫 화면과 시작 단계에서 전문 용어와 필수 입력을 줄임(`UX-05`). 이미 스티커가 있는 팀 저장소에 들어온 사람에게는 키를 묻지 않음.
 
 ### [~] FEAT-02. 컨텍스트 입력 소스 확장
 - **현황**: `git_items`(GitHub/GitLab Issues & PR/MR)는 추가 완료(`f09057a`).
@@ -90,8 +111,9 @@
   - `URL` 소스의 SPA/로그인 필요 페이지/봇 차단 사이트 한계 보완(헤드리스 추출 또는 인증 헤더 지원).
   - 온보딩 프리셋(`일일 업무 회고 요약`)이 실제 연결된 컨텍스트 기반으로 동작하도록 개선.
 
-### [ ] UX-03. 주간 시간표 밀집 및 비동기 실행(지연/Batch) 표현 개선
+### [x] UX-03. 주간 시간표 밀집 및 비동기 실행(지연/Batch) 표현 개선
 - **문제**: 자동화 작업은 오전 8~9시·오후 5~6시에 몰리고 실제 실행은 10~30초인데 `durationMinutes`(기본 30분) 높이 카드로 그려져 작업이 늘어나면 겹침. GitHub Actions `schedule` 지연(5~30분) 및 Batch API 비동기 완료 시점과도 메타포가 어긋남.
+- **현황**: 기본 화면이 시각 대신 날짜 단위의 스티커 캘린더(`UX-05`)로 바뀌어 첫 화면의 밀집은 해소. `시간표`는 캘린더의 주간 보기로 바꿔, 시각마다 칸을 나누고 연쇄 작업을 스티커 하나로 묶어 겹치지 않음. 지연·배치는 실제 시작 시각과 `배치 대기` 상태로 표시.
 
 ### [~] FEAT-03. 반복 실행 중복 방지(기억) 및 결과 탐색 고도화
 - **현황**: 인박스 검색, 작업별 히스토리 탐색, 월간 비용 대시보드·예산 상한 가드레일은 추가 완료(`f09057a`).
@@ -105,8 +127,12 @@
 
 워크플로우 파일이 `# Managed by Linda — DO NOT EDIT MANUALLY`로 덮어써지므로, 실무 요구사항을 UI/스키마로 흡수해 수동 편집 이탈을 줄여야 하는 항목들입니다.
 
-### [ ] CI-01. 사내망·셀프호스티드 CI 러너 설정 지원
-- GitHub Actions `runs-on`, `timeout-minutes` 및 GitLab CI `image`, Runner `tags`, `HTTP_PROXY` / `NODE_EXTRA_CA_CERTS` 설정 UI 및 생성기 반영.
+### [~] CI-01. 사내망·셀프호스티드 CI 러너 설정 지원
+- **완료**: 워크스페이스 기본 러너 지정(`config.json`의 `ciRunner` → GitHub `runs-on` 라벨 / GitLab `tags`), 비공개 저장소 제한, 러너 상태 확인, 10분 이상 대기 경고.
+- **남은 과제**:
+  - 작업별 러너 지정 (GitLab은 공용 `.gitlab-ci.yml`을 러너 조합별로 나누고 작업 저장·삭제 시 재생성 필요).
+  - GitHub `timeout-minutes`, 러너 그룹, GitLab `image`, `HTTP_PROXY` / `NODE_EXTRA_CA_CERTS` 설정.
+  - Windows 러너 지원, 사내 AI 주소 허용, GitLab 밀린 실행의 중복 방지(`resource_group`).
 
 ### [ ] CI-02. 시간 스케줄 외 이벤트 트리거 지원
 - Cron·단발·`after_task` 외에 `push`, `pull_request`, `issues`, `repository_dispatch` 등 이벤트 기반 트리거 지원.
@@ -115,7 +141,7 @@
 - `pnpm audit`, 테스트 실행, `gh` CLI 조회 등 전처리·후처리 커스텀 스텝을 워크플로우에 안전하게 선언할 수 있는 구조.
 
 ### [ ] UX-04. 스키마·러너에 구현된 세부 옵션의 UI 노출
-- **위치**: `src/components/calendar/TaskEditorDrawer.tsx`
+- **위치**: `src/components/calendar/editor/`
 - **내용**:
   - 작업별 웹훅 채널 분리(`notifications.overrideWebhookSecretName`) 및 성공/실패 개별 알림(`onSuccess`, `onFailure`) UI 노출 (현재 저장 시 `true`로 덮어쓰는 문제 해결).
   - `mentionOptions`(`onMissingMention`, `maxCharsPerMention`), `RSS/URL`의 `maxItems`·`label`, `git_commits`의 `maxDiffChars` 조절 UI 노출.
@@ -181,3 +207,9 @@
 
 ### [x] 보안 강화 & 페이지네이션 (`SEC-01`, `SEC-02`, `BUG-02`)
 - 프로덕션 `LINDA_SESSION_SECRET` 폴백 차단, `LINDA_BLOCK_PRIVATE_URLS=true` 옵트인 SSRF 가드(`src/lib/url-guard.ts`), GitHub `Link` 및 GitLab `x-next-page` 기반 저장소·시크릿 페이지네이션 적용.
+
+
+### [x] 종료된 모델 교체 · 설정 덮어쓰기 방지 · 배치 결과 유실 방지
+- 기본 모델 목록을 현행 모델로 교체하고, `temperature`를 받지 않는 모델에는 보내지 않도록 변경(`src/lib/constants.ts`, 러너 v0.8.1).
+- `.linda/config.json`이 유효하지 않으면 기본값으로 대체해 저장하지 않고 409로 중단하며, 화면에 원인을 표시.
+- 배치 조회의 일시 오류(429·5xx·인증·네트워크)는 대기 상태로 유지하고, 48시간 만료 판정은 결과 조회 이후에 수행.

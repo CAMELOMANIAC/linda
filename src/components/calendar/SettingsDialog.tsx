@@ -1,5 +1,6 @@
 "use client";
 
+import { selectWorkspace } from "@/lib/client-workspace";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -23,7 +24,13 @@ import {
   validateWebhookUrl,
   verifySecret,
 } from "@/lib/client-secrets";
+import { CiRunnerSettings } from "@/components/calendar/CiRunnerSettings";
 import { ModelSelector } from "@/components/shared/ModelSelector";
+import {
+  countRunnerAuthTasks,
+  parseRunnerLabels,
+  validateCiRunner,
+} from "@/lib/ci-runner";
 import {
   STANDARD_SECRETS,
   TIMEZONE_OPTIONS,
@@ -32,7 +39,13 @@ import { syncGitTokenSecret } from "@/lib/git-token-sync";
 import { isCatalogModel } from "@/lib/model-selection";
 import { formatUsd, summarizeMonthlyUsage } from "@/lib/pricing";
 import type { RepoDescriptor } from "@/lib/providers/types";
-import type { AiProvider, LindaConfig, LogEntry } from "@/lib/schemas";
+import type {
+  AiProvider,
+  CiRunnerConfig,
+  LindaConfig,
+  LindaTask,
+  LogEntry,
+} from "@/lib/schemas";
 import type { PublicSession } from "@/lib/session";
 
 type SettingsTab = "secrets" | "endpoints" | "general" | "workspace";
@@ -46,6 +59,7 @@ interface SettingsDialogProps {
   onSecretNamesChange: (names: string[]) => void;
   latestRunnerVersion: string;
   logs: LogEntry[];
+  tasks: LindaTask[];
   onClose: () => void;
   onConfigUpdated: (config: LindaConfig) => void;
   onRunnerUpdate: () => Promise<void>;
@@ -62,6 +76,7 @@ export function SettingsDialog({
   onSecretNamesChange,
   latestRunnerVersion,
   logs,
+  tasks,
   onClose,
   onConfigUpdated,
   onRunnerUpdate,
@@ -103,6 +118,12 @@ export function SettingsDialog({
   const [batchInterval, setBatchInterval] = useState<15 | 30 | 60>(
     config.batchCollector?.intervalMinutes || 30
   );
+  const [ciRunnerMode, setCiRunnerMode] = useState<CiRunnerConfig["mode"]>(
+    config.ciRunner.mode
+  );
+  const [ciRunnerLabels, setCiRunnerLabels] = useState(
+    config.ciRunner.labels.join(", ")
+  );
   const [monthlyLimitInput, setMonthlyLimitInput] = useState<string>(
     config.budget?.monthlyLimitUsd != null
       ? String(config.budget.monthlyLimitUsd)
@@ -120,6 +141,8 @@ export function SettingsDialog({
   const [repos, setRepos] = useState<RepoDescriptor[]>([]);
   const [loadingRepos, setLoadingRepos] = useState(false);
   const [reposError, setReposError] = useState<string | null>(null);
+  /** Holds no Linda files yet; a second click adds them and switches. */
+  const [unpreparedRepo, setUnpreparedRepo] = useState<string | null>(null);
   const [switchingRepo, setSwitchingRepo] = useState<string | null>(null);
   const [updatingRunner, setUpdatingRunner] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -193,6 +216,8 @@ export function SettingsDialog({
       setTimezone(config.timezone);
       setWebhookFormat(config.notifications.defaultWebhookFormat);
       setBatchInterval(config.batchCollector?.intervalMinutes || 30);
+      setCiRunnerMode(config.ciRunner.mode);
+      setCiRunnerLabels(config.ciRunner.labels.join(", "));
       setMonthlyLimitInput(
         config.budget?.monthlyLimitUsd != null
           ? String(config.budget.monthlyLimitUsd)
@@ -378,12 +403,14 @@ export function SettingsDialog({
   const switchRepo = async (repo: RepoDescriptor) => {
     setSwitchingRepo(repo.fullName);
     try {
-      const res = await fetch("/api/workspace/select", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(repo),
-      });
-      if (!res.ok) throw new Error("저장소 전환 실패");
+      const result = await selectWorkspace(
+        repo,
+        unpreparedRepo === repo.fullName
+      );
+      if (result === "not_initialized") {
+        setUnpreparedRepo(repo.fullName);
+        return;
+      }
       onToast("success", `${repo.fullName} 워크스페이스로 전환했습니다.`);
       onClose();
       router.refresh();
@@ -414,6 +441,12 @@ export function SettingsDialog({
       setConfirmLogout(false);
     }
   };
+
+  // Unsaved label text must not block or leak into a "default" save
+  const ciRunnerDraft: CiRunnerConfig =
+    ciRunnerMode === "custom"
+      ? { mode: "custom", labels: parseRunnerLabels(ciRunnerLabels) }
+      : { mode: "default", labels: [] };
 
   const customSecretItems = (config.customEndpoints || []).map((ep) => ({
     name: ep.apiKeySecretName,
@@ -885,9 +918,22 @@ export function SettingsDialog({
                 </p>
               </div>
 
+              <CiRunnerSettings
+                provider={session.provider}
+                mode={ciRunnerMode}
+                labelsInput={ciRunnerLabels}
+                runnerAuthTaskCount={countRunnerAuthTasks(tasks)}
+                onModeChange={setCiRunnerMode}
+                onLabelsInputChange={setCiRunnerLabels}
+              />
+
               <button
                 type="button"
-                disabled={savingConfig || !defaultModelId.trim()}
+                disabled={
+                  savingConfig ||
+                  !defaultModelId.trim() ||
+                  validateCiRunner(ciRunnerDraft) !== null
+                }
                 onClick={() =>
                   persistConfig({
                     ...config,
@@ -899,6 +945,7 @@ export function SettingsDialog({
                     batchCollector: {
                       intervalMinutes: batchInterval,
                     },
+                    ciRunner: ciRunnerDraft,
                     notifications: {
                       ...config.notifications,
                       defaultWebhookFormat: webhookFormat,
@@ -1162,6 +1209,11 @@ export function SettingsDialog({
                             </span>
                           ) : switchingRepo === r.fullName ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : unpreparedRepo === r.fullName ? (
+                            <span className="text-[11px] font-medium text-[var(--danger)]">
+                              린다 파일이 없습니다. 다시 누르면 추가하고
+                              전환합니다.
+                            </span>
                           ) : (
                             <span className="text-[11px] linda-muted">전환</span>
                           )}

@@ -14,14 +14,17 @@ import {
   generateRunnerScript,
   mergeGitAttributes,
 } from "../runner-template";
+import { buildTaskCommitMessage, buildTaskDeleteMessage, buildTasksCreateMessage } from "../task-commits";
 import type { LindaConfig, LindaTask } from "../schemas";
 import type {
   ActiveRunStatus,
+  CiRunnerStatus,
   DirectoryFileEntry,
   FileChange,
   ReadDirectoryFilesOptions,
   RepoDescriptor,
   SchedulerProvider,
+  TaskCommit,
 } from "./types";
 import {
   DIRECTORY_READ_CONCURRENCY,
@@ -463,9 +466,9 @@ export class GitHubActionsProvider implements SchedulerProvider {
     return this.toRepoDescriptor(data);
   }
 
-  async findOrCreateWorkspaceRepo(
+  async findWorkspaceRepo(
     repoName: string = DEFAULT_WORKSPACE_REPO_NAME
-  ): Promise<RepoDescriptor> {
+  ): Promise<RepoDescriptor | null> {
     const user = await this.getCurrentUser();
     const repoPath = this.repoPath(`${user.username}/${repoName}`);
     try {
@@ -479,8 +482,16 @@ export class GitHubActionsProvider implements SchedulerProvider {
       }>(`/repos/${repoPath}`);
       return this.toRepoDescriptor(data);
     } catch (err) {
-      if ((err as { status?: number }).status !== 404) throw err;
+      if ((err as { status?: number }).status === 404) return null;
+      throw err;
     }
+  }
+
+  async findOrCreateWorkspaceRepo(
+    repoName: string = DEFAULT_WORKSPACE_REPO_NAME
+  ): Promise<RepoDescriptor> {
+    const existing = await this.findWorkspaceRepo(repoName);
+    if (existing) return existing;
 
     const { data: created } = await this.request<{
       owner: { login: string };
@@ -1137,11 +1148,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
       }
     }
 
-    const message = prevTask
-      ? `chore(linda): update task ${task.id}`
-      : `feat(linda): create task ${task.id}`;
-
-    await this.commitChanges(repo, message, changes);
+    await this.commitChanges(repo, buildTaskCommitMessage(task, prevTask), changes);
 
     if (createdCollector) {
       const pendingFiles = await this.listFiles(repo, ".linda/pending-batches");
@@ -1153,6 +1160,60 @@ export class GitHubActionsProvider implements SchedulerProvider {
     }
 
     return task;
+  }
+
+  async createTasks(
+    repo: RepoDescriptor,
+    tasks: LindaTask[]
+  ): Promise<LindaTask[]> {
+    const collectorPath = ".github/workflows/linda-batch-collector.yml";
+    const usesBatch = tasks.some(
+      (t) =>
+        t.model.executionMode === "batch" && t.enabled && t.status === "active"
+    );
+    const usesWebhook = tasks.some(
+      (t) => t.notifications.overrideWebhookSecretName
+    );
+    const [config, collector] = await Promise.all([
+      readWorkspaceConfig(this, repo),
+      usesBatch || usesWebhook ? this.readFile(repo, collectorPath) : null,
+    ]);
+
+    const changes: FileChange[] = tasks.flatMap((task) => [
+      {
+        path: `.linda/tasks/${task.id}.json`,
+        content: JSON.stringify(task, null, 2) + "\n",
+      },
+      {
+        path: `.github/workflows/linda-${task.id}.yml`,
+        content: generateGitHubWorkflowYaml(task, config, tasks),
+      },
+    ]);
+
+    const createsCollector = usesBatch && !collector;
+    if (createsCollector || (usesWebhook && collector)) {
+      const content = generateGitHubBatchCollectorYaml(config, [
+        ...(await this.listTasks(repo)),
+        ...tasks,
+      ]);
+      if (content !== collector?.content) {
+        changes.push({ path: collectorPath, content });
+      }
+    }
+
+    await this.commitChanges(repo, buildTasksCreateMessage(tasks), changes);
+
+    if (createsCollector) {
+      const pending = await this.listFiles(repo, ".linda/pending-batches");
+      if (!pending.some((p) => p.endsWith(".json"))) {
+        await this.setWorkflowEnabled(
+          repo,
+          "linda-batch-collector.yml",
+          false
+        ).catch(() => {});
+      }
+    }
+    return tasks;
   }
 
   async deleteTask(repo: RepoDescriptor, task: LindaTask): Promise<void> {
@@ -1177,7 +1238,39 @@ export class GitHubActionsProvider implements SchedulerProvider {
         }
       }
     }
-    await this.commitChanges(repo, `chore(linda): delete task ${task.id}`, changes);
+    await this.commitChanges(repo, buildTaskDeleteMessage(task), changes);
+  }
+
+  async listTaskCommits(
+    repo: RepoDescriptor,
+    range: { since: string; until: string }
+  ): Promise<TaskCommit[]> {
+    const query = new URLSearchParams({
+      path: ".linda/tasks",
+      sha: repo.defaultBranch || "main",
+      since: range.since,
+      until: range.until,
+      per_page: "100",
+    });
+    const pages = await this.fetchPaginatedPages<
+      Array<{
+        sha: string;
+        html_url: string;
+        author: { login?: string } | null;
+        commit: {
+          message: string;
+          author: { name?: string; date?: string } | null;
+          committer: { date?: string } | null;
+        };
+      }>
+    >(`/repos/${this.repoPath(repo.fullName)}/commits?${query.toString()}`);
+    return pages.flat().map((c) => ({
+      sha: c.sha,
+      message: c.commit.message,
+      author: c.author?.login || c.commit.author?.name || "",
+      date: c.commit.committer?.date || c.commit.author?.date || "",
+      webUrl: c.html_url,
+    }));
   }
 
   async triggerTaskNow(
@@ -1337,6 +1430,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
           path: string;
           status: string;
           created_at: string;
+          run_started_at?: string;
           html_url: string;
         }>;
       }>(`/repos/${repoPath}/actions/runs?status=in_progress&per_page=20`).catch(
@@ -1348,6 +1442,7 @@ export class GitHubActionsProvider implements SchedulerProvider {
           path: string;
           status: string;
           created_at: string;
+          run_started_at?: string;
           html_url: string;
         }>;
       }>(`/repos/${repoPath}/actions/runs?status=queued&per_page=20`).catch(
@@ -1368,11 +1463,48 @@ export class GitHubActionsProvider implements SchedulerProvider {
         taskId: m[1],
         externalRunId: String(run.id),
         status: run.status === "in_progress" ? "in_progress" : "queued",
-        startedAt: run.created_at,
+        startedAt: run.run_started_at || run.created_at,
         webUrl: run.html_url,
       });
     }
     return results;
+  }
+
+  async isRepoPrivate(repo: RepoDescriptor): Promise<boolean> {
+    const { data } = await this.request<{
+      private: boolean;
+      visibility?: string;
+    }>(`/repos/${this.repoPath(repo.fullName)}`);
+    // "internal" repos report private: true but are readable enterprise-wide
+    return data.private && (data.visibility ?? "private") === "private";
+  }
+
+  async listMatchingRunners(
+    repo: RepoDescriptor,
+    labels: string[]
+  ): Promise<CiRunnerStatus[]> {
+    const repoPath = this.repoPath(repo.fullName);
+    const required = ["self-hosted", ...labels].map((l) => l.toLowerCase());
+    const pages = await this.fetchPaginatedPages<{
+      runners: Array<{
+        name: string;
+        status: string;
+        busy: boolean;
+        labels: Array<{ name: string }>;
+      }>;
+    }>(`/repos/${repoPath}/actions/runners?per_page=100`);
+
+    return pages
+      .flatMap((data) => data?.runners || [])
+      .filter((runner) => {
+        const names = new Set(runner.labels.map((l) => l.name.toLowerCase()));
+        return required.every((l) => names.has(l));
+      })
+      .map((runner) => ({
+        name: runner.name,
+        online: runner.status === "online",
+        busy: runner.busy,
+      }));
   }
 
   async listSecretNames(repo: RepoDescriptor): Promise<string[]> {

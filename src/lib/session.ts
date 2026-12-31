@@ -3,8 +3,10 @@ import { cookies } from "next/headers";
 import { CompactEncrypt, compactDecrypt } from "jose";
 
 export const SESSION_COOKIE_NAME = "linda_session";
+export const LAST_WORKSPACE_COOKIE_NAME = "linda_last_workspace";
 export const OAUTH_STATE_COOKIE_NAME = "linda_oauth_state";
 const SESSION_MAX_AGE = 60 * 60 * 24 * 14; // 14 days
+const LAST_WORKSPACE_MAX_AGE = 60 * 60 * 24 * 365;
 
 export interface LindaSessionRepo {
   owner: string;
@@ -31,6 +33,7 @@ export interface LindaSession {
     username: string;
     avatarUrl?: string;
   };
+  /** Missing until the user has chosen a workspace. */
   repo?: LindaSessionRepo;
   createdAt: string;
 }
@@ -292,6 +295,39 @@ export async function setSession(session: LindaSession): Promise<void> {
 export async function clearSession(): Promise<void> {
   const cookieStore = await cookies();
   cookieStore.delete(SESSION_COOKIE_NAME);
+}
+
+type WorkspaceOwner = Pick<LindaSession, "provider" | "baseUrl" | "user">;
+
+function getOwnerKey({ provider, baseUrl, user }: WorkspaceOwner): string {
+  return [provider, baseUrl ?? "", user.id].join("|");
+}
+
+/** Survives logout, so the same person returns to the same team workspace. */
+export async function rememberWorkspace(session: LindaSession): Promise<void> {
+  if (!session.repo || session.provider === "demo") return;
+  const token = await encryptPayload({
+    owner: getOwnerKey(session),
+    repo: session.repo,
+  });
+  (await cookies()).set(LAST_WORKSPACE_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: LAST_WORKSPACE_MAX_AGE,
+  });
+}
+
+export async function getRememberedWorkspace(
+  owner: WorkspaceOwner
+): Promise<LindaSessionRepo | null> {
+  const raw = (await cookies()).get(LAST_WORKSPACE_COOKIE_NAME)?.value;
+  if (!raw) return null;
+  const saved = await decryptPayload<{ owner: string; repo: LindaSessionRepo }>(
+    raw
+  );
+  return saved?.owner === getOwnerKey(owner) ? saved.repo : null;
 }
 
 export async function setOAuthState(state: string): Promise<void> {

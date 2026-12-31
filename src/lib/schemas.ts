@@ -3,6 +3,7 @@ import { z } from "zod";
 
 export const TASK_ID_REGEX = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
 export const SECRET_NAME_REGEX = /^[A-Z][A-Z0-9_]{0,63}$/;
+export const RUNNER_LABEL_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,49}$/;
 export const TIMEZONE_REGEX = /^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+)*$/;
 export const CRON_5_FIELD_REGEX =
   /^[0-9*,/-]+ [0-9*,/-]+ [0-9*,/-]+ [0-9*,/A-Z-]+ [0-9*,/A-Z-]+$/;
@@ -420,12 +421,24 @@ export const CreatedPrRecordSchema = z.object({
 });
 export type CreatedPrRecord = z.infer<typeof CreatedPrRecordSchema>;
 
+export const STICKER_SHAPES = [
+  "sun",
+  "flower",
+  "oval",
+  "ticket",
+  "arch",
+  "pill",
+] as const;
+export type StickerShape = (typeof STICKER_SHAPES)[number];
+
 export const LindaTaskSchema = z
   .object({
     id: z.string().regex(TASK_ID_REGEX, "작업 ID는 소문자, 숫자, 하이픈(3~50자)만 사용할 수 있습니다."),
     title: z.string().min(1, "작업 제목을 입력하세요.").max(100),
     kind: TaskKindSchema.default("ai"),
     color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#6366f1"),
+    // Unset (or unknown to this version): picked automatically from the task id
+    stickerShape: z.enum(STICKER_SHAPES).optional().catch(undefined),
     enabled: z.boolean().default(true),
     status: z.enum(["active", "paused", "completed"]).default("active"),
     trigger: TaskTriggerSchema,
@@ -444,6 +457,10 @@ export const LindaTaskSchema = z
       onSuccess: true,
       onFailure: true,
     }),
+    // Opt-in: asks the AI what changed since the last result
+    changeSummary: z.boolean().optional(),
+    // The sticker that this one was copied from in the sticker book
+    copiedFrom: z.string().regex(TASK_ID_REGEX).optional().catch(undefined),
     providerMeta: ProviderMetaSchema,
     createdAt: z.string(),
     updatedAt: z.string(),
@@ -486,6 +503,28 @@ export const CustomEndpointSchema = z.object({
 });
 export type CustomEndpoint = z.infer<typeof CustomEndpointSchema>;
 
+export const CiRunnerSchema = z
+  .object({
+    mode: z.enum(["default", "custom"]).default("default"),
+    // GitHub runner labels ("self-hosted" is implied) or GitLab runner tags
+    labels: z
+      .array(
+        z
+          .string()
+          .regex(
+            RUNNER_LABEL_REGEX,
+            "러너 이름표는 영문·숫자로 시작하고 영문·숫자·점·밑줄·하이픈만 사용할 수 있습니다(최대 50자)."
+          )
+      )
+      .max(10, "러너 이름표는 최대 10개까지 지정할 수 있습니다.")
+      .default([]),
+  })
+  .refine((val) => val.mode === "default" || val.labels.length > 0, {
+    path: ["labels"],
+    message: "직접 지정할 러너의 이름표를 하나 이상 입력하세요.",
+  });
+export type CiRunnerConfig = z.infer<typeof CiRunnerSchema>;
+
 export const LindaConfigSchema = z.object({
   schemaVersion: z.number().int().default(1),
   runnerVersion: z.string().default("0.6.0"),
@@ -500,7 +539,7 @@ export const LindaConfigSchema = z.object({
     })
     .default({
       provider: "gemini",
-      modelId: "gemini-2.5-flash",
+      modelId: "gemini-3.5-flash-lite",
     }),
   customEndpoints: z.array(CustomEndpointSchema).default([]),
   batchCollector: z
@@ -512,6 +551,7 @@ export const LindaConfigSchema = z.object({
     .default({
       intervalMinutes: 30,
     }),
+  ciRunner: CiRunnerSchema.default({ mode: "default", labels: [] }),
   budget: z
     .object({
       monthlyLimitUsd: z.number().min(0).max(10000).nullable().default(null),
@@ -560,6 +600,8 @@ export const LogEntrySchema = z.object({
   outputTokens: z.number().nonnegative().default(0),
   outputPath: z.string().optional(),
   triggerSource: z.enum(["schedule", "manual", "after_task"]).default("schedule"),
+  runBy: z.string().optional(), // who started a manual run
+  changes: z.array(z.string()).optional(), // [] = compared, nothing new
   executionMode: ExecutionModeSchema.optional(),
   taskKind: TaskKindSchema.optional(),
   createdIssues: z.array(CreatedIssueRecordSchema).optional(),
@@ -580,6 +622,7 @@ export const PendingBatchSchema = z.object({
   inputFileId: z.string().nullable().optional(),
   submittedAt: z.string(),
   triggerSource: z.enum(["schedule", "manual", "after_task"]).default("schedule"),
+  runBy: z.string().optional(),
   resolvedMentions: z
     .array(
       z.object({
