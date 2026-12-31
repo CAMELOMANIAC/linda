@@ -601,6 +601,10 @@ export class DemoProvider implements SchedulerProvider {
     ];
   }
 
+  async findWorkspaceRepo(): Promise<RepoDescriptor> {
+    return this.findOrCreateWorkspaceRepo();
+  }
+
   async findOrCreateWorkspaceRepo(): Promise<RepoDescriptor> {
     getStore();
     return DEMO_REPO;

@@ -356,9 +356,9 @@ export class GitLabCIProvider implements SchedulerProvider {
     return this.toRepoDescriptor(data);
   }
 
-  async findOrCreateWorkspaceRepo(
+  async findWorkspaceRepo(
     repoName: string = DEFAULT_WORKSPACE_REPO_NAME
-  ): Promise<RepoDescriptor> {
+  ): Promise<RepoDescriptor | null> {
     const user = await this.getCurrentUser();
     const targetPath = `${user.username}/${repoName}`;
     try {
@@ -367,8 +367,16 @@ export class GitLabCIProvider implements SchedulerProvider {
       );
       return this.toRepoDescriptor(data);
     } catch (err) {
-      if ((err as { status?: number }).status !== 404) throw err;
+      if ((err as { status?: number }).status === 404) return null;
+      throw err;
     }
+  }
+
+  async findOrCreateWorkspaceRepo(
+    repoName: string = DEFAULT_WORKSPACE_REPO_NAME
+  ): Promise<RepoDescriptor> {
+    const existing = await this.findWorkspaceRepo(repoName);
+    if (existing) return existing;
 
     const { data: created } = await this.request<GitLabProjectRaw>("/projects", {
       method: "POST",

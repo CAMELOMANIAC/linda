@@ -1,5 +1,6 @@
 import { LindaApp } from "@/components/calendar/LindaApp";
-import { OnboardingScreen } from "@/components/onboarding/OnboardingScreen";
+import { StartScreen } from "@/components/onboarding/StartScreen";
+import { WorkspaceScreen } from "@/components/onboarding/WorkspaceScreen";
 import { getSession, toPublicSession } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
@@ -19,12 +20,22 @@ export default async function HomePage({ searchParams }: HomePageProps) {
 
   if (!publicSession.authenticated) {
     return (
-      <OnboardingScreen
+      <StartScreen
         oauthConfigured={publicSession.oauthConfigured}
         initialError={initialError}
       />
     );
   }
 
-  return <LindaApp initialSession={publicSession} />;
+  if (!publicSession.repo) {
+    return <WorkspaceScreen session={publicSession} />;
+  }
+
+  // The key reloads everything when the user switches to another repository.
+  return (
+    <LindaApp
+      key={`${publicSession.provider}:${publicSession.repo.fullName}`}
+      initialSession={publicSession}
+    />
+  );
 }

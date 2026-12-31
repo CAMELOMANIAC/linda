@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { GitLabCIProvider } from "@/lib/providers/gitlab";
-import { setSession, toPublicSession } from "@/lib/session";
+import { startSession } from "@/lib/login-workspace";
+import { toPublicSession } from "@/lib/session";
 import {
   assertSafeOutboundUrl,
   UnsafeOutboundUrlError,
@@ -81,11 +82,9 @@ export async function POST(request: Request) {
     });
     await provider.verifyPatScopes();
     const user = await provider.getCurrentUser();
-    const repo = parsed.data.projectId?.trim()
+    const requestedRepo = parsed.data.projectId?.trim()
       ? await provider.getProjectById(parsed.data.projectId.trim())
-      : await provider.findOrCreateWorkspaceRepo();
-
-    await provider.ensureInitialized(repo, "Asia/Seoul");
+      : undefined;
 
     const session = {
       provider: "gitlab" as const,
@@ -93,11 +92,10 @@ export async function POST(request: Request) {
       baseUrl,
       accessToken: token,
       user,
-      repo,
       createdAt: new Date().toISOString(),
     };
-    await setSession(session);
-    return NextResponse.json(toPublicSession(session));
+    const started = await startSession(session, provider, requestedRepo);
+    return NextResponse.json(toPublicSession(started));
   } catch (err) {
     if (err instanceof UnsafeOutboundUrlError) {
       return NextResponse.json({ error: err.message }, { status: 400 });

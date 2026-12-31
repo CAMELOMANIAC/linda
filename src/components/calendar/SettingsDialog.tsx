@@ -1,5 +1,6 @@
 "use client";
 
+import { selectWorkspace } from "@/lib/client-workspace";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -140,6 +141,8 @@ export function SettingsDialog({
   const [repos, setRepos] = useState<RepoDescriptor[]>([]);
   const [loadingRepos, setLoadingRepos] = useState(false);
   const [reposError, setReposError] = useState<string | null>(null);
+  /** Holds no Linda files yet; a second click adds them and switches. */
+  const [unpreparedRepo, setUnpreparedRepo] = useState<string | null>(null);
   const [switchingRepo, setSwitchingRepo] = useState<string | null>(null);
   const [updatingRunner, setUpdatingRunner] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -400,12 +403,14 @@ export function SettingsDialog({
   const switchRepo = async (repo: RepoDescriptor) => {
     setSwitchingRepo(repo.fullName);
     try {
-      const res = await fetch("/api/workspace/select", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(repo),
-      });
-      if (!res.ok) throw new Error("저장소 전환 실패");
+      const result = await selectWorkspace(
+        repo,
+        unpreparedRepo === repo.fullName
+      );
+      if (result === "not_initialized") {
+        setUnpreparedRepo(repo.fullName);
+        return;
+      }
       onToast("success", `${repo.fullName} 워크스페이스로 전환했습니다.`);
       onClose();
       router.refresh();
@@ -1204,6 +1209,11 @@ export function SettingsDialog({
                             </span>
                           ) : switchingRepo === r.fullName ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : unpreparedRepo === r.fullName ? (
+                            <span className="text-[11px] font-medium text-[var(--danger)]">
+                              린다 파일이 없습니다. 다시 누르면 추가하고
+                              전환합니다.
+                            </span>
                           ) : (
                             <span className="text-[11px] linda-muted">전환</span>
                           )}

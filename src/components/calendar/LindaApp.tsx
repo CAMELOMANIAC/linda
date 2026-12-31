@@ -66,9 +66,9 @@ import type { LindaConfig, LindaTask, LogEntry, PendingBatch } from "@/lib/schem
 import type { PublicSession } from "@/lib/session";
 import { ThemeToggle } from "../ThemeToggle";
 import {
-  SetupWizardModal,
-  type WizardStep,
-} from "../onboarding/SetupWizardModal";
+  FirstSetup,
+  type SetupStepName,
+} from "../onboarding/FirstSetup";
 import { CalendarPaper } from "./CalendarPaper";
 import { DayPanel, pickDaySticker } from "./DayPanel";
 import { StickerEditor } from "./editor/StickerEditor";
@@ -153,8 +153,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
   const [settingsInitialTab, setSettingsInitialTab] = useState<
     "secrets" | "endpoints" | "general" | "workspace"
   >("secrets");
-  const [wizardOpen, setWizardOpen] = useState(false);
-  const [wizardInitialStep, setWizardInitialStep] = useState<WizardStep>(1);
+  /** The setup screen covers the app while this is set. */
+  const [setupStep, setSetupStep] = useState<SetupStepName | null>(null);
   const [checklistDismissed, setChecklistDismissed] = useState(false);
   const [connectingRealRepo, setConnectingRealRepo] = useState(false);
   const autoPromptedRef = useRef(false);
@@ -177,11 +177,9 @@ export function LindaApp({ initialSession }: LindaAppProps) {
       computeOnboardingProgress({
         secretNames,
         tasks,
-        logs,
-        activeRuns,
         customEndpoints: config.customEndpoints,
       }),
-    [secretNames, tasks, logs, activeRuns, config.customEndpoints]
+    [secretNames, tasks, config.customEndpoints]
   );
 
   const addToast = useCallback(
@@ -460,7 +458,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     window.localStorage.setItem(CALENDAR_MODE_KEY, mode);
   };
 
-  // Read onboarding prefs and auto-open wizard once for real repos missing key or first task
+  // Open the setup once for a real workspace that is still empty. A workspace
+  // with tasks was set up by someone, possibly another member of the team
   useEffect(() => {
     if (
       !canShowOnboarding({ loading, hasLoadedOnce, loadError }) ||
@@ -474,10 +473,9 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     if (
       !isDemo &&
       !prefs.wizardDismissed &&
-      (!onboardingProgress.hasAiKey || !onboardingProgress.hasTask)
+      !onboardingProgress.hasTask
     ) {
-      setWizardInitialStep(!onboardingProgress.hasAiKey ? 1 : 2);
-      setWizardOpen(true);
+      setSetupStep(onboardingProgress.hasAiKey ? "sticker" : "key");
     }
   }, [
     loading,
@@ -721,15 +719,10 @@ export function LindaApp({ initialSession }: LindaAppProps) {
 
   runNowRef.current = handleRunNow;
 
-  const handleOpenWizard = useCallback((step: WizardStep = 1) => {
-    setWizardInitialStep(step);
-    setWizardOpen(true);
-  }, []);
-
-  const handleDismissWizard = useCallback(() => {
+  const closeSetup = () => {
     writeOnboardingPrefs(storageKey, { wizardDismissed: true });
-    setWizardOpen(false);
-  }, [storageKey]);
+    setSetupStep(null);
+  };
 
   const handleDismissChecklist = useCallback(() => {
     writeOnboardingPrefs(storageKey, { checklistDismissed: true });
@@ -1062,23 +1055,19 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     !isDemo &&
     canShowOnboarding({ loading, hasLoadedOnce, loadError }) &&
     !checklistDismissed &&
-    !onboardingProgress.allCoreDone
+    (!onboardingProgress.hasAiKey || !onboardingProgress.hasTask)
   ) {
+    const needsKey = !onboardingProgress.hasAiKey;
     notices.push({
       id: "onboarding",
       tone: "info",
-      title: `초기 설정 ${onboardingProgress.coreCompletedCount}/${onboardingProgress.coreTotal} 완료`,
-      detail: "남은 단계를 마치면 첫 작업을 실행할 수 있습니다.",
+      title: needsKey ? "AI 키가 아직 없습니다" : "첫 스티커를 붙여 보세요",
+      detail: needsKey
+        ? "키를 하나 등록하면 스티커를 실행할 수 있습니다."
+        : "준비된 스티커를 고르거나 직접 만들 수 있습니다.",
       action: {
-        label: "이어서 설정",
-        onClick: () =>
-          handleOpenWizard(
-            !onboardingProgress.hasAiKey
-              ? 1
-              : !onboardingProgress.hasTask
-                ? 2
-                : 3
-          ),
+        label: needsKey ? "키 등록하기" : "스티커 고르기",
+        onClick: () => setSetupStep(needsKey ? "key" : "sticker"),
       },
       secondaryAction: { label: "닫기", onClick: handleDismissChecklist },
     });
@@ -1121,6 +1110,27 @@ export function LindaApp({ initialSession }: LindaAppProps) {
     { view: "results", label: "결과", Icon: FileText },
     { view: "book", label: "스티커북", Icon: StickerIcon },
   ] as const;
+
+  if (setupStep) {
+    return (
+      <FirstSetup
+        initialStep={setupStep}
+        config={config}
+        secretNames={secretNames}
+        onSecretSaved={handleSecretSaved}
+        onConfigUpdated={setConfig}
+        onCreate={(payload, runNow) => {
+          closeSetup();
+          void handleSaveTask(payload, false, { runAfterSave: runNow });
+        }}
+        onCreateOwn={() => {
+          closeSetup();
+          openNewTask(null);
+        }}
+        onSkip={closeSetup}
+      />
+    );
+  }
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden linda-desk">
@@ -1221,8 +1231,8 @@ export function LindaApp({ initialSession }: LindaAppProps) {
                 </h2>
                 <p className="mb-5 text-sm leading-relaxed linda-secondary">
                   {loadError.status === 401
-                    ? "Git 저장소 접근 권한이 만료되었거나 해제되었습니다. 저장소를 다시 연결하거나 다시 시도해 주세요. 초기 설정 마법사는 열리지 않으며, 연결이 복구되면 기존 작업이 그대로 표시됩니다."
-                    : "Git 저장소와 통신하는 중 오류가 발생했습니다. 초기 설정 마법사는 열리지 않으며, 연결이 복구되면 기존 작업이 그대로 표시됩니다."}
+                    ? "Git 저장소 접근 권한이 만료되었거나 해제되었습니다. 저장소를 다시 연결하거나 다시 시도해 주세요. 연결이 복구되면 기존 작업이 그대로 표시됩니다."
+                    : "Git 저장소와 통신하는 중 오류가 발생했습니다. 연결이 복구되면 기존 작업이 그대로 표시됩니다."}
                 </p>
                 <div className="mb-6 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3.5 py-2.5 text-left">
                   <code className="block break-words font-mono text-xs leading-relaxed text-rose-700 dark:text-rose-300">
@@ -1439,34 +1449,10 @@ export function LindaApp({ initialSession }: LindaAppProps) {
           !isDemo
             ? () => {
                 setSettingsOpen(false);
-                handleOpenWizard(
-                  !onboardingProgress.hasAiKey
-                    ? 1
-                    : !onboardingProgress.hasTask
-                      ? 2
-                      : 3
-                );
+                setSetupStep(onboardingProgress.hasAiKey ? "sticker" : "key");
               }
             : undefined
         }
-        onToast={addToast}
-      />
-
-      <SetupWizardModal
-        open={wizardOpen}
-        initialStep={wizardInitialStep}
-        session={initialSession}
-        config={config}
-        secretNames={secretNames}
-        tasks={tasks}
-        logs={logs}
-        activeRuns={activeRuns}
-        onClose={() => setWizardOpen(false)}
-        onDismiss={handleDismissWizard}
-        onSecretSaved={handleSecretSaved}
-        onConfigUpdated={setConfig}
-        onTaskCreated={(task) => setTasks((prev) => [...prev, task])}
-        onRunNow={handleRunNow}
         onToast={addToast}
       />
 

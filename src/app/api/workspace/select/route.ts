@@ -1,14 +1,18 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import {
+  hasLindaConfig,
+  openWorkspace,
+  toValidTimezone,
+} from "@/lib/login-workspace";
 import { createProviderFromSession } from "@/lib/providers/factory";
 import { GitHubActionsProvider } from "@/lib/providers/github";
-import { GitLabCIProvider } from "@/lib/providers/gitlab";
 import {
   INVALID_GITHUB_REPO_ERROR,
   isValidGitHubRepoFullName,
   RepoFullNameSchema,
 } from "@/lib/repo-path";
-import { getSession, setSession, toPublicSession } from "@/lib/session";
+import { getSession, toPublicSession } from "@/lib/session";
 
 const RepoSchema = z.object({
   owner: z.string().min(1),
@@ -18,6 +22,12 @@ const RepoSchema = z.object({
   defaultBranch: z.string().min(1).default("main"),
   private: z.boolean().default(true),
   webUrl: z.string().url(),
+});
+
+const OptionsSchema = z.object({
+  /** The user agreed to add Linda's files to this repository. */
+  initialize: z.boolean().default(false),
+  timezone: z.string().optional(),
 });
 
 export async function POST(request: Request) {
@@ -32,6 +42,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "잘못된 저장소 정보입니다." }, { status: 400 });
     }
 
+    const options = OptionsSchema.catch({ initialize: false }).parse(body);
     const provider = createProviderFromSession(session);
     let selectedRepo = parsed.data;
     if (session.provider === "github") {
@@ -46,22 +57,22 @@ export async function POST(request: Request) {
       }
     }
 
-    await provider.ensureInitialized(selectedRepo, "Asia/Seoul");
-
-    let gitlabAutoSyncOAuthToken = session.gitlabAutoSyncOAuthToken;
-    if (provider instanceof GitLabCIProvider && session.authType === "oauth") {
-      const gitTokenMode = await provider
-        .ensureGitToken(selectedRepo)
-        .catch(() => "skipped");
-      gitlabAutoSyncOAuthToken = gitTokenMode === "oauth_fallback";
+    if (!options.initialize && !(await hasLindaConfig(provider, selectedRepo))) {
+      return NextResponse.json(
+        {
+          code: "not_initialized",
+          error: "아직 린다를 쓰지 않는 저장소입니다.",
+        },
+        { status: 409 }
+      );
     }
 
-    const updated = {
-      ...session,
-      repo: selectedRepo,
-      gitlabAutoSyncOAuthToken,
-    };
-    await setSession(updated);
+    const updated = await openWorkspace(
+      session,
+      provider,
+      selectedRepo,
+      toValidTimezone(options.timezone)
+    );
     return NextResponse.json(toPublicSession(updated));
   } catch (err) {
     const status = (err as { status?: number } | null)?.status;

@@ -1,10 +1,8 @@
 import { DEFAULT_MODEL_IDS } from "./constants";
-import type { ActiveRunStatus } from "./providers/types";
 import type {
   AiProvider,
   CustomEndpoint,
   LindaTask,
-  LogEntry,
 } from "./schemas";
 
 export interface ProviderKeyGuide {
@@ -233,20 +231,20 @@ export function translateOAuthError(code: string | null | undefined): string | n
 
   switch (normalized) {
     case "invalid_oauth_state":
-      return "OAuth 인증 상태가 만료되었거나 올바르지 않습니다. 다시 연결을 시도해 주세요.";
+      return "로그인 시간이 만료되었습니다. 다시 시도해 주세요.";
     case "github_oauth_not_configured":
-      return "서버에 GitHub OAuth 환경 변수(GITHUB_CLIENT_ID / SECRET)가 설정되지 않았습니다. PAT로 연결해 주세요.";
+      return "서버에 GitHub OAuth 설정이 없습니다. 토큰으로 연결해 주세요.";
     case "gitlab_oauth_not_configured":
-      return "서버에 GitLab OAuth 환경 변수(GITLAB_CLIENT_ID / SECRET)가 설정되지 않았습니다. PAT로 연결해 주세요.";
+      return "서버에 GitLab OAuth 설정이 없습니다. 토큰으로 연결해 주세요.";
     case "oauth_failed":
-      return "OAuth 토큰 발급에 실패했습니다. 잠시 후 다시 시도하거나 PAT로 연결해 주세요.";
+      return "토큰 발급에 실패했습니다. 잠시 후 다시 시도하거나 토큰으로 직접 연결해 주세요.";
     case "access_denied":
-      return "OAuth 권한 승인이 취소되었습니다. 계속하려면 저장소 접근 권한을 승인해 주세요.";
+      return "로그인을 취소했습니다. 시작하려면 저장소 접근을 허용해 주세요.";
     case "github_callback_failed":
     case "gitlab_callback_failed":
-      return "OAuth 콜백 처리 중 오류가 발생했습니다. 다시 시도하거나 PAT로 연결해 주세요.";
+      return "로그인을 마치지 못했습니다. 다시 시도하거나 토큰으로 직접 연결해 주세요.";
     default:
-      return `인증 중 오류가 발생했습니다: ${normalized}`;
+      return `로그인하지 못했습니다: ${normalized}`;
   }
 }
 
@@ -279,11 +277,6 @@ export function getRequiredSecretForCodingAgent(
 export interface OnboardingProgress {
   hasAiKey: boolean;
   hasTask: boolean;
-  hasRun: boolean;
-  hasWebhook: boolean;
-  coreCompletedCount: number;
-  coreTotal: number;
-  allCoreDone: boolean;
 }
 
 const STANDARD_AI_SECRET_NAMES = new Set([
@@ -295,8 +288,6 @@ const STANDARD_AI_SECRET_NAMES = new Set([
 export function computeOnboardingProgress(input: {
   secretNames: string[];
   tasks: LindaTask[];
-  logs: LogEntry[];
-  activeRuns?: ActiveRunStatus[];
   customEndpoints?: CustomEndpoint[];
 }): OnboardingProgress {
   const secretSet = new Set(input.secretNames);
@@ -308,23 +299,9 @@ export function computeOnboardingProgress(input: {
   );
   const hasCustomKey = customSecretNames.some((name) => secretSet.has(name));
 
-  const hasAiKey = hasStandardKey || hasCustomKey;
-  const hasTask = input.tasks.length > 0;
-  const hasRun = input.logs.length > 0 || (input.activeRuns?.length || 0) > 0;
-  const hasWebhook = secretSet.has("LINDA_WEBHOOK_URL");
-
-  const coreCompletedCount =
-    (hasAiKey ? 1 : 0) + (hasTask ? 1 : 0) + (hasRun ? 1 : 0);
-  const coreTotal = 3;
-
   return {
-    hasAiKey,
-    hasTask,
-    hasRun,
-    hasWebhook,
-    coreCompletedCount,
-    coreTotal,
-    allCoreDone: coreCompletedCount === coreTotal,
+    hasAiKey: hasStandardKey || hasCustomKey,
+    hasTask: input.tasks.length > 0,
   };
 }
 

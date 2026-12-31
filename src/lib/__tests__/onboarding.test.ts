@@ -16,8 +16,7 @@ import {
   PendingBatchSchema,
   TaskModelSchema,
   type LindaTask,
-  type LogEntry,
-} from "../schemas";
+  } from "../schemas";
 
 function makeTask(id = "t-1"): LindaTask {
   return {
@@ -63,23 +62,6 @@ function makeTask(id = "t-1"): LindaTask {
     providerMeta: {},
     createdAt: "2026-12-26T00:00:00Z",
     updatedAt: "2026-12-26T00:00:00Z",
-  };
-}
-
-function makeLog(): LogEntry {
-  return {
-    runId: "run-1",
-    taskId: "t-1",
-    taskTitle: "테스트 작업",
-    color: "#6366f1",
-    status: "success",
-    startedAt: "2026-12-26T00:00:00Z",
-    durationMs: 1200,
-    provider: "gemini",
-    modelId: "gemini-2.5-flash",
-    inputTokens: 100,
-    outputTokens: 50,
-    triggerSource: "manual",
   };
 }
 
@@ -131,60 +113,25 @@ describe("onboarding helpers", () => {
     expect(getRequiredSecretForTaskModel("custom", "missing", [])).toBeNull();
   });
 
-  it("computes onboarding progress accurately across states", () => {
-    const empty = computeOnboardingProgress({
-      secretNames: [],
-      tasks: [],
-      logs: [],
-    });
-    expect(empty).toMatchObject({
+  it("knows whether a key and a task exist, including custom endpoints", () => {
+    expect(computeOnboardingProgress({ secretNames: [], tasks: [] })).toEqual({
       hasAiKey: false,
       hasTask: false,
-      hasRun: false,
-      hasWebhook: false,
-      coreCompletedCount: 0,
-      coreTotal: 3,
-      allCoreDone: false,
     });
-
-    const withCustom = computeOnboardingProgress({
-      secretNames: ["LINDA_CORP_KEY", "LINDA_WEBHOOK_URL"],
-      tasks: [makeTask()],
-      logs: [],
-      activeRuns: [
-        {
-          externalRunId: "1",
-          taskId: "t-1",
-          status: "in_progress",
-          startedAt: "2026-12-26T00:00:00Z",
-          webUrl: "https://github.com/demo/linda-workspace/actions/runs/1",
-        },
-      ],
-      customEndpoints: [
-        {
-          id: "corp",
-          name: "Corp LLM",
-          baseUrl: "https://llm.corp.local/v1",
-          apiKeySecretName: "LINDA_CORP_KEY",
-        },
-      ],
-    });
-    expect(withCustom).toMatchObject({
-      hasAiKey: true,
-      hasTask: true,
-      hasRun: true,
-      hasWebhook: true,
-      coreCompletedCount: 3,
-      allCoreDone: true,
-    });
-
-    const withLogs = computeOnboardingProgress({
-      secretNames: ["GEMINI_API_KEY"],
-      tasks: [makeTask()],
-      logs: [makeLog()],
-    });
-    expect(withLogs.allCoreDone).toBe(true);
-    expect(withLogs.hasWebhook).toBe(false);
+    expect(
+      computeOnboardingProgress({
+        secretNames: ["LINDA_CORP_KEY"],
+        tasks: [makeTask()],
+        customEndpoints: [
+          {
+            id: "corp",
+            name: "Corp LLM",
+            baseUrl: "https://llm.corp.local/v1",
+            apiKeySecretName: "LINDA_CORP_KEY",
+          },
+        ],
+      })
+    ).toEqual({ hasAiKey: true, hasTask: true });
   });
 
   it("builds valid LindaTask payloads from every starter preset", () => {

@@ -55,6 +55,8 @@ export interface SchedulerProvider {
   // Workspace & Repo
   getCurrentUser(): Promise<{ id: string; username: string; avatarUrl?: string }>;
   listRepositories(): Promise<RepoDescriptor[]>;
+  /** The user's own workspace repo, or null when there is none yet. */
+  findWorkspaceRepo(repoName?: string): Promise<RepoDescriptor | null>;
   findOrCreateWorkspaceRepo(repoName?: string): Promise<RepoDescriptor>;
   ensureInitialized(repo: RepoDescriptor, timezone: string): Promise<void>;
 
